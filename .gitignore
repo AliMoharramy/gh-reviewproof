@@ -1,0 +1,11 @@
+/gh-reviewproof
+/gh-reviewproof.exe
+/dist/
+/coverage.out
+*.test
+.env
+.env.*
+*.pem
+*.key
+/local-validation/
+.DS_Store

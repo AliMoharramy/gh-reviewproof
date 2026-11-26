@@ -1,0 +1,7 @@
+# Quality gates
+
+G0 baseline: source provenance recorded; owner approves proposed spec or supplies original; public sharing/license reviewed; no upstream code or secrets. G1 task entry: assigned ID, dependencies merged, base SHA, allowed paths and environment confirmed. G2 implementation: task acceptance tests, format, test/vet/race/build when applicable, diff check, no unrelated modifications. G3 PR: inspect actual diff and actual CI logs, assess threats, document skipped checks; owner approval. No fabricated evidence. G4 release: authenticated live execution, controlled/held-out evidence, no observed false definitive result in acceptance cohort, security and native install verification, license/contact, owner approval.
+
+CI with no credentials for offline tests; contents:read; verified full commit SHA for actions; no pull_request_target executing untrusted PR code. If action pins unavailable, leave workflow blocked and report; do not introduce floating action tags. C01 implementation may be reviewed separately, but C01 is not fully Done until required CI is verified or owner explicitly approves a documented gate change. Coverage target >=85% core is diagnostic, not proof. No merge solely because agent reports pass.
+
+Measure supported coverage, correctness of abstention, false definitive observations, independent label agreement, runtime including failures. No semantic assertions or safe-merge output.

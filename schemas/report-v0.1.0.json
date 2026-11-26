@@ -1,0 +1,765 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewProof Report v0.1.0",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": "0.1.0"
+    },
+    "tool_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "pull_request": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "source_url": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(#discussion_r[1-9][0-9]*)?$"
+    },
+    "pr_state": {
+      "enum": [
+        "open",
+        "closed",
+        "merged"
+      ]
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "capture_started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "capture_finished_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "report_status": {
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "rest_comments": {
+          "enum": [
+            "complete",
+            "partial",
+            "unknown"
+          ]
+        },
+        "thread_enumeration": {
+          "enum": [
+            "complete",
+            "partial",
+            "unknown"
+          ]
+        },
+        "head_consistency": {
+          "enum": [
+            "matched_on_recheck",
+            "changed",
+            "unverified"
+          ]
+        },
+        "thread_state_atomic": {
+          "const": false
+        },
+        "observed_thread_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_root_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_record_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "selected_record_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "omitted_record_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved_filter": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "missing_original_commit",
+              "unsupported_anchor_side",
+              "unsupported_subject",
+              "invalid_anchor_range",
+              "diverged_history",
+              "baseline_unavailable",
+              "patch_missing",
+              "patch_mismatch",
+              "comparison_truncated",
+              "permission_denied",
+              "rate_limited",
+              "head_changed",
+              "head_recheck_failed",
+              "incomplete_threads",
+              "incomplete_comments",
+              "unmatched_comment",
+              "identity_conflict",
+              "binary_or_unsupported_encoding",
+              "not_found_or_hidden",
+              "limit_exceeded",
+              "invalid_response",
+              "transient_failure",
+              "api_version_unsupported",
+              "unsupported_rename",
+              "unsupported_file_type",
+              "file_removed",
+              "missing_author",
+              "unknown_visibility"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "comparison_truncated"
+            ]
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "report_status",
+        "rest_comments",
+        "thread_enumeration",
+        "head_consistency",
+        "thread_state_atomic",
+        "observed_thread_count",
+        "observed_root_count",
+        "observed_record_count",
+        "selected_record_count",
+        "omitted_record_count",
+        "unresolved_filter",
+        "reasons",
+        "warnings"
+      ],
+      "additionalProperties": false
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "record_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comment_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[1-9][0-9]*$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "comment_node_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "source_url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*(#discussion_r[1-9][0-9]*)?$"
+          },
+          "anchor": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "side": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "RIGHT",
+                      "LEFT"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start_side": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "RIGHT",
+                      "LEFT"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "subject": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "LINE",
+                      "FILE"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "start": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "end": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "original_commit_sha": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "comment_commit_sha": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "path",
+              "side",
+              "start_side",
+              "subject",
+              "start",
+              "end",
+              "original_commit_sha",
+              "comment_commit_sha"
+            ],
+            "additionalProperties": false
+          },
+          "platform_state": {
+            "type": "object",
+            "properties": {
+              "resolved": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "outdated": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "author_reply_observed": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "resolved",
+              "outdated",
+              "author_reply_observed"
+            ],
+            "additionalProperties": false
+          },
+          "coverage": {
+            "type": "object",
+            "properties": {
+              "reply_enumeration": {
+                "enum": [
+                  "complete",
+                  "partial",
+                  "unknown"
+                ]
+              },
+              "range_evidence": {
+                "enum": [
+                  "complete",
+                  "partial",
+                  "unknown"
+                ]
+              },
+              "reasons": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "missing_original_commit",
+                    "unsupported_anchor_side",
+                    "unsupported_subject",
+                    "invalid_anchor_range",
+                    "diverged_history",
+                    "baseline_unavailable",
+                    "patch_missing",
+                    "patch_mismatch",
+                    "comparison_truncated",
+                    "permission_denied",
+                    "rate_limited",
+                    "head_changed",
+                    "head_recheck_failed",
+                    "incomplete_threads",
+                    "incomplete_comments",
+                    "unmatched_comment",
+                    "identity_conflict",
+                    "binary_or_unsupported_encoding",
+                    "not_found_or_hidden",
+                    "limit_exceeded",
+                    "invalid_response",
+                    "transient_failure",
+                    "api_version_unsupported",
+                    "unsupported_rename",
+                    "unsupported_file_type",
+                    "file_removed",
+                    "missing_author",
+                    "unknown_visibility"
+                  ]
+                },
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "reply_enumeration",
+              "range_evidence",
+              "reasons"
+            ],
+            "additionalProperties": false
+          },
+          "evidence": {
+            "type": "object",
+            "properties": {
+              "classification": {
+                "enum": [
+                  "range_overlap_observed",
+                  "adjacent_insertion_observed",
+                  "change_elsewhere_in_file",
+                  "file_unchanged",
+                  "file_renamed",
+                  "file_removed",
+                  "unknown"
+                ]
+              },
+              "file_changed": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "direct_overlap": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "nearest_changed_old_line_distance": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "nearest_changed_old_lines": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "prefixItems": [
+                        {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      ],
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": false
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "changed_old_ranges": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "prefixItems": [
+                        {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        {
+                          "type": "integer",
+                          "minimum": 1
+                        }
+                      ],
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "items": false
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "insertion_boundaries": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "adjacent_insertion": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "patch_verification": {
+                "enum": [
+                  "line_reconstruction_verified",
+                  "identical_bytes_verified",
+                  "failed",
+                  "unavailable",
+                  "not_applicable"
+                ]
+              }
+            },
+            "required": [
+              "classification",
+              "file_changed",
+              "direct_overlap",
+              "nearest_changed_old_line_distance",
+              "nearest_changed_old_lines",
+              "changed_old_ranges",
+              "insertion_boundaries",
+              "adjacent_insertion",
+              "patch_verification"
+            ],
+            "additionalProperties": false
+          },
+          "provenance": {
+            "type": "object",
+            "properties": {
+              "provider": {
+                "enum": [
+                  "github_remote"
+                ]
+              },
+              "algorithm_version": {
+                "enum": [
+                  "remote-unified-v1"
+                ]
+              },
+              "comparison_type": {
+                "enum": [
+                  "endpoint_net_diff"
+                ]
+              },
+              "rest_api_version": {
+                "enum": [
+                  "2026-03-10"
+                ]
+              },
+              "relation": {
+                "enum": [
+                  "ancestor",
+                  "identical",
+                  "unknown"
+                ]
+              },
+              "compare_file_list_coverage": {
+                "enum": [
+                  "not_truncated_observed",
+                  "potentially_truncated",
+                  "not_applicable",
+                  "unknown"
+                ]
+              },
+              "old_blob": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "head_blob": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "head_sha": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "observed_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "sources": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "rest_pr",
+                    "rest_comments",
+                    "graphql_threads",
+                    "rest_compare",
+                    "rest_contents",
+                    "rest_git_tree",
+                    "rest_git_blob",
+                    "rest_git_commit"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "provider",
+              "algorithm_version",
+              "comparison_type",
+              "rest_api_version",
+              "relation",
+              "compare_file_list_coverage",
+              "old_blob",
+              "head_blob",
+              "head_sha",
+              "observed_at",
+              "sources"
+            ],
+            "additionalProperties": false
+          },
+          "semantic_verification": {
+            "const": "unknown"
+          },
+          "requires_human_review": {
+            "const": true
+          }
+        },
+        "required": [
+          "record_id",
+          "thread_id",
+          "comment_id",
+          "comment_node_id",
+          "source_url",
+          "anchor",
+          "platform_state",
+          "coverage",
+          "evidence",
+          "provenance",
+          "semantic_verification",
+          "requires_human_review"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "evidence": {
+                  "properties": {
+                    "classification": {
+                      "const": "unknown"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "coverage": {
+                  "properties": {
+                    "reasons": {
+                      "minItems": 1
+                    }
+                  }
+                },
+                "evidence": {
+                  "properties": {
+                    "direct_overlap": {
+                      "type": "null"
+                    },
+                    "nearest_changed_old_line_distance": {
+                      "type": "null"
+                    },
+                    "nearest_changed_old_lines": {
+                      "type": "null"
+                    },
+                    "changed_old_ranges": {
+                      "type": "null"
+                    },
+                    "insertion_boundaries": {
+                      "type": "null"
+                    },
+                    "adjacent_insertion": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "rechecked_head_sha": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "tool_version",
+    "repository",
+    "pull_request",
+    "source_url",
+    "pr_state",
+    "head_sha",
+    "capture_started_at",
+    "capture_finished_at",
+    "coverage",
+    "records",
+    "rechecked_head_sha"
+  ],
+  "additionalProperties": false
+}

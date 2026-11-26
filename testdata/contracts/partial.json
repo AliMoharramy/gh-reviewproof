@@ -1,0 +1,93 @@
+{
+  "schema_version": "0.1.0",
+  "tool_version": "0.1.0-alpha",
+  "repository": "example/synthetic",
+  "pull_request": 1,
+  "source_url": "https://github.com/example/synthetic/pull/1",
+  "pr_state": "open",
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "rechecked_head_sha": null,
+  "capture_started_at": "2026-11-26T00:00:00Z",
+  "capture_finished_at": "2026-11-26T00:00:00Z",
+  "coverage": {
+    "report_status": "partial",
+    "rest_comments": "complete",
+    "thread_enumeration": "complete",
+    "head_consistency": "unverified",
+    "thread_state_atomic": false,
+    "observed_thread_count": 1,
+    "observed_root_count": 1,
+    "observed_record_count": 1,
+    "selected_record_count": 1,
+    "omitted_record_count": 0,
+    "unresolved_filter": false,
+    "reasons": [
+      "head_recheck_failed"
+    ],
+    "warnings": []
+  },
+  "records": [
+    {
+      "record_id": "synthetic-1",
+      "thread_id": "synthetic-thread",
+      "comment_id": "1",
+      "comment_node_id": "synthetic-node",
+      "source_url": "https://github.com/example/synthetic/pull/1#discussion_r1",
+      "anchor": {
+        "path": "example.go",
+        "side": "RIGHT",
+        "start_side": "RIGHT",
+        "subject": "LINE",
+        "start": 1,
+        "end": 1,
+        "original_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "comment_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "platform_state": {
+        "resolved": false,
+        "outdated": false,
+        "author_reply_observed": false
+      },
+      "coverage": {
+        "reply_enumeration": "complete",
+        "range_evidence": "unknown",
+        "reasons": [
+          "head_recheck_failed"
+        ]
+      },
+      "evidence": {
+        "classification": "unknown",
+        "file_changed": null,
+        "direct_overlap": null,
+        "nearest_changed_old_line_distance": null,
+        "nearest_changed_old_lines": null,
+        "changed_old_ranges": null,
+        "insertion_boundaries": null,
+        "adjacent_insertion": null,
+        "patch_verification": "unavailable"
+      },
+      "provenance": {
+        "provider": "github_remote",
+        "algorithm_version": "remote-unified-v1",
+        "comparison_type": "endpoint_net_diff",
+        "rest_api_version": "2026-03-10",
+        "relation": "identical",
+        "compare_file_list_coverage": "not_applicable",
+        "old_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "head_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed_at": "2026-11-26T00:00:00Z",
+        "sources": [
+          "rest_pr",
+          "rest_comments",
+          "graphql_threads",
+          "rest_contents",
+          "rest_git_commit",
+          "rest_git_tree"
+        ]
+      },
+      "semantic_verification": "unknown",
+      "requires_human_review": true
+    }
+  ]
+}
