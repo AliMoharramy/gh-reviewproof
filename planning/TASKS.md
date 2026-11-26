@@ -1,11 +1,11 @@
 # Task queue
 
-All tasks require explicit assignment; status is planning state, not evidence of execution.
+All tasks require explicit assignment. M0.4 replacement requirements must be explicitly ratified and merged before feature work. C01 accepted: PR #2 / CI run 45870574378. C02 remains blocked pending ratification; other tasks remain blocked. Status is planning state except C01, which has recorded review evidence.
 
 | ID | Title | Dependencies | Status |
 |---|---|---|---|
-| [C01](tasks/C01.md) | Go module and offline CLI shell | M0.1 approval merged + environment verification | pending_environment_verification |
-| [C02](tasks/C02.md) | Strict PR target and option parser | C01 | blocked |
+| [C01](tasks/C01.md) | Go module and offline CLI shell | M0.1 approval merged + environment verification | accepted_merged |
+| [C02](tasks/C02.md) | Strict PR target and option parser | C01 + ratified M0.4 + explicit assignment | blocked_pending_m04_ratification |
 | [C03](tasks/C03.md) | Domain identities and nullable observations | C02 | blocked |
 | [C04](tasks/C04.md) | Report DTO and invariant foundation | C03 | blocked |
 | [C05](tasks/C05.md) | Safe GitHub CLI auth adapter | C01 | blocked |
