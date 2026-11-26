@@ -20,4 +20,4 @@ Local Git provider, private repositories, LEFT/file-level anchor analysis, cross
 Offline deterministic fixtures, malformed/unsupported cases, schema/invariant checks, HTTP contract tests and security tests. Early authorized live smoke, then independent held-out cohort (20 additional PRs, >=50 supported independently labeled roots as proposed in TDD), explicit coverage and false definitive findings, native install smoke and performance measurement. Targets are proposals, not achieved results.
 
 ## Open decisions
-Original requirement definitions and acceptance suites; license/support contact; final gh version and API/toolchain validation; publication approval; product/user research. Historical traceability does not prove acceptance.
+Original requirement definitions and acceptance suites; support contact (MIT selected); final gh version and API/toolchain validation; publication approval; product/user research. Historical traceability does not prove acceptance.
