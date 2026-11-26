@@ -133,3 +133,18 @@ func EvaluateAnchorEligibility(anchor Anchor) AnchorEligibility {
 	}
 	return AnchorEligibility{Eligible: len(reasons) == 0, Reasons: reasons}
 }
+
+// NormalizeKnownSingleLineRightAnchor fills an absent start side only when
+// the supplied facts already identify a RIGHT LINE anchor with a valid
+// single-line range. It leaves ambiguous ranges and explicit side values
+// unchanged.
+func NormalizeKnownSingleLineRightAnchor(anchor Anchor) Anchor {
+	if anchor.Side == SideRight &&
+		anchor.Subject == SubjectLine &&
+		anchor.OriginalRange.Valid() &&
+		anchor.OriginalRange.Start == anchor.OriginalRange.End &&
+		anchor.StartSide == SideUnknown {
+		anchor.StartSide = SideRight
+	}
+	return anchor
+}

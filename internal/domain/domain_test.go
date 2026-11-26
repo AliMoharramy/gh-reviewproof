@@ -274,6 +274,107 @@ func TestAnchorEligibilityIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestNormalizeKnownSingleLineRightAnchor(t *testing.T) {
+	t.Parallel()
+
+	originalSHA := mustSHA(t, strings.Repeat("a", 40))
+	path := mustRepoPath(t, "src/feature.go")
+	rangeValue, err := NewSingleLineRange(12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := Anchor{
+		OriginalCommit: originalSHA,
+		Path:           path,
+		Side:           SideRight,
+		StartSide:      SideUnknown,
+		Subject:        SubjectLine,
+		OriginalRange:  rangeValue,
+	}
+
+	got := NormalizeKnownSingleLineRightAnchor(anchor)
+	if got.StartSide != SideRight || got.OriginalRange != (LineRange{Start: 12, End: 12}) {
+		t.Fatalf("normalized anchor = %+v, want RIGHT single line [12,12]", got)
+	}
+	if eligibility := EvaluateAnchorEligibility(got); !eligibility.Eligible {
+		t.Errorf("explicitly normalized single-line RIGHT anchor is ineligible: %+v", eligibility)
+	}
+	if anchor.StartSide != SideUnknown {
+		t.Error("normalization mutated its input anchor")
+	}
+}
+
+func TestNormalizeKnownSingleLineRightAnchorPreservesUncertainFacts(t *testing.T) {
+	t.Parallel()
+
+	originalSHA := mustSHA(t, strings.Repeat("a", 40))
+	path := mustRepoPath(t, "src/feature.go")
+	tests := []struct {
+		name            string
+		anchor          Anchor
+		wantStartSide   Side
+		wantReason      Reason
+		wantOriginalSHA bool
+	}{
+		{
+			name:            "ambiguous missing range",
+			anchor:          Anchor{OriginalCommit: originalSHA, Path: path, Side: SideRight, Subject: SubjectLine},
+			wantStartSide:   SideUnknown,
+			wantReason:      ReasonInvalidAnchorRange,
+			wantOriginalSHA: true,
+		},
+		{
+			name:            "incomplete line range",
+			anchor:          Anchor{OriginalCommit: originalSHA, Path: path, Side: SideRight, Subject: SubjectLine, OriginalRange: LineRange{Start: 12}},
+			wantStartSide:   SideUnknown,
+			wantReason:      ReasonInvalidAnchorRange,
+			wantOriginalSHA: true,
+		},
+		{
+			name:            "multiline with unknown start side",
+			anchor:          Anchor{OriginalCommit: originalSHA, Path: path, Side: SideRight, Subject: SubjectLine, OriginalRange: LineRange{Start: 12, End: 13}},
+			wantStartSide:   SideUnknown,
+			wantReason:      ReasonUnsupportedAnchorSide,
+			wantOriginalSHA: true,
+		},
+		{
+			name:            "explicit mixed side",
+			anchor:          Anchor{OriginalCommit: originalSHA, Path: path, Side: SideRight, StartSide: SideLeft, Subject: SubjectLine, OriginalRange: LineRange{Start: 12, End: 12}},
+			wantStartSide:   SideLeft,
+			wantReason:      ReasonUnsupportedAnchorSide,
+			wantOriginalSHA: true,
+		},
+		{
+			name:            "invalid explicit start side",
+			anchor:          Anchor{OriginalCommit: originalSHA, Path: path, Side: SideRight, StartSide: Side(255), Subject: SubjectLine, OriginalRange: LineRange{Start: 12, End: 12}},
+			wantStartSide:   Side(255),
+			wantReason:      ReasonUnsupportedAnchorSide,
+			wantOriginalSHA: true,
+		},
+		{
+			name:          "missing original SHA stays missing",
+			anchor:        Anchor{Path: path, Side: SideRight, Subject: SubjectLine, OriginalRange: LineRange{Start: 12, End: 12}},
+			wantStartSide: SideRight,
+			wantReason:    ReasonMissingOriginalCommit,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := NormalizeKnownSingleLineRightAnchor(test.anchor)
+			if got.StartSide != test.wantStartSide {
+				t.Errorf("start side = %v, want %v", got.StartSide, test.wantStartSide)
+			}
+			if got.OriginalCommit.Valid() != test.wantOriginalSHA {
+				t.Errorf("original SHA valid = %t, want %t", got.OriginalCommit.Valid(), test.wantOriginalSHA)
+			}
+			eligibility := EvaluateAnchorEligibility(got)
+			if eligibility.Eligible || !containsReason(eligibility.Reasons, test.wantReason) {
+				t.Errorf("eligibility = %+v, want unsupported with reason %q", eligibility, test.wantReason)
+			}
+		})
+	}
+}
+
 func TestNullablePlatformObservations(t *testing.T) {
 	t.Parallel()
 
@@ -379,6 +480,34 @@ func TestVerifiedEmptyPatchFactsAreNotUnknown(t *testing.T) {
 	if ranges, known := unknown.RemovedOldLineIntervals(); known || ranges != nil {
 		t.Errorf("unknown intervals = %v, known=%t", ranges, known)
 	}
+	if boundaries, known := verified.PureInsertionBoundaries(); !known || boundaries == nil || len(boundaries) != 0 {
+		t.Errorf("verified empty insertion boundaries = %v, known=%t", boundaries, known)
+	}
+	if boundaries, known := unknown.PureInsertionBoundaries(); known || boundaries != nil {
+		t.Errorf("unknown insertion boundaries = %v, known=%t", boundaries, known)
+	}
+}
+
+func TestVerifiedPatchCopiesInputSlices(t *testing.T) {
+	t.Parallel()
+
+	removed := []LineRange{{Start: 2, End: 4}}
+	boundaries := []int{0, 5}
+	patch, err := NewVerifiedPatch(PatchLineReconstructionVerified, removed, boundaries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed[0] = LineRange{Start: 100, End: 100}
+	boundaries[0] = 100
+
+	gotRanges := patch.RemovedOldLineIntervals()
+	if len(gotRanges) != 1 || gotRanges[0] != (LineRange{Start: 2, End: 4}) {
+		t.Errorf("stored intervals changed with caller input: %v", gotRanges)
+	}
+	gotBoundaries := patch.PureInsertionBoundaries()
+	if len(gotBoundaries) != 2 || gotBoundaries[0] != 0 || gotBoundaries[1] != 5 {
+		t.Errorf("stored insertion boundaries changed with caller input: %v", gotBoundaries)
+	}
 }
 
 func TestIdenticalBytesPatchFactsAreKnownEmpty(t *testing.T) {
@@ -409,12 +538,23 @@ func TestVerifiedPatchRejectsMalformedCollections(t *testing.T) {
 		wantErr      bool
 	}{
 		{name: "zero boundary accepted", verification: PatchLineReconstructionVerified, insertions: []int{0}},
-		{name: "extreme values do not overflow", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: maxInt, End: maxInt}}, insertions: []int{maxInt}},
+		{name: "empty intervals accept sorted boundaries", verification: PatchLineReconstructionVerified, insertions: []int{0, 2}},
+		{name: "empty boundaries accept intervals", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}}},
+		{name: "boundaries outside deleted interval", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}}, insertions: []int{0, 5}},
+		{name: "independent facts across multiple intervals", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}, {Start: 8, End: 9}}, insertions: []int{0, 5, 6, 10}},
+		{name: "maximum values without overflow", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: maxInt, End: maxInt}}, insertions: []int{maxInt - 2}},
+		{name: "maximum boundary conflicts with maximum deletion", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: maxInt, End: maxInt}}, insertions: []int{maxInt}, wantErr: true},
 		{name: "zero line", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 0, End: 1}}, wantErr: true},
 		{name: "reversed interval", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 3, End: 2}}, wantErr: true},
 		{name: "overlapping intervals", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 5}, {Start: 5, End: 8}}, wantErr: true},
 		{name: "adjacent intervals must be coalesced", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 5}, {Start: 6, End: 8}}, wantErr: true},
 		{name: "unsorted intervals", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 8, End: 9}, {Start: 2, End: 3}}, wantErr: true},
+		{name: "boundary conflicts at removed start minus one", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}}, insertions: []int{1}, wantErr: true},
+		{name: "boundary conflicts inside removed interval", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}}, insertions: []int{2}, wantErr: true},
+		{name: "boundary conflicts at removed interval end", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}}, insertions: []int{4}, wantErr: true},
+		{name: "boundary zero conflicts with first-line deletion", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 1, End: 1}}, insertions: []int{0}, wantErr: true},
+		{name: "conflict in a later interval", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}, {Start: 8, End: 9}}, insertions: []int{0, 5, 7, 10}, wantErr: true},
+		{name: "later conflicting boundary", verification: PatchLineReconstructionVerified, removed: []LineRange{{Start: 2, End: 4}, {Start: 8, End: 9}}, insertions: []int{0, 5, 8, 10}, wantErr: true},
 		{name: "negative boundary", verification: PatchLineReconstructionVerified, insertions: []int{-1}, wantErr: true},
 		{name: "duplicate boundaries", verification: PatchLineReconstructionVerified, insertions: []int{0, 0}, wantErr: true},
 		{name: "unsorted boundaries", verification: PatchLineReconstructionVerified, insertions: []int{5, 0}, wantErr: true},
@@ -481,6 +621,23 @@ func TestPatchResultRejectsInconsistentVerificationStates(t *testing.T) {
 				t.Errorf("reason = (%q,%t), want (%q,true)", reason, ok, test.reason)
 			}
 		})
+	}
+}
+
+func TestPatchResultRejectsContradictoryVerifiedPatchFacts(t *testing.T) {
+	t.Parallel()
+
+	contradictory := VerifiedPatch{
+		verification:       PatchLineReconstructionVerified,
+		removedOldLines:    []LineRange{{Start: 2, End: 4}},
+		pureInsertionLines: []int{2},
+	}
+	if _, err := NewPatchResult(PatchLineReconstructionVerified, &contradictory, ReasonNone); err == nil {
+		t.Error("PatchResult accepted internally inconsistent trusted facts")
+	}
+	result := PatchResult{verification: PatchLineReconstructionVerified, facts: contradictory, hasFacts: true}
+	if result.HasVerifiedFacts() {
+		t.Error("malformed VerifiedPatch was reported as trusted facts")
 	}
 }
 

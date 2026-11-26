@@ -53,7 +53,10 @@ type VerifiedPatch struct {
 }
 
 func NewVerifiedPatch(verification PatchVerification, removedOldLines []LineRange, pureInsertionBoundaries []int) (VerifiedPatch, error) {
-	if !verification.Verified() || !validRemovedIntervals(removedOldLines) || !validInsertionBoundaries(pureInsertionBoundaries) {
+	if !verification.Verified() ||
+		!validRemovedIntervals(removedOldLines) ||
+		!validInsertionBoundaries(pureInsertionBoundaries) ||
+		!consistentPatchFacts(removedOldLines, pureInsertionBoundaries) {
 		return VerifiedPatch{}, ErrInvalidPatchFacts
 	}
 	if verification == PatchIdenticalBytesVerified && (len(removedOldLines) != 0 || len(pureInsertionBoundaries) != 0) {
@@ -85,7 +88,10 @@ func (p VerifiedPatch) PureInsertionBoundaries() []int {
 }
 
 func (p VerifiedPatch) valid() bool {
-	if !p.verification.Verified() || !validRemovedIntervals(p.removedOldLines) || !validInsertionBoundaries(p.pureInsertionLines) {
+	if !p.verification.Verified() ||
+		!validRemovedIntervals(p.removedOldLines) ||
+		!validInsertionBoundaries(p.pureInsertionLines) ||
+		!consistentPatchFacts(p.removedOldLines, p.pureInsertionLines) {
 		return false
 	}
 	return p.verification != PatchIdenticalBytesVerified || len(p.removedOldLines) == 0 && len(p.pureInsertionLines) == 0
@@ -184,6 +190,29 @@ func validInsertionBoundaries(boundaries []int) bool {
 		if boundary < 0 || i > 0 && boundary <= boundaries[i-1] {
 			return false
 		}
+	}
+	return true
+}
+
+// consistentPatchFacts rejects insertion boundaries belonging to the same
+// contiguous edit groups as removed old lines. Both inputs are sorted, so a
+// two-pointer traversal checks all intervals and boundaries in linear time.
+func consistentPatchFacts(removed []LineRange, boundaries []int) bool {
+	intervalIndex := 0
+	boundaryIndex := 0
+	for intervalIndex < len(removed) && boundaryIndex < len(boundaries) {
+		interval := removed[intervalIndex]
+		boundary := boundaries[boundaryIndex]
+		firstContiguousBoundary := interval.Start - 1
+		if boundary < firstContiguousBoundary {
+			boundaryIndex++
+			continue
+		}
+		if boundary > interval.End {
+			intervalIndex++
+			continue
+		}
+		return false
 	}
 	return true
 }
