@@ -22,4 +22,4 @@ Original ADR files were not supplied. These decisions summarize the supplied TDD
 | ADR-016 | Reserve finalization budget | Head/visibility checks must not starve |
 | ADR-017 | Separate nonfatal warnings from missing evidence reasons | Preserve truthful completeness |
 
-Alternative considered for ADR-015: domain importing parser (violates boundary); shared generic package (unnecessary indirection now). ADR-016 alternative: spend entire budget then finalize (unsafe). ADR-017 alternative: mark any truncation partial (unnecessarily pessimistic where target evidence verified). Decisions proposed until owner accepts baseline.
+Alternative considered for ADR-015: domain importing parser (violates boundary); shared generic package (unnecessary indirection now). ADR-016 alternative: spend entire budget then finalize (unsafe). ADR-017 alternative: mark any truncation partial (unnecessarily pessimistic where target evidence verified). Owner accepted the M0.1 baseline for bounded C01 bootstrap on 2026-11-26; subsequent feature decisions remain subject to source reconciliation and review.

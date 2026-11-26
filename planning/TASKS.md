@@ -4,7 +4,7 @@ All tasks require explicit assignment; status is planning state, not evidence of
 
 | ID | Title | Dependencies | Status |
 |---|---|---|---|
-| [C01](tasks/C01.md) | Go module and offline CLI shell | M0.1 approval | pending_baseline_approval |
+| [C01](tasks/C01.md) | Go module and offline CLI shell | M0.1 approval merged + environment verification | pending_environment_verification |
 | [C02](tasks/C02.md) | Strict PR target and option parser | C01 | blocked |
 | [C03](tasks/C03.md) | Domain identities and nullable observations | C02 | blocked |
 | [C04](tasks/C04.md) | Report DTO and invariant foundation | C03 | blocked |
