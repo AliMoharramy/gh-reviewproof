@@ -8,6 +8,22 @@ import (
 
 const inspectUsageDiagnostic = "invalid inspect arguments; usage: inspect TARGET [--format terminal|json|markdown] [--unresolved]\n"
 
+const (
+	urlTargetPrefix            = "https://github.com/"
+	pullPathComponent          = "pull"
+	maxOwnerBytes              = 39
+	maxRepositoryBytes         = 100
+	maxPRNumberBytes           = 10
+	pathSeparatorBytes         = 1
+	hashSeparatorBytes         = 1
+	optionalTrailingSlashBytes = 1
+)
+
+const (
+	maxShorthandTargetBytes = maxOwnerBytes + pathSeparatorBytes + maxRepositoryBytes + hashSeparatorBytes + maxPRNumberBytes
+	maxURLTargetBytes       = len(urlTargetPrefix) + maxOwnerBytes + pathSeparatorBytes + maxRepositoryBytes + pathSeparatorBytes + len(pullPathComponent) + pathSeparatorBytes + maxPRNumberBytes + optionalTrailingSlashBytes
+)
+
 type prTarget struct {
 	owner      string
 	repository string
@@ -86,18 +102,24 @@ func parseInspectArgs(args []string) (inspectArgs, error) {
 }
 
 func parseTarget(input string) (prTarget, error) {
+	if len(input) > maxURLTargetBytes {
+		return prTarget{}, errInvalidInspectArguments
+	}
+	isURL := strings.HasPrefix(input, urlTargetPrefix)
+	if !isURL && len(input) > maxShorthandTargetBytes {
+		return prTarget{}, errInvalidInspectArguments
+	}
 	if strings.Contains(input, "%") {
 		return prTarget{}, errInvalidInspectArguments
 	}
 
 	var owner, repository, rawNumber string
-	const urlPrefix = "https://github.com/"
-	if strings.HasPrefix(input, urlPrefix) {
-		parts := strings.Split(strings.TrimPrefix(input, urlPrefix), "/")
+	if isURL {
+		parts := strings.Split(input[len(urlTargetPrefix):], "/")
 		if len(parts) == 5 && parts[4] == "" {
 			parts = parts[:4]
 		}
-		if len(parts) != 4 || parts[2] != "pull" {
+		if len(parts) != 4 || parts[2] != pullPathComponent {
 			return prTarget{}, errInvalidInspectArguments
 		}
 		owner, repository, rawNumber = parts[0], parts[1], parts[3]
@@ -125,7 +147,7 @@ func parseTarget(input string) (prTarget, error) {
 }
 
 func validOwner(owner string) bool {
-	if len(owner) == 0 || len(owner) > 39 || !isASCIIAlphanumeric(owner[0]) || !isASCIIAlphanumeric(owner[len(owner)-1]) {
+	if len(owner) == 0 || len(owner) > maxOwnerBytes || !isASCIIAlphanumeric(owner[0]) || !isASCIIAlphanumeric(owner[len(owner)-1]) {
 		return false
 	}
 	for index := 0; index < len(owner); index++ {
@@ -137,7 +159,7 @@ func validOwner(owner string) bool {
 }
 
 func validRepository(repository string) bool {
-	if len(repository) == 0 || len(repository) > 100 || repository == "." || repository == ".." {
+	if len(repository) == 0 || len(repository) > maxRepositoryBytes || repository == "." || repository == ".." {
 		return false
 	}
 	for index := 0; index < len(repository); index++ {
@@ -150,7 +172,7 @@ func validRepository(repository string) bool {
 }
 
 func parsePRNumber(raw string) (int32, error) {
-	if len(raw) == 0 || raw[0] == '0' || len(raw) > 10 {
+	if len(raw) == 0 || raw[0] == '0' || len(raw) > maxPRNumberBytes {
 		return 0, errInvalidInspectArguments
 	}
 	for index := 0; index < len(raw); index++ {

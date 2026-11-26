@@ -17,6 +17,12 @@ var (
 func TestInspectAcceptsSupportedTargetForms(t *testing.T) {
 	maxOwner := strings.Repeat("a", 39)
 	maxRepo := strings.Repeat("r", 100)
+	maxNumber := "2147483647"
+	maxURL := "https://github.com/" + maxOwner + "/" + maxRepo + "/pull/" + maxNumber + "/"
+	maxShorthand := maxOwner + "/" + maxRepo + "#" + maxNumber
+	if len(maxURL) != 176 || len(maxShorthand) != 151 {
+		t.Fatalf("maximum target fixture lengths = URL:%d shorthand:%d, want URL:176 shorthand:151", len(maxURL), len(maxShorthand))
+	}
 	tests := []struct {
 		name string
 		args []string
@@ -32,6 +38,8 @@ func TestInspectAcceptsSupportedTargetForms(t *testing.T) {
 		{name: "single character names", args: []string{"inspect", "a/r#1"}},
 		{name: "maximum name lengths", args: []string{"inspect", maxOwner + "/" + maxRepo + "#1"}},
 		{name: "maximum PR number", args: []string{"inspect", "owner/repo#2147483647"}},
+		{name: "maximum-length URL with trailing slash", args: []string{"inspect", maxURL}},
+		{name: "maximum-length shorthand", args: []string{"inspect", maxShorthand}},
 		{name: "repository punctuation", args: []string{"inspect", "a--b/.repo_2.#1"}},
 	}
 
@@ -61,6 +69,13 @@ func TestInspectAcceptsSupportedTargetForms(t *testing.T) {
 func TestInspectRejectsMalformedTargets(t *testing.T) {
 	maxOwner := strings.Repeat("a", 40)
 	maxRepo := strings.Repeat("r", 101)
+	validMaxOwner := strings.Repeat("a", 39)
+	validMaxRepo := strings.Repeat("r", 100)
+	maxURL := "https://github.com/" + validMaxOwner + "/" + validMaxRepo + "/pull/2147483647/"
+	maxShorthand := validMaxOwner + "/" + validMaxRepo + "#2147483647"
+	if len(maxURL) != 176 || len(maxShorthand) != 151 {
+		t.Fatalf("maximum target fixture lengths = URL:%d shorthand:%d, want URL:176 shorthand:151", len(maxURL), len(maxShorthand))
+	}
 	tests := []struct {
 		name   string
 		target string
@@ -120,6 +135,10 @@ func TestInspectRejectsMalformedTargets(t *testing.T) {
 		{name: "repository dotdot", target: "owner/..#1"},
 		{name: "owner length over limit", target: maxOwner + "/repo#1"},
 		{name: "repository length over limit", target: "owner/" + maxRepo + "#1"},
+		{name: "URL one byte beyond target limit", target: maxURL + "x"},
+		{name: "shorthand one byte beyond target limit", target: maxShorthand + "x"},
+		{name: "very long slash-heavy malformed URL", target: "https://github.com/" + strings.Repeat("/", 1<<16)},
+		{name: "very long malformed shorthand", target: "owner/" + strings.Repeat("/", 1<<16) + "#1"},
 	}
 
 	for _, test := range tests {
@@ -233,6 +252,12 @@ func FuzzParseTarget(f *testing.F) {
 		}
 		if strings.Contains(input, "%") {
 			t.Fatal("accepted input containing percent escape marker")
+		}
+		number := strconv.FormatInt(int64(target.number), 10)
+		shorthand := target.owner + "/" + target.repository + "#" + number
+		url := "https://github.com/" + target.owner + "/" + target.repository + "/pull/" + number
+		if input != shorthand && input != url && input != url+"/" {
+			t.Fatalf("accepted input is not an exact supported form: %q", input)
 		}
 		for _, character := range input {
 			if unicode.IsControl(character) {

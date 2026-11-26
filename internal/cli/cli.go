@@ -9,6 +9,12 @@ const helpText = "Usage: gh-reviewproof <command>\n\nCommands:\n  inspect   Not 
 
 const versionText = "gh-reviewproof 0.1.0-alpha (development)\n"
 
+const (
+	maxUnknownCommandBytes           = 64
+	maxUnknownCommandDiagnosticBytes = 320
+	unknownCommandTooLongDiagnostic  = "unknown command: input is too long\n"
+)
+
 // Run dispatches the supported CLI behavior and returns the process exit code.
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -39,6 +45,18 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	_, _ = fmt.Fprintf(stderr, "unknown command: %q\n", args[0])
+	_, _ = io.WriteString(stderr, unknownCommandDiagnostic(args[0]))
 	return 2
+}
+
+func unknownCommandDiagnostic(command string) string {
+	if len(command) > maxUnknownCommandBytes {
+		return unknownCommandTooLongDiagnostic
+	}
+
+	diagnostic := fmt.Sprintf("unknown command: %q\n", command)
+	if len(diagnostic) > maxUnknownCommandDiagnosticBytes {
+		return unknownCommandTooLongDiagnostic
+	}
+	return diagnostic
 }

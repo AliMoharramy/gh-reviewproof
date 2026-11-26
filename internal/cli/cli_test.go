@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -78,6 +79,67 @@ func TestMissingAndUnknownCommandsWriteDiagnosticsToStderr(t *testing.T) {
 	}
 }
 
+func TestUnknownCommandDiagnosticsAreBoundedAndEscapeControls(t *testing.T) {
+	oversized := strings.Repeat("x", 1<<20)
+	tests := []struct {
+		name           string
+		command        string
+		wantStderr     string
+		mustNotEchoRaw bool
+		wantEscapedESC bool
+	}{
+		{
+			name:       "ordinary command preserves C01 diagnostic",
+			command:    "not-a-command",
+			wantStderr: "unknown command: \"not-a-command\"\n",
+		},
+		{
+			name:           "oversized command uses fixed diagnostic",
+			command:        oversized,
+			wantStderr:     "unknown command: input is too long\n",
+			mustNotEchoRaw: true,
+		},
+		{
+			name:           "ESC is escaped",
+			command:        "bad\x1b[2J",
+			wantStderr:     "unknown command: \"bad\\x1b[2J\"\n",
+			wantEscapedESC: true,
+		},
+	}
+
+	const maxDiagnosticBytes = 320
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+
+			code := Run([]string{test.command}, &stdout, &stderr)
+
+			if code != 2 {
+				t.Errorf("Run() exit code = %d, want 2", code)
+			}
+			if got := stdout.String(); got != "" {
+				t.Errorf("Run() stdout = %q, want empty", got)
+			}
+			got := stderr.String()
+			if got != test.wantStderr {
+				t.Errorf("Run() stderr length = %d, want %q", len(got), test.wantStderr)
+			}
+			if len(got) > maxDiagnosticBytes {
+				t.Errorf("Run() diagnostic length = %d, want <= %d", len(got), maxDiagnosticBytes)
+			}
+			if test.mustNotEchoRaw && strings.Contains(got, test.command) {
+				t.Error("Run() diagnostic echoed oversized raw command")
+			}
+			if strings.ContainsRune(got, '\x1b') {
+				t.Error("Run() diagnostic contains an unescaped ESC character")
+			}
+			if test.wantEscapedESC && !strings.Contains(got, `\x1b`) {
+				t.Error("Run() diagnostic does not show the escaped ESC marker")
+			}
+		})
+	}
+}
 func TestInspectIsExplicitlyNotImplemented(t *testing.T) {
 	tests := []struct {
 		name string
@@ -175,6 +237,9 @@ func TestInspectInvalidInputDiagnosticIsBoundedAndDoesNotEchoInput(t *testing.T)
 	}
 	if got := stderr.String(); got == "" || len(got) > 256 || bytes.Contains([]byte(got), []byte(raw)) {
 		t.Errorf("Run() stderr is not a bounded safe diagnostic: length=%d", len(got))
+	}
+	if bytes.Contains(stderr.Bytes(), []byte{0x1b}) {
+		t.Error("Run() stderr contains the raw ESC character")
 	}
 }
 
