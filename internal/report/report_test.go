@@ -1,0 +1,706 @@
+package report_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/report"
+)
+
+func TestContractFixtures(t *testing.T) {
+	tests := []struct {
+		name    string
+		wantErr bool
+	}{
+		{name: "complete.json"},
+		{name: "partial.json"},
+		{name: "invalid-semantic.json", wantErr: true},
+		{name: "invalid-missing-recheck.json", wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := report.Decode(readFixture(t, test.name))
+			if (err != nil) != test.wantErr {
+				t.Fatalf("Decode() error = %v, wantErr %t", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestNullableValuesAndKnownEmptyArraysRoundTrip(t *testing.T) {
+	complete, err := report.Decode(readFixture(t, "complete.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !complete.Records[0].Evidence.ChangedOldRanges.Known || complete.Records[0].Evidence.ChangedOldRanges.Value == nil {
+		t.Fatal("JSON [] must be a known, non-nil empty interval collection")
+	}
+	if len(complete.Records[0].Evidence.ChangedOldRanges.Value) != 0 {
+		t.Fatalf("unchanged fixture ranges = %v, want empty", complete.Records[0].Evidence.ChangedOldRanges.Value)
+	}
+
+	partialDoc := fixtureDocument(t, "partial.json")
+	state := recordObject(t, partialDoc)["platform_state"].(map[string]any)
+	state["resolved"] = nil
+	state["outdated"] = false
+	state["author_reply_observed"] = true
+	setRecord(partialDoc, "comment_id", "900719925474099312345678901234567890123456789")
+	partial, err := report.Decode(encodeDocument(t, partialDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotState := partial.Records[0].PlatformState
+	if gotState.Resolved.Known || !gotState.Outdated.Known || gotState.Outdated.Value || !gotState.AuthorReplyObserved.Known || !gotState.AuthorReplyObserved.Value {
+		t.Fatalf("nullable platform state lost null/false/true: %+v", gotState)
+	}
+	if partial.Records[0].Evidence.ChangedOldRanges.Known || partial.Records[0].Evidence.InsertionBoundaries.Known {
+		t.Fatal("JSON null range collections became known-empty collections")
+	}
+	if partial.RecheckedHeadSHA.Known || partial.RecheckedHeadSHA.Value != "" {
+		t.Fatalf("rechecked head null representation = %+v, want present nullable value", partial.RecheckedHeadSHA)
+	}
+	if partial.Records[0].CommentID.Value != "900719925474099312345678901234567890123456789" {
+		t.Fatalf("large decimal ID changed: %q", partial.Records[0].CommentID.Value)
+	}
+
+	encoded, err := report.Marshal(partial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodedAgain, err := report.Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(partial, decodedAgain) {
+		t.Fatalf("nullable round trip changed DTO\nfirst:  %#v\nsecond: %#v", partial, decodedAgain)
+	}
+}
+
+func TestDecodeAcceptsPositiveContractCases(t *testing.T) {
+	tests := []struct {
+		name string
+		doc  func(*testing.T) map[string]any
+	}{
+		{name: "complete unchanged report", doc: completeDocument},
+		{name: "partial unknown evidence", doc: partialDocument},
+		{name: "valid overlap classification", doc: overlapDocument},
+		{name: "valid adjacent insertion classification", doc: adjacentInsertionDocument},
+		{name: "valid change elsewhere", doc: baseChangedDocument},
+		{name: "valid tied nearest intervals", doc: tiedNearestDocument},
+		{name: "valid unsupported anchor retained as partial", doc: unsupportedAnchorDocument},
+		{name: "valid rename file-level case", doc: renameDocument},
+		{name: "valid removal file-level case", doc: removalDocument},
+		{name: "valid unresolved filter keeps false and null", doc: unresolvedDocument},
+		{name: "valid zero selected records", doc: zeroSelectedDocument},
+		{name: "zero selected preserves global collection limitations", doc: zeroSelectedWithIncompleteCollectionsDocument},
+		{name: "complete report with comparison warning", doc: truncatedWarningDocument},
+		{name: "partial selected evidence with truncation limitation", doc: missingTruncationDocument},
+		{name: "tool version is independent of schema version", doc: independentToolVersionDocument},
+		{name: "exact integral JSON number spellings", doc: integralNumberSpellingDocument},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := report.Decode(encodeDocument(t, test.doc(t))); err != nil {
+				t.Fatalf("Decode() rejected valid report: %v", err)
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsContractViolations(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{name: "unsupported schema version", mutate: func(doc map[string]any) { doc["schema_version"] = "0.2.0" }},
+		{name: "missing required nullable field", mutate: func(doc map[string]any) { delete(doc, "rechecked_head_sha") }},
+		{name: "missing required false field", mutate: func(doc map[string]any) { delete(globalCoverage(doc), "thread_state_atomic") }},
+		{name: "null required false field", mutate: func(doc map[string]any) { globalCoverage(doc)["thread_state_atomic"] = nil }},
+		{name: "missing required zero field", mutate: func(doc map[string]any) { delete(globalCoverage(doc), "selected_record_count") }},
+		{name: "wrong field type", mutate: func(doc map[string]any) { doc["pull_request"] = "1" }},
+		{name: "unknown top-level property", mutate: func(doc map[string]any) { doc["diagnostic"] = "not in schema" }},
+		{name: "unknown nested property", mutate: func(doc map[string]any) { globalCoverage(doc)["extra"] = true }},
+		{name: "incorrect interval tuple length", mutate: func(doc map[string]any) { evidence(doc)["changed_old_ranges"] = []any{[]any{json.Number("1")}} }},
+		{name: "uppercase SHA is not canonical", mutate: func(doc map[string]any) { doc["head_sha"] = strings.Repeat("A", 40) }},
+		{name: "invalid decimal comment ID", mutate: func(doc map[string]any) { setRecord(doc, "comment_id", "01") }},
+		{name: "invalid source URL", mutate: func(doc map[string]any) { doc["source_url"] = "https://github.com/example/synthetic/pull/1?x=1" }},
+		{name: "source URL repository mismatch", mutate: func(doc map[string]any) { doc["source_url"] = "https://github.com/other/repo/pull/1" }},
+		{name: "record URL pull request mismatch", mutate: func(doc map[string]any) {
+			recordObject(t, doc)["source_url"] = "https://github.com/example/synthetic/pull/2"
+		}},
+		{name: "invalid timestamp", mutate: func(doc map[string]any) { doc["capture_started_at"] = "yesterday" }},
+		{name: "capture finish before start", mutate: func(doc map[string]any) { doc["capture_finished_at"] = "2026-11-25T23:59:59Z" }},
+		{name: "invalid state enum", mutate: func(doc map[string]any) { doc["pr_state"] = "draft" }},
+		{name: "invalid provenance constant", mutate: func(doc map[string]any) { provenance(doc)["rest_api_version"] = "2022-11-28" }},
+		{name: "invalid reason vocabulary", mutate: func(doc map[string]any) { globalCoverage(doc)["reasons"] = []any{"invented_reason"} }},
+		{name: "duplicate global reasons", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["reasons"] = []any{"head_recheck_failed", "head_recheck_failed"}
+		}},
+		{name: "duplicate warning", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["warnings"] = []any{"comparison_truncated", "comparison_truncated"}
+		}},
+		{name: "negative count", mutate: func(doc map[string]any) { globalCoverage(doc)["observed_record_count"] = json.Number("-1") }},
+		{name: "count arithmetic mismatch", mutate: func(doc map[string]any) { globalCoverage(doc)["omitted_record_count"] = json.Number("1") }},
+		{name: "count arithmetic overflow boundary", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["selected_record_count"] = json.Number("9223372036854775807")
+			globalCoverage(doc)["omitted_record_count"] = json.Number("1")
+		}},
+		{name: "pull request integer overflow", mutate: func(doc map[string]any) { doc["pull_request"] = json.Number("2147483648") }},
+		{name: "fractional pull request number", mutate: func(doc map[string]any) { doc["pull_request"] = json.Number("1.5") }},
+		{name: "count outside signed integer range", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["observed_record_count"] = json.Number("9223372036854775808")
+		}},
+		{name: "duplicate record IDs", mutate: func(doc map[string]any) { duplicateRecord(t, doc) }},
+		{name: "omitted records without filter", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["selected_record_count"] = json.Number("0")
+			globalCoverage(doc)["omitted_record_count"] = json.Number("1")
+			doc["records"] = []any{}
+		}},
+		{name: "resolved true selected under unresolved filter", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["unresolved_filter"] = true
+			recordObject(t, doc)["platform_state"].(map[string]any)["resolved"] = true
+		}},
+		{name: "complete status with incomplete collection", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["rest_comments"] = "partial"
+			globalCoverage(doc)["reasons"] = []any{"incomplete_comments"}
+		}},
+		{name: "matched head with changed recheck", mutate: func(doc map[string]any) { doc["rechecked_head_sha"] = strings.Repeat("c", 40) }},
+		{name: "changed head with equal recheck", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["report_status"] = "partial"
+			globalCoverage(doc)["head_consistency"] = "changed"
+			globalCoverage(doc)["reasons"] = []any{"head_changed"}
+		}},
+		{name: "unverified head with non-null recheck", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["report_status"] = "partial"
+			globalCoverage(doc)["head_consistency"] = "unverified"
+			globalCoverage(doc)["reasons"] = []any{"head_recheck_failed"}
+			doc["rechecked_head_sha"] = strings.Repeat("a", 40)
+			rec := recordObject(t, doc)
+			rec["evidence"] = map[string]any{"classification": "unknown", "file_changed": nil, "direct_overlap": nil, "nearest_changed_old_line_distance": nil, "nearest_changed_old_lines": nil, "changed_old_ranges": nil, "insertion_boundaries": nil, "adjacent_insertion": nil, "patch_verification": "unavailable"}
+			rec["coverage"].(map[string]any)["range_evidence"] = "unknown"
+			rec["coverage"].(map[string]any)["reasons"] = []any{"head_recheck_failed"}
+		}},
+		{name: "head inconsistency retains definitive verdict", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["report_status"] = "partial"
+			globalCoverage(doc)["head_consistency"] = "changed"
+			globalCoverage(doc)["reasons"] = []any{"head_changed"}
+			doc["rechecked_head_sha"] = strings.Repeat("c", 40)
+		}},
+		{name: "record provenance head mismatch", mutate: func(doc map[string]any) { provenance(doc)["head_sha"] = strings.Repeat("c", 40) }},
+		{name: "invalid anchor with definitive evidence", mutate: func(doc map[string]any) { recordObject(t, doc)["anchor"].(map[string]any)["side"] = "LEFT" }},
+		{name: "invalid anchor with definitive range verdict", mutate: func(doc map[string]any) {
+			copyInto(doc, overlapDocument(t))
+			recordObject(t, doc)["anchor"].(map[string]any)["side"] = "LEFT"
+		}},
+		{name: "unverified patch with definitive range", mutate: func(doc map[string]any) {
+			e := evidence(doc)
+			e["classification"] = "range_overlap_observed"
+			e["file_changed"] = true
+			e["direct_overlap"] = true
+			e["nearest_changed_old_line_distance"] = json.Number("0")
+			e["nearest_changed_old_lines"] = []any{[]any{json.Number("1"), json.Number("1")}}
+			e["changed_old_ranges"] = []any{[]any{json.Number("1"), json.Number("1")}}
+			e["patch_verification"] = "unavailable"
+		}},
+		{name: "unknown classification without record reason", mutate: func(doc map[string]any) {
+			partial := partialDocument(t)
+			copyInto(doc, partial)
+			recordCoverage(doc)["reasons"] = []any{}
+		}},
+		{name: "unknown classification with known ranges", mutate: func(doc map[string]any) {
+			partial := partialDocument(t)
+			copyInto(doc, partial)
+			evidence(doc)["changed_old_ranges"] = []any{}
+		}},
+		{name: "unsorted removed intervals", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["changed_old_ranges"] = []any{interval(6, 6), interval(5, 5)}
+		}},
+		{name: "overlapping removed intervals", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["changed_old_ranges"] = []any{interval(5, 7), interval(7, 9)}
+		}},
+		{name: "adjacent removed intervals are not coalesced", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["changed_old_ranges"] = []any{interval(5, 5), interval(6, 6)}
+		}},
+		{name: "negative insertion boundary", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["insertion_boundaries"] = []any{json.Number("-1")}
+		}},
+		{name: "duplicate insertion boundaries", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["insertion_boundaries"] = []any{json.Number("0"), json.Number("0")}
+		}},
+		{name: "unsorted insertion boundaries", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["insertion_boundaries"] = []any{json.Number("3"), json.Number("1")}
+		}},
+		{name: "insertion boundary conflicts with removed interval", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["changed_old_ranges"] = []any{interval(2, 4)}
+			evidence(doc)["nearest_changed_old_lines"] = []any{interval(2, 4)}
+			evidence(doc)["nearest_changed_old_line_distance"] = json.Number("1")
+			evidence(doc)["insertion_boundaries"] = []any{json.Number("1")}
+		}},
+		{name: "incorrect direct overlap", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["changed_old_ranges"] = []any{interval(1, 1)}
+			evidence(doc)["nearest_changed_old_lines"] = []any{interval(1, 1)}
+			evidence(doc)["nearest_changed_old_line_distance"] = json.Number("0")
+			evidence(doc)["direct_overlap"] = false
+		}},
+		{name: "incorrect nearest distance", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["nearest_changed_old_line_distance"] = json.Number("3")
+		}},
+		{name: "incomplete nearest distance ties", mutate: func(doc map[string]any) {
+			copyInto(doc, tiedNearestDocument(t))
+			evidence(doc)["nearest_changed_old_lines"] = []any{interval(10, 19)}
+		}},
+		{name: "incorrect adjacent insertion assertion", mutate: func(doc map[string]any) {
+			changed := baseChangedDocument(t)
+			copyInto(doc, changed)
+			evidence(doc)["insertion_boundaries"] = []any{json.Number("2")}
+			evidence(doc)["adjacent_insertion"] = true
+			evidence(doc)["classification"] = "adjacent_insertion_observed"
+		}},
+		{name: "classification contradicts structural facts", mutate: func(doc map[string]any) { evidence(doc)["classification"] = "change_elsewhere_in_file" }},
+		{name: "unchanged classification with changed file", mutate: func(doc map[string]any) { evidence(doc)["file_changed"] = true }},
+		{name: "identical bytes with different blob identities", mutate: func(doc map[string]any) { provenance(doc)["head_blob"] = strings.Repeat("c", 40) }},
+		{name: "identical bytes with file changed", mutate: func(doc map[string]any) { evidence(doc)["file_changed"] = true }},
+		{name: "truncated comparison missing warning", mutate: func(doc map[string]any) { provenance(doc)["compare_file_list_coverage"] = "potentially_truncated" }},
+		{name: "truncation reason without missing selected evidence", mutate: func(doc map[string]any) {
+			globalCoverage(doc)["report_status"] = "partial"
+			globalCoverage(doc)["reasons"] = []any{"comparison_truncated"}
+			globalCoverage(doc)["warnings"] = []any{"comparison_truncated"}
+			provenance(doc)["compare_file_list_coverage"] = "potentially_truncated"
+		}},
+		{name: "head inconsistency retains verified patch state", mutate: func(doc map[string]any) {
+			partial := partialDocument(t)
+			copyInto(doc, partial)
+			evidence(doc)["patch_verification"] = "line_reconstruction_verified"
+		}},
+		{name: "unapproved semantic claim", mutate: func(doc map[string]any) { recordObject(t, doc)["semantic_verification"] = "fixed" }},
+		{name: "human review disabled", mutate: func(doc map[string]any) { recordObject(t, doc)["requires_human_review"] = false }},
+		{name: "thread state claims atomicity", mutate: func(doc map[string]any) { globalCoverage(doc)["thread_state_atomic"] = true }},
+		{name: "invalid definitive repository path", mutate: func(doc map[string]any) { recordObject(t, doc)["anchor"].(map[string]any)["path"] = "../escape.go" }},
+		{name: "malformed known blob identity", mutate: func(doc map[string]any) { provenance(doc)["old_blob"] = "short" }},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			doc := fixtureDocument(t, "complete.json")
+			if test.mutate != nil {
+				test.mutate(doc)
+			}
+			if _, err := report.Decode(encodeDocument(t, doc)); err == nil {
+				t.Fatal("Decode() accepted invalid report")
+			}
+		})
+	}
+}
+
+func TestDecodeRejectsAmbiguousRawJSON(t *testing.T) {
+	fixture := string(readFixture(t, "complete.json"))
+	duplicate := strings.Replace(fixture, `"schema_version": "0.1.0",`, `"schema_version": "0.1.0", "schema_version": "0.1.0",`, 1)
+	badSurrogate := strings.Replace(fixture, "\"tool_version\": \"0.1.0-alpha\",", "\"tool_version\": \"\\uD800\",", 1)
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{name: "duplicate object key", data: []byte(duplicate)},
+		{name: "unpaired Unicode surrogate escape", data: []byte(badSurrogate)},
+		{name: "trailing JSON value", data: []byte(fixture + `{}`)},
+		{name: "non-object report", data: []byte(`null`)},
+		{name: "truncated JSON", data: []byte(`{"schema_version":`)},
+		{name: "invalid UTF-8", data: append([]byte(fixture), 0xff)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := report.Decode(test.data); err == nil {
+				t.Fatal("Decode() accepted ambiguous or malformed JSON")
+			}
+		})
+	}
+}
+
+func TestDecodeDoesNotPanicOnMalformedInputs(t *testing.T) {
+	inputs := [][]byte{nil, {}, []byte("{"), []byte("[]"), []byte(`{"records": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}`)}
+	for i, input := range inputs {
+		t.Run(fmt.Sprintf("input_%d", i), func(t *testing.T) {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					t.Fatalf("Decode() panicked: %v", recovered)
+				}
+			}()
+			if _, err := report.Decode(input); err == nil {
+				t.Fatal("Decode() accepted malformed input")
+			}
+		})
+	}
+}
+
+func TestValidateAndMarshalRejectMutatedDTO(t *testing.T) {
+	decoded, err := report.Decode(readFixture(t, "complete.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded.Coverage.ThreadStateAtomic = true
+	if err := decoded.Validate(); err == nil {
+		t.Fatal("Validate() accepted thread_state_atomic=true")
+	}
+	if _, err := report.Marshal(decoded); err == nil {
+		t.Fatal("Marshal() serialized an invalid report")
+	}
+}
+
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	path := filepath.Join("..", "..", "testdata", "contracts", name)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func fixtureDocument(t *testing.T, name string) map[string]any {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(readFixture(t, name)))
+	decoder.UseNumber()
+	var doc map[string]any
+	if err := decoder.Decode(&doc); err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func encodeDocument(t *testing.T, doc map[string]any) []byte {
+	t.Helper()
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func completeDocument(t *testing.T) map[string]any {
+	t.Helper()
+	return fixtureDocument(t, "complete.json")
+}
+
+func partialDocument(t *testing.T) map[string]any {
+	t.Helper()
+	return fixtureDocument(t, "partial.json")
+}
+
+func baseChangedDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	setChangedSnapshot(doc)
+	e := evidence(doc)
+	e["classification"] = "change_elsewhere_in_file"
+	e["file_changed"] = true
+	e["direct_overlap"] = false
+	e["nearest_changed_old_line_distance"] = json.Number("4")
+	e["nearest_changed_old_lines"] = []any{interval(5, 5)}
+	e["changed_old_ranges"] = []any{interval(5, 5)}
+	e["insertion_boundaries"] = []any{}
+	e["adjacent_insertion"] = false
+	e["patch_verification"] = "line_reconstruction_verified"
+	return doc
+}
+
+func overlapDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	e := evidence(doc)
+	e["classification"] = "range_overlap_observed"
+	e["direct_overlap"] = true
+	e["nearest_changed_old_line_distance"] = json.Number("0")
+	e["nearest_changed_old_lines"] = []any{interval(1, 2)}
+	e["changed_old_ranges"] = []any{interval(1, 2)}
+	return doc
+}
+
+func adjacentInsertionDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	e := evidence(doc)
+	e["classification"] = "adjacent_insertion_observed"
+	e["direct_overlap"] = false
+	e["nearest_changed_old_line_distance"] = nil
+	e["nearest_changed_old_lines"] = []any{}
+	e["changed_old_ranges"] = []any{}
+	e["insertion_boundaries"] = []any{json.Number("0")}
+	e["adjacent_insertion"] = true
+	return doc
+}
+
+func tiedNearestDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	anchor := recordObject(t, doc)["anchor"].(map[string]any)
+	anchor["start"] = json.Number("20")
+	anchor["end"] = json.Number("25")
+	e := evidence(doc)
+	e["classification"] = "change_elsewhere_in_file"
+	e["direct_overlap"] = false
+	e["nearest_changed_old_line_distance"] = json.Number("1")
+	e["nearest_changed_old_lines"] = []any{interval(10, 19), interval(26, 30)}
+	e["changed_old_ranges"] = []any{interval(10, 19), interval(26, 30)}
+	e["insertion_boundaries"] = []any{}
+	e["adjacent_insertion"] = false
+	return doc
+}
+
+func unsupportedAnchorDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := partialDocument(t)
+	anchor := recordObject(t, doc)["anchor"].(map[string]any)
+	anchor["side"] = "LEFT"
+	anchor["start_side"] = "LEFT"
+	appendReason(t, recordCoverage(doc), "unsupported_anchor_side")
+	return doc
+}
+
+func renameDocument(t *testing.T) map[string]any {
+	t.Helper()
+	return fileLevelDocument(t, "file_renamed", "unsupported_rename")
+}
+
+func removalDocument(t *testing.T) map[string]any {
+	t.Helper()
+	return fileLevelDocument(t, "file_removed", "file_removed")
+}
+
+func fileLevelDocument(t *testing.T, classification, reason string) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	prov := provenance(doc)
+	prov["sources"] = []any{"rest_pr", "rest_comments", "graphql_threads", "rest_compare", "rest_contents", "rest_git_commit", "rest_git_tree"}
+	prov["old_blob"] = strings.Repeat("b", 40)
+	if classification == "file_removed" {
+		prov["head_blob"] = nil
+	} else {
+		prov["head_blob"] = strings.Repeat("b", 40)
+	}
+	globalCoverage(doc)["report_status"] = "partial"
+	e := evidence(doc)
+	e["classification"] = classification
+	e["file_changed"] = true
+	e["direct_overlap"] = nil
+	e["nearest_changed_old_line_distance"] = nil
+	e["nearest_changed_old_lines"] = nil
+	e["changed_old_ranges"] = nil
+	e["insertion_boundaries"] = nil
+	e["adjacent_insertion"] = nil
+	e["patch_verification"] = "not_applicable"
+	rc := recordCoverage(doc)
+	rc["range_evidence"] = "partial"
+	appendReason(t, rc, reason)
+	return doc
+}
+
+func unresolvedDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	first := recordObject(t, doc)
+	second := cloneJSONValue(t, first).(map[string]any)
+	second["record_id"] = "synthetic-2"
+	second["thread_id"] = "synthetic-thread-2"
+	second["comment_id"] = "2"
+	second["comment_node_id"] = "synthetic-node-2"
+	second["source_url"] = "https://github.com/example/synthetic/pull/1#discussion_r2"
+	second["platform_state"].(map[string]any)["resolved"] = nil
+	doc["records"] = append(doc["records"].([]any), second)
+	globalCoverage(doc)["unresolved_filter"] = true
+	globalCoverage(doc)["report_status"] = "partial"
+	globalCoverage(doc)["thread_enumeration"] = "partial"
+	globalCoverage(doc)["reasons"] = []any{"incomplete_threads"}
+	globalCoverage(doc)["observed_record_count"] = json.Number("2")
+	globalCoverage(doc)["selected_record_count"] = json.Number("2")
+	return doc
+}
+
+func zeroSelectedDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	doc["records"] = []any{}
+	globalCoverage(doc)["unresolved_filter"] = true
+	globalCoverage(doc)["selected_record_count"] = json.Number("0")
+	globalCoverage(doc)["omitted_record_count"] = json.Number("1")
+	return doc
+}
+
+func zeroSelectedWithIncompleteCollectionsDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	doc["records"] = []any{}
+	coverage := globalCoverage(doc)
+	coverage["report_status"] = "partial"
+	coverage["rest_comments"] = "partial"
+	coverage["thread_enumeration"] = "partial"
+	coverage["observed_record_count"] = json.Number("0")
+	coverage["selected_record_count"] = json.Number("0")
+	coverage["omitted_record_count"] = json.Number("0")
+	coverage["reasons"] = []any{"incomplete_comments", "incomplete_threads"}
+	return doc
+}
+
+func truncatedWarningDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	e := evidence(doc)
+	e["classification"] = "file_unchanged"
+	e["file_changed"] = false
+	e["direct_overlap"] = false
+	e["nearest_changed_old_line_distance"] = nil
+	e["nearest_changed_old_lines"] = []any{}
+	e["changed_old_ranges"] = []any{}
+	e["insertion_boundaries"] = []any{}
+	e["adjacent_insertion"] = false
+	e["patch_verification"] = "identical_bytes_verified"
+	provenance(doc)["old_blob"] = strings.Repeat("b", 40)
+	provenance(doc)["head_blob"] = strings.Repeat("b", 40)
+	provenance(doc)["compare_file_list_coverage"] = "potentially_truncated"
+	globalCoverage(doc)["warnings"] = []any{"comparison_truncated"}
+	return doc
+}
+
+func missingTruncationDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := baseChangedDocument(t)
+	globalCoverage(doc)["report_status"] = "partial"
+	globalCoverage(doc)["reasons"] = []any{"comparison_truncated"}
+	globalCoverage(doc)["warnings"] = []any{"comparison_truncated"}
+	e := evidence(doc)
+	e["classification"] = "unknown"
+	e["direct_overlap"] = nil
+	e["nearest_changed_old_line_distance"] = nil
+	e["nearest_changed_old_lines"] = nil
+	e["changed_old_ranges"] = nil
+	e["insertion_boundaries"] = nil
+	e["adjacent_insertion"] = nil
+	e["patch_verification"] = "unavailable"
+	recordCoverage(doc)["range_evidence"] = "partial"
+	appendReason(t, recordCoverage(doc), "comparison_truncated")
+	provenance(doc)["compare_file_list_coverage"] = "potentially_truncated"
+	return doc
+}
+
+func independentToolVersionDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	doc["tool_version"] = "9.8.7-dev"
+	return doc
+}
+
+func integralNumberSpellingDocument(t *testing.T) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	doc["pull_request"] = json.Number("1.0")
+	coverage := globalCoverage(doc)
+	coverage["observed_thread_count"] = json.Number("1e0")
+	coverage["observed_record_count"] = json.Number("1.0")
+	anchor := recordObject(t, doc)["anchor"].(map[string]any)
+	anchor["start"] = json.Number("1.0")
+	anchor["end"] = json.Number("1e0")
+	return doc
+}
+
+func setChangedSnapshot(doc map[string]any) {
+	head := strings.Repeat("c", 40)
+	doc["head_sha"] = head
+	doc["rechecked_head_sha"] = head
+	record := doc["records"].([]any)[0].(map[string]any)
+	provenance := record["provenance"].(map[string]any)
+	provenance["head_sha"] = head
+	provenance["relation"] = "ancestor"
+	provenance["old_blob"] = strings.Repeat("b", 40)
+	provenance["head_blob"] = strings.Repeat("c", 40)
+}
+
+func duplicateRecord(t *testing.T, doc map[string]any) {
+	t.Helper()
+	first := recordObject(t, doc)
+	second := cloneJSONValue(t, first)
+	doc["records"] = append(doc["records"].([]any), second)
+	globalCoverage(doc)["observed_record_count"] = json.Number("2")
+	globalCoverage(doc)["selected_record_count"] = json.Number("2")
+}
+
+func cloneJSONValue(t *testing.T, value any) any {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var clone any
+	if err := decoder.Decode(&clone); err != nil {
+		t.Fatal(err)
+	}
+	return clone
+}
+
+func copyInto(target, source map[string]any) {
+	for key := range target {
+		delete(target, key)
+	}
+	for key, value := range source {
+		target[key] = value
+	}
+}
+
+func interval(start, end int64) []any {
+	return []any{json.Number(fmt.Sprint(start)), json.Number(fmt.Sprint(end))}
+}
+
+func appendReason(t *testing.T, coverage map[string]any, reason string) {
+	t.Helper()
+	reasons := coverage["reasons"].([]any)
+	coverage["reasons"] = append(reasons, reason)
+}
+
+func globalCoverage(doc map[string]any) map[string]any {
+	return doc["coverage"].(map[string]any)
+}
+
+func recordObject(t *testing.T, doc map[string]any) map[string]any {
+	t.Helper()
+	return doc["records"].([]any)[0].(map[string]any)
+}
+
+func recordCoverage(doc map[string]any) map[string]any {
+	return doc["records"].([]any)[0].(map[string]any)["coverage"].(map[string]any)
+}
+
+func evidence(doc map[string]any) map[string]any {
+	return doc["records"].([]any)[0].(map[string]any)["evidence"].(map[string]any)
+}
+
+func provenance(doc map[string]any) map[string]any {
+	return doc["records"].([]any)[0].(map[string]any)["provenance"].(map[string]any)
+}
+
+func setRecord(doc map[string]any, key string, value any) {
+	doc["records"].([]any)[0].(map[string]any)[key] = value
+}
