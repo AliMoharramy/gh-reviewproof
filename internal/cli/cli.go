@@ -31,6 +31,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if args[0] == "inspect" {
+		if _, err := parseInspectArgs(args[1:]); err != nil {
+			_, _ = io.WriteString(stderr, inspectUsageDiagnostic)
+			return 2
+		}
 		_, _ = io.WriteString(stderr, "inspect is not implemented yet\n")
 		return 1
 	}
