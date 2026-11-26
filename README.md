@@ -9,3 +9,5 @@ Planned interface: `gh reviewproof inspect owner/repo#123 --format json`. Alpha 
 Read [baseline status](docs/BASELINE-STATUS.md), [product draft](docs/PRD.md), [design](docs/TDD.md), [quality gates](docs/QUALITY-GATES.md), and [task queue](planning/TASKS.md).
 
 This repository is not ready for public distribution. MIT license selected for original project material; support contact and public release approval remain open. No upstream code or raw live evidence included in this seed.
+
+M0.4 proposes replacement [requirements](docs/REQUIREMENTS.md) and [acceptance suites](docs/ACCEPTANCE-TESTS.md); see [baseline status](docs/BASELINE-STATUS.md) for the explicit owner ratification gate. C01 CLI bootstrap is merged; inspect is not implemented. No installable alpha release exists.
