@@ -14,3 +14,8 @@ Date: 2026-11-26. Owner approved role allocation, private development, MIT licen
 - Release: blocked by live correctness, security, install matrix, upstream fixture license review, support contact and owner publication approval.
 
 Source priority: owner-approved change decisions > approved PRD for behavior > TDD and schema for technical contracts > task scope. If sources conflict, stop and record the discrepancy; never silently weaken a contract. M0.1 is approved for C01 only; feature-specific requirements and replacement acceptance definitions must be reconciled before dependent work.
+
+## M0.4 proposal (pending explicit owner ratification)
+- C01 accepted by Tech Lead after merge: PR #2, implementation f6fc6e6499c6735c6a52d9ce528d7037d059f0cd, merge 087a2e8571f44d25ec28fb8313bd30c43f79d538; reviewed CI run 45870574378 (format/test/vet/race/build success on Linux Go 1.26.11); local Windows Go 1.26.0 checks reported, not independently rerun. No full AT suite accepted.
+- This PR proposes replacement PRD 2.0, 35 requirements and 11 suites with revised traceability. Original definitions remain unavailable. Explicit owner ratification AND merge of this PR satisfy the replacement-requirements gate; C02 needs separate assignment and verified current base/environment. If merged without explicit ratification, gate stays blocked. Earlier C01-only approval statements describe the historical baseline; this conditional decision governs subsequent tasks if ratified. No feature/release approval implied.
+- C01-R01 writer failure regression assigned to C02; C01-R02 formatting path robustness and C01-R03 automated binary smoke planned for C20 (or separately approved bounded remediation).
