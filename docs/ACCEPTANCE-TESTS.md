@@ -1,6 +1,6 @@
 # ReviewProof — Acceptance test specification (M0.4)
 
-**Proposed replacement**, not recovered original AT definitions. Applies after owner ratification. Each case must record requirement IDs, fixture or live source, exact revision, command, environment, expected/actual results and PASS/FAIL/NOT RUN/BLOCKED. A suite is accepted only when all applicable cases pass and evidence is reviewed; a subset passing is not suite completion. Deferred AT-11 is excluded from alpha. Offline tests use synthetic data, fake clock/ports and httptest or fake gh; never real tokens. Release gates are cumulative.
+**Proposed replacement**, not recovered original AT definitions. Applies after owner ratification. Each case must record requirement IDs, fixture or live source, exact revision, command, environment, expected/actual results and PASS/FAIL/NOT RUN/BLOCKED. A suite is accepted only when all applicable cases pass and evidence is reviewed; a subset passing is not suite completion. Deferred AT-11 is excluded from alpha. Offline tests use synthetic data, fake clock/ports and httptest or fake gh; never real tokens. Release gates are cumulative. AT-09e has a pre-release owner approval component and a separate post-release registration handoff; membership or registration is not a prerequisite for alpha release.
 
 ## AT-01 — CLI, authentication and entry boundary
 - 01a: --help / --version offline => 0, stdout only, development label; empty/unknown => 2, empty stdout.
