@@ -1,23 +1,38 @@
-# ReviewProof — reconstructed product requirements draft
+# ReviewProof — Product Requirements Document
 
-**Status: proposed replacement outline, not the missing original PRD.** Reconstructed from supplied TDD, historical validation README, schema and task/backlog records. Owner must approve or provide original before feature implementation beyond bounded bootstrap. FR/NFR/AT identifiers in planning/traceability.csv are preserved but not authoritatively defined here.
+Version: 2.0 proposed replacement (M0.4) | Date: 2026-11-26 | Target: v0.1.0-alpha
 
-## Problem and audience
-A GitHub review thread's resolution status does not establish whether the relevant source code changed. Engineers, maintainers and coding-agent workflows need inspectable structural observations and clear uncertainty. Product-market fit, competitor superiority and user time savings remain unverified.
+**Status:** pending explicit Product Owner ratification. The original PRD and original definitions of FR/NFR/AT identifiers were not supplied. This is a replacement specification derived from TDD 1.1, threat model, report schema 0.1.0, historical validation, backlog and task queue at base 087a2e8571f44d25ec28fb8313bd30c43f79d538. C01 bootstrap is accepted and merged; that is not feature or release approval.
 
-## Alpha product contract
-- Accept explicit public GitHub.com PR URL or owner/repo#N; help/version offline. No local repository discovery, private repositories, enterprise hosts or repository writes.
-- Acquire authenticated read-only REST and GraphQL observations using existing gh authentication. Enumerate comments, replies and threads; preserve orphans, partial collections and nullable state.
-- Use immutable original/head commit and verified regular-file identity. Support RIGHT-side inline anchors only; retain unsupported records with reasons. Verify ancestor relationship and patch reconstruction, then derive old-line intervals and pure insertion boundaries. Same endpoint bytes do not imply no intermediate changes.
-- Separate platform observations from structural evidence. Never infer semantic resolution; always mark semantic verification unknown and human review required.
-- Report terminal, JSON and Markdown, with versioned schema, provenance, coverage, limitations and deterministic ordering. Unresolved filtering includes unknown state. Exit 0 complete, 3 partial, 1 fatal, 2 usage; reports never imply safe merge.
-- Recheck head and public visibility before output, bounded retry and resource use. Fail closed for private/unknown visibility; no telemetry, credential persistence, execution of upstream content or mutation.
+## 1. Problem, audience and product hypothesis
+GitHub review thread state (resolved/outdated) and code changes are different observations. An engineer, maintainer or coding-agent workflow needs traceable structural evidence about whether source code at an original review anchor changed between two immutable endpoints. The product hypothesis is that a deterministic local CLI makes this investigation more inspectable and less repetitive. Demand, comparative advantage, time savings and product-market fit are unverified.
 
-## Out of scope
-Local Git provider, private repositories, LEFT/file-level anchor analysis, cross-file/AST reasoning, history reconstruction, automatic fixes, approval/merge, backend, AI dependency. Verified rename mapping deferred; report known rename/removal only with evidence, range unknown.
+Primary users: software engineers and maintainers investigating review feedback, and developers integrating coding agents into review workflows. Jobs: inspect review evidence without manually correlating commits; preserve unknowns when evidence is unavailable; consume predictable structured reports for human decisions. ReviewProof is evidence infrastructure, not an AI reviewer, semantic verifier or merge gate.
 
-## Acceptance approach
-Offline deterministic fixtures, malformed/unsupported cases, schema/invariant checks, HTTP contract tests and security tests. Early authorized live smoke, then independent held-out cohort (20 additional PRs, >=50 supported independently labeled roots as proposed in TDD), explicit coverage and false definitive findings, native install smoke and performance measurement. Targets are proposals, not achieved results.
+## 2. Scope and user experience
+Alpha: explicit public GitHub.com PRs; RIGHT inline original anchor; immutable remote acquisition using existing gh authentication; local deterministic correlation; terminal/JSON/Markdown reports and unresolved filter. One invocation, no backend, AI, telemetry, automatic update, persistence or repository mutation. Public PRs from forks only when both immutable file versions can be verified through the base repository. Private/unknown visibility is rejected before content and rechecked before output. Development repository may be private; that does not imply private target support.
 
-## Open decisions
-Original requirement definitions and acceptance suites; support contact (MIT selected); final gh version and API/toolchain validation; publication approval; product/user research. Historical traceability does not prove acceptance.
+User flow: validate CLI before network -> obtain existing credential without interaction -> verify public visibility and PR identity -> acquire comments/threads including partials -> join by stable identity -> acquire SHA-pinned file/patch evidence -> compute pure structural facts -> head and visibility recheck -> validate report -> render. No hidden fallback to mutable refs, unverified patch, guessed anchor or another repository. Unknown is an explicit outcome, not failure to conceal.
+
+Interface: gh reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved], --help, --version. Exact proposed grammar and C02 behavior: [C02 task](../planning/tasks/C02.md). Default terminal, filter off. Help/version work offline; malformed input exits 2 before auth/network. C02 valid input still exits 1 with inspect not implemented, until wired in later tasks. No PR safety verdict or automatic resolve.
+
+## 3. Evidence and outputs
+Separate mutable platform state (nullable resolved/outdated/author reply) from endpoint structural evidence (nullable file_changed, removed-line intervals, overlap, nearest distances, insertion boundaries, descriptive classification). Same bytes do not prove no intermediate changes; selected diff alignment does not prove causation. A verified patch is a replay of supported line facts, not semantic correctness. All records declare semantic_verification=unknown and requires_human_review=true. Unknown range evidence has reason; independent file-level facts may remain where justified. No unsupported definite conclusion.
+
+Report contract: [schema 0.1.0](../schemas/report-v0.1.0.json) plus TDD cross-field invariants. Schema fields are the public wire contract; endpoint classes, retry counts or request timings not represented in schema belong to sanitized internal/diagnostic evidence, not new wire fields. Source URLs canonical, no raw bodies/code/patch/credentials/usernames. Null != false; required nullable fields remain present. Stable sorting, counts, provenance and explicit coverage. Unresolved selection includes false and null, after analysis. Head recheck matching does not guarantee atomic thread state. On repeat head change/unverified head clear structural evidence; late unknown/private visibility => fatal no report.
+
+Exit contract: 0 complete; 3 valid partial with reasons; 1 fatal; 2 usage. Reports only for 0/3 except unavoidable partial bytes if stdout write fails (return 1, never claim a valid report). Diagnostics go to stderr. Output never authorizes merging.
+
+## 4. Requirements, exclusions and acceptance
+Normative candidate catalogue: [25 FR + 10 NFR](REQUIREMENTS.md). Acceptance: [11 suites](ACCEPTANCE-TESTS.md), [traceability](../planning/traceability.csv) and [WBS](../planning/backlog.csv). P0 = required alpha behavior/quality; P1 = deferred, not part of alpha release. Original identifiers retained; meanings and mappings are replacement proposals, not historical acceptance evidence.
+Out of scope: local Git, private repos, enterprise hosts, LEFT/file-level anchor analysis, verified rename mapping, cross-file/AST inference, historical reconstruction, fixes, auto-resolve/approve/merge, server, AI integration, telemetry. Confirmed file rename/removal may be reported as file-level observation, not verified range mapping. No arbitrary endpoint, no proxy by default.
+
+## 5. Validation and release criteria
+Historical spike: 29 reported Python tests, 11 review roots/3 PRs, 6 file-version pairs and 2 local replays. Limited purposive sample, not standalone Go live proof or independent accuracy. C01 accepted against reviewed GitHub CI; no full alpha acceptance suite passed.
+Release needs actual authenticated live CLI; >=30 controlled cases; >=20 additional public PRs and >=50 independently labeled supported roots; zero observed false definitive evidence in adjudicated acceptance cases; useful coverage and abstention measured separately; all P0 cases pass; security blockers cleared; schema/invariants and install verification; owner approval. Benchmark and resource targets are specified in NFR-03/NFR-06 and AT-08; provisional performance deviations require review, not silent waiver. Unsupported/ambiguous cases reported, not excluded from disclosure. Product/user research and comparative tests remain separate exploratory work.
+
+## 6. Milestones and success
+M1 bounded implementation, offline verification and early live smoke after C19 before C20; M2 held-out validation/security/native install; M3 installable alpha and owner-approved public docs; M4 owner publication/registration handoff. Registration is not alpha product acceptance. Success is trustworthy and useful evidence rather than resolved-thread count, lines changed, stars or number of tasks merged. No claim of universal correctness or independent security audit.
+
+## 7. Decisions and governance
+MIT selected for original project material; upstream license/provenance review, owner security contact/site URL, actual API fields, supported gh minimum, release toolchain, benchmarks and native install remain gates. The replacement PRD, requirements, AT suites, revised mappings and C02 grammar become normative only when explicitly ratified by Product Owner and this PR is merged. C02 still needs separate assignment; no automatic authorization of future tasks. Source priority: approved owner change > ratified PRD/requirements for product behavior > TDD/schema technical contract > task scope. Contradictions require explicit change record; do not weaken tests. No release or public visibility change authorized by M0.4.
