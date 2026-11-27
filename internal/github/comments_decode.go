@@ -1,0 +1,744 @@
+package github
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
+	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
+)
+
+const (
+	maxReviewCommentJSONDepth     = 64
+	maxReviewCommentJSONTokens    = 200_000
+	maxReviewCommentHunkBytes     = 64 << 10
+	maxReviewCommentHunksPerRun   = 2 << 20
+	maxReviewCommentNodeIDBytes   = maxGraphQLThreadIDBytes
+	maxReviewCommentRepoPathBytes = maxRouteURLBytes
+	maxReviewCommentAuthorBytes   = 4096
+	maxReviewCommentTimeBytes     = 128
+	maxEncodedReviewCommentKey    = 512
+)
+
+var (
+	errReviewCommentMalformed = errors.New("review comments page is malformed")
+	errReviewCommentWorkLimit = errors.New("review comments decoding work limit was reached")
+)
+
+type reviewCommentJSONField uint8
+
+const (
+	reviewFieldID reviewCommentJSONField = iota
+	reviewFieldNodeID
+	reviewFieldParentID
+	reviewFieldUser
+	reviewFieldCreatedAt
+	reviewFieldOriginalCommitID
+	reviewFieldCommitID
+	reviewFieldPath
+	reviewFieldSide
+	reviewFieldStartSide
+	reviewFieldSubjectType
+	reviewFieldOriginalLine
+	reviewFieldOriginalStartLine
+	reviewFieldDiffHunk
+	reviewFieldCount
+)
+
+var reviewCommentJSONFieldNames = [...]string{
+	"id", "node_id", "in_reply_to_id", "user", "created_at", "original_commit_id", "commit_id",
+	"path", "side", "start_side", "subject_type", "original_line", "original_start_line", "diff_hunk",
+}
+
+var reviewCommentAuthorJSONFieldNames = [...]string{"login"}
+
+type rawCommentJSONField struct {
+	state CommentFieldState
+	raw   []byte
+	seen  bool
+}
+
+type decodedReviewComment struct {
+	observation  ReviewCommentObservation
+	usable       bool
+	invalid      bool
+	weakIdentity bool
+}
+
+// decodeReviewCommentPage visits independently framed elements in one valid
+// top-level JSON array. It stops at the first element over the remaining
+// acquisition allowance, recording only the one extra observed element that
+// proves the cap was crossed. The C06 8 MiB page cap, 64-level nesting limit,
+// and 200,000-token limit bound scanner work and temporary field decoding; no
+// arbitrary object maps or unselected comment bodies are retained. Only
+// selected strings cloned into the collection are charged to its shared
+// retained-payload lease.
+func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *int) error) (visited int64, decoded, crossedCap bool, err error) {
+	if remaining < 0 || visit == nil || len(data) == 0 || !utf8.Valid(data) || !json.Valid(data) {
+		return 0, false, false, errReviewCommentMalformed
+	}
+	position := skipJSONWhitespace(data, 0)
+	if position >= len(data) || data[position] != '[' {
+		return 0, false, false, errReviewCommentMalformed
+	}
+	position++
+	tokens := 0
+	skipWhitespaceInto(data, &position)
+	if position < len(data) && data[position] == ']' {
+		position++
+		if skipJSONWhitespace(data, position) != len(data) {
+			return 0, false, false, errReviewCommentMalformed
+		}
+		return 0, true, false, nil
+	}
+	for {
+		skipWhitespaceInto(data, &position)
+		if position >= len(data) {
+			return visited, false, false, errReviewCommentMalformed
+		}
+		if visited >= remaining {
+			if data[position] == ']' {
+				position++
+				if skipJSONWhitespace(data, position) != len(data) {
+					return visited, false, false, errReviewCommentMalformed
+				}
+				return visited, true, false, nil
+			}
+			// One additional array element is enough to establish that the
+			// collection cap was crossed; do not spend work decoding it.
+			return visited + 1, false, true, nil
+		}
+		start := position
+		if scanReviewJSONValue(data, &position, 2, &tokens) != nil {
+			return visited, false, false, errReviewCommentWorkLimit
+		}
+		visited++
+		if err := visit(data[start:position], &tokens); err != nil {
+			return visited, false, false, err
+		}
+		skipWhitespaceInto(data, &position)
+		if position >= len(data) {
+			return visited, false, false, errReviewCommentMalformed
+		}
+		switch data[position] {
+		case ',':
+			position++
+		case ']':
+			position++
+			if skipJSONWhitespace(data, position) != len(data) {
+				return visited, false, false, errReviewCommentMalformed
+			}
+			return visited, true, false, nil
+		default:
+			return visited, false, false, errReviewCommentMalformed
+		}
+	}
+}
+
+func decodeReviewCommentElement(data []byte, tokens *int, depth int) decodedReviewComment {
+	var fields [reviewFieldCount]rawCommentJSONField
+	if parseCommentJSONObject(data, reviewCommentJSONFieldNames[:], fields[:], depth, tokens) != nil {
+		return decodedReviewComment{invalid: true}
+	}
+
+	var comment ReviewCommentObservation
+	comment.restID = decodeRESTIDField(fields[reviewFieldID])
+	comment.nodeID = decodeOpaqueStringField(fields[reviewFieldNodeID], maxReviewCommentNodeIDBytes)
+	comment.parentRESTID = decodeRESTIDField(fields[reviewFieldParentID])
+	switch comment.parentRESTID.state {
+	case CommentFieldMissing, CommentFieldNull:
+		comment.relation = ReviewCommentRoot
+	case CommentFieldValid:
+		comment.relation = ReviewCommentReply
+	default:
+		comment.relation = ReviewCommentUnknown
+	}
+	comment.author = decodeReviewCommentAuthor(fields[reviewFieldUser], depth+1, tokens)
+	comment.createdAt = decodeCommentTimestamp(fields[reviewFieldCreatedAt])
+	comment.anchor.originalCommit = decodeCommentSHA(fields[reviewFieldOriginalCommitID])
+	comment.anchor.commentCommit = decodeCommentSHA(fields[reviewFieldCommitID])
+	comment.anchor.path = decodeCommentPath(fields[reviewFieldPath])
+	comment.anchor.side = decodeCommentSide(fields[reviewFieldSide])
+	comment.anchor.startSide = decodeCommentSide(fields[reviewFieldStartSide])
+	comment.anchor.subject = decodeCommentSubject(fields[reviewFieldSubjectType])
+	comment.anchor.originalLine = decodeCommentPositiveLine(fields[reviewFieldOriginalLine])
+	comment.anchor.originalStartLine = decodeCommentPositiveLine(fields[reviewFieldOriginalStartLine])
+	comment.anchor.diffHunk = decodeCommentHunk(fields[reviewFieldDiffHunk])
+	comment.anchor.normalizedRange = normalizeOriginalRange(comment.anchor)
+
+	invalid := false
+	for index := range fields {
+		invalid = invalid || fields[index].state == CommentFieldInvalid
+	}
+	invalid = invalid || comment.restID.state == CommentFieldInvalid || comment.nodeID.state == CommentFieldInvalid ||
+		comment.parentRESTID.state == CommentFieldInvalid || comment.author.state == CommentFieldInvalid ||
+		comment.createdAt.state == CommentFieldInvalid || comment.anchor.originalCommit.state == CommentFieldInvalid ||
+		comment.anchor.commentCommit.state == CommentFieldInvalid || comment.anchor.path.state == CommentFieldInvalid ||
+		comment.anchor.side.state == CommentFieldInvalid || comment.anchor.startSide.state == CommentFieldInvalid ||
+		comment.anchor.subject.state == CommentFieldInvalid || comment.anchor.originalLine.state == CommentFieldInvalid ||
+		comment.anchor.originalStartLine.state == CommentFieldInvalid || comment.anchor.diffHunk.state == CommentFieldInvalid ||
+		comment.anchor.normalizedRange.state == CommentFieldInvalid
+	if comment.restID.state == CommentFieldLimited || comment.nodeID.state == CommentFieldLimited ||
+		comment.author.state == CommentFieldLimited || comment.createdAt.state == CommentFieldLimited ||
+		comment.anchor.originalCommit.state == CommentFieldLimited || comment.anchor.commentCommit.state == CommentFieldLimited ||
+		comment.anchor.path.state == CommentFieldLimited || comment.anchor.side.state == CommentFieldLimited ||
+		comment.anchor.startSide.state == CommentFieldLimited || comment.anchor.subject.state == CommentFieldLimited ||
+		comment.anchor.originalLine.state == CommentFieldLimited || comment.anchor.originalStartLine.state == CommentFieldLimited ||
+		comment.anchor.diffHunk.state == CommentFieldLimited {
+		invalid = true
+	}
+	_, restValid := comment.restID.Value()
+	_, nodeValid := comment.nodeID.Value()
+	return decodedReviewComment{
+		observation:  comment,
+		usable:       restValid || nodeValid,
+		invalid:      invalid,
+		weakIdentity: !restValid || !nodeValid,
+	}
+}
+
+func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSONField, depth int, tokens *int) error {
+	for index := range fields {
+		fields[index].state = CommentFieldMissing
+	}
+	position := skipJSONWhitespace(data, 0)
+	if len(names) != len(fields) || depth > maxReviewCommentJSONDepth || position >= len(data) || data[position] != '{' {
+		return errReviewCommentMalformed
+	}
+	position++
+	skipWhitespaceInto(data, &position)
+	if position < len(data) && data[position] == '}' {
+		position++
+		if skipJSONWhitespace(data, position) != len(data) {
+			return errReviewCommentMalformed
+		}
+		return nil
+	}
+	for {
+		if incrementReviewJSONToken(tokens) != nil {
+			return errReviewCommentWorkLimit
+		}
+		keyStart := position
+		if scanReviewJSONString(data, &position) != nil {
+			return errReviewCommentMalformed
+		}
+		keyEnd := position
+		fieldIndex := -1
+		canonicalKey := ""
+		if keyEnd-keyStart <= maxEncodedReviewCommentKey {
+			var key string
+			if json.Unmarshal(data[keyStart:keyEnd], &key) != nil {
+				return errReviewCommentMalformed
+			}
+			for index, name := range names {
+				if strings.EqualFold(key, name) {
+					fieldIndex = index
+					canonicalKey = name
+					break
+				}
+			}
+			if fieldIndex >= 0 {
+				field := &fields[fieldIndex]
+				if field.seen || key != canonicalKey {
+					field.state = CommentFieldInvalid
+					field.raw = nil
+					field.seen = true
+				} else {
+					field.seen = true
+				}
+			}
+		}
+		skipWhitespaceInto(data, &position)
+		if position >= len(data) || data[position] != ':' {
+			return errReviewCommentMalformed
+		}
+		position++
+		skipWhitespaceInto(data, &position)
+		valueStart := position
+		if scanReviewJSONValue(data, &position, depth+1, tokens) != nil {
+			return errReviewCommentWorkLimit
+		}
+		if fieldIndex >= 0 {
+			field := &fields[fieldIndex]
+			if field.state != CommentFieldInvalid {
+				field.raw = data[valueStart:position]
+				if bytes.Equal(bytes.TrimSpace(field.raw), []byte("null")) {
+					field.state = CommentFieldNull
+				} else {
+					field.state = CommentFieldValid
+				}
+			}
+		}
+		skipWhitespaceInto(data, &position)
+		if position >= len(data) {
+			return errReviewCommentMalformed
+		}
+		switch data[position] {
+		case ',':
+			position++
+			skipWhitespaceInto(data, &position)
+		case '}':
+			position++
+			if skipJSONWhitespace(data, position) != len(data) {
+				return errReviewCommentMalformed
+			}
+			return nil
+		default:
+			return errReviewCommentMalformed
+		}
+	}
+}
+
+func decodeReviewCommentAuthor(field rawCommentJSONField, depth int, tokens *int) CommentField[ports.AuthorLogin] {
+	if field.state == CommentFieldMissing || field.state == CommentFieldNull || field.state == CommentFieldInvalid {
+		return CommentField[ports.AuthorLogin]{state: field.state}
+	}
+	var fields [1]rawCommentJSONField
+	if parseCommentJSONObject(field.raw, reviewCommentAuthorJSONFieldNames[:], fields[:], depth, tokens) != nil {
+		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}
+	}
+	login := decodeStringField(fields[0], maxReviewCommentAuthorBytes)
+	if login.state != CommentFieldValid {
+		return CommentField[ports.AuthorLogin]{state: login.state}
+	}
+	author, err := ports.NewAuthorLogin(login.value)
+	if err != nil {
+		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}
+	}
+	return CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: author}
+}
+
+func decodeRESTIDField(field rawCommentJSONField) CommentField[string] {
+	if field.state != CommentFieldValid {
+		return CommentField[string]{state: field.state}
+	}
+	value, ok := parsePositiveRESTID(field.raw)
+	if !ok {
+		return CommentField[string]{state: CommentFieldInvalid}
+	}
+	return CommentField[string]{state: CommentFieldValid, value: value}
+}
+
+func parsePositiveRESTID(raw []byte) (string, bool) {
+	value := bytes.TrimSpace(raw)
+	if len(value) == 0 || len(value) > 20 {
+		return "", false
+	}
+	for _, current := range value {
+		if current < '0' || current > '9' {
+			return "", false
+		}
+	}
+	parsed, err := strconv.ParseUint(string(value), 10, 64)
+	if err != nil || parsed == 0 {
+		return "", false
+	}
+	return strconv.FormatUint(parsed, 10), true
+}
+
+func decodeOpaqueStringField(field rawCommentJSONField, maximum int) CommentField[string] {
+	value := decodeStringField(field, maximum)
+	if value.state == CommentFieldValid && !validOpaqueValue(value.value, maximum, false) {
+		return CommentField[string]{state: CommentFieldInvalid}
+	}
+	return value
+}
+
+func decodeStringField(field rawCommentJSONField, maximum int) CommentField[string] {
+	if field.state != CommentFieldValid {
+		return CommentField[string]{state: field.state}
+	}
+	if maximum < 1 || len(field.raw) > maximum*6+2 {
+		return CommentField[string]{state: CommentFieldLimited}
+	}
+	var value string
+	if json.Unmarshal(field.raw, &value) != nil || !utf8.ValidString(value) {
+		return CommentField[string]{state: CommentFieldInvalid}
+	}
+	if len(value) == 0 || len(value) > maximum {
+		return CommentField[string]{state: CommentFieldInvalid}
+	}
+	return CommentField[string]{state: CommentFieldValid, value: value}
+}
+
+func decodeCommentSHA(field rawCommentJSONField) CommentField[domain.SHA] {
+	value := decodeStringField(field, 40)
+	if value.state != CommentFieldValid {
+		return CommentField[domain.SHA]{state: value.state}
+	}
+	sha, err := domain.ParseSHA(value.value)
+	if err != nil {
+		return CommentField[domain.SHA]{state: CommentFieldInvalid}
+	}
+	return CommentField[domain.SHA]{state: CommentFieldValid, value: sha}
+}
+
+func decodeCommentPath(field rawCommentJSONField) CommentField[domain.RepoPath] {
+	value := decodeStringField(field, maxReviewCommentRepoPathBytes)
+	if value.state != CommentFieldValid {
+		return CommentField[domain.RepoPath]{state: value.state}
+	}
+	path, err := domain.NewRepoPath(value.value)
+	if err != nil {
+		return CommentField[domain.RepoPath]{state: CommentFieldInvalid}
+	}
+	return CommentField[domain.RepoPath]{state: CommentFieldValid, value: path}
+}
+
+func decodeCommentSide(field rawCommentJSONField) CommentField[domain.Side] {
+	value := decodeStringField(field, 16)
+	if value.state != CommentFieldValid {
+		return CommentField[domain.Side]{state: value.state}
+	}
+	switch value.value {
+	case "RIGHT":
+		return CommentField[domain.Side]{state: CommentFieldValid, value: domain.SideRight}
+	case "LEFT":
+		return CommentField[domain.Side]{state: CommentFieldValid, value: domain.SideLeft}
+	default:
+		return CommentField[domain.Side]{state: CommentFieldInvalid}
+	}
+}
+
+func decodeCommentSubject(field rawCommentJSONField) CommentField[domain.SubjectType] {
+	value := decodeStringField(field, 16)
+	if value.state != CommentFieldValid {
+		return CommentField[domain.SubjectType]{state: value.state}
+	}
+	switch strings.ToLower(value.value) {
+	case "line":
+		return CommentField[domain.SubjectType]{state: CommentFieldValid, value: domain.SubjectLine}
+	case "file":
+		return CommentField[domain.SubjectType]{state: CommentFieldValid, value: domain.SubjectFile}
+	default:
+		return CommentField[domain.SubjectType]{state: CommentFieldInvalid}
+	}
+}
+
+func decodeCommentPositiveLine(field rawCommentJSONField) CommentField[int64] {
+	if field.state != CommentFieldValid {
+		return CommentField[int64]{state: field.state}
+	}
+	value := bytes.TrimSpace(field.raw)
+	if len(value) == 0 || len(value) > 19 {
+		return CommentField[int64]{state: CommentFieldInvalid}
+	}
+	for _, current := range value {
+		if current < '0' || current > '9' {
+			return CommentField[int64]{state: CommentFieldInvalid}
+		}
+	}
+	parsed, err := strconv.ParseInt(string(value), 10, 64)
+	if err != nil || parsed < 1 {
+		return CommentField[int64]{state: CommentFieldInvalid}
+	}
+	return CommentField[int64]{state: CommentFieldValid, value: parsed}
+}
+
+func decodeCommentTimestamp(field rawCommentJSONField) CommentField[time.Time] {
+	value := decodeStringField(field, maxReviewCommentTimeBytes)
+	if value.state != CommentFieldValid {
+		return CommentField[time.Time]{state: value.state}
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value.value)
+	if err != nil || parsed.Year() < 1 {
+		return CommentField[time.Time]{state: CommentFieldInvalid}
+	}
+	return CommentField[time.Time]{state: CommentFieldValid, value: parsed.UTC()}
+}
+
+func decodeCommentHunk(field rawCommentJSONField) CommentField[string] {
+	if field.state != CommentFieldValid {
+		return CommentField[string]{state: field.state}
+	}
+	if len(field.raw) > maxReviewCommentHunkBytes*6+2 {
+		return CommentField[string]{state: CommentFieldLimited}
+	}
+	var value string
+	if json.Unmarshal(field.raw, &value) != nil || !utf8.ValidString(value) {
+		return CommentField[string]{state: CommentFieldInvalid}
+	}
+	if len(value) > maxReviewCommentHunkBytes {
+		return CommentField[string]{state: CommentFieldLimited}
+	}
+	return CommentField[string]{state: CommentFieldValid, value: value}
+}
+
+func normalizeOriginalRange(anchor ReviewCommentAnchor) CommentField[domain.LineRange] {
+	switch anchor.subject.state {
+	case CommentFieldMissing, CommentFieldNull:
+		return CommentField[domain.LineRange]{state: CommentFieldMissing}
+	case CommentFieldInvalid:
+		return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+	case CommentFieldLimited:
+		return CommentField[domain.LineRange]{state: CommentFieldLimited}
+	case CommentFieldValid:
+		if anchor.subject.value != domain.SubjectLine {
+			return CommentField[domain.LineRange]{state: CommentFieldMissing}
+		}
+	default:
+		return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+	}
+	if anchor.originalLine.state != CommentFieldValid {
+		switch anchor.originalLine.state {
+		case CommentFieldMissing, CommentFieldNull:
+			switch anchor.originalStartLine.state {
+			case CommentFieldMissing, CommentFieldNull:
+				return CommentField[domain.LineRange]{state: CommentFieldMissing}
+			case CommentFieldLimited:
+				return CommentField[domain.LineRange]{state: CommentFieldLimited}
+			default:
+				return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+			}
+		case CommentFieldLimited:
+			return CommentField[domain.LineRange]{state: CommentFieldLimited}
+		default:
+			return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+		}
+	}
+	start := anchor.originalLine.value
+	switch anchor.originalStartLine.state {
+	case CommentFieldMissing, CommentFieldNull:
+	case CommentFieldValid:
+		start = anchor.originalStartLine.value
+	case CommentFieldLimited:
+		return CommentField[domain.LineRange]{state: CommentFieldLimited}
+	default:
+		return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+	}
+	if start < 1 || anchor.originalLine.value < start || start > int64(int(^uint(0)>>1)) ||
+		anchor.originalLine.value > int64(int(^uint(0)>>1)) {
+		return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+	}
+	rangeValue, err := domain.NewLineRange(int(start), int(anchor.originalLine.value))
+	if err != nil {
+		return CommentField[domain.LineRange]{state: CommentFieldInvalid}
+	}
+	return CommentField[domain.LineRange]{state: CommentFieldValid, value: rangeValue}
+}
+
+func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) error {
+	if depth > maxReviewCommentJSONDepth || incrementReviewJSONToken(tokens) != nil {
+		return errReviewCommentWorkLimit
+	}
+	skipWhitespaceInto(data, position)
+	if *position >= len(data) {
+		return errReviewCommentMalformed
+	}
+	switch data[*position] {
+	case '"':
+		return scanReviewJSONString(data, position)
+	case '{':
+		*position++
+		skipWhitespaceInto(data, position)
+		if *position < len(data) && data[*position] == '}' {
+			*position++
+			return nil
+		}
+		for {
+			if incrementReviewJSONToken(tokens) != nil || scanReviewJSONString(data, position) != nil {
+				return errReviewCommentWorkLimit
+			}
+			skipWhitespaceInto(data, position)
+			if *position >= len(data) || data[*position] != ':' {
+				return errReviewCommentMalformed
+			}
+			*position++
+			if err := scanReviewJSONValue(data, position, depth+1, tokens); err != nil {
+				return err
+			}
+			skipWhitespaceInto(data, position)
+			if *position >= len(data) {
+				return errReviewCommentMalformed
+			}
+			if data[*position] == '}' {
+				*position++
+				return nil
+			}
+			if data[*position] != ',' {
+				return errReviewCommentMalformed
+			}
+			*position++
+			skipWhitespaceInto(data, position)
+		}
+	case '[':
+		*position++
+		skipWhitespaceInto(data, position)
+		if *position < len(data) && data[*position] == ']' {
+			*position++
+			return nil
+		}
+		for {
+			if err := scanReviewJSONValue(data, position, depth+1, tokens); err != nil {
+				return err
+			}
+			skipWhitespaceInto(data, position)
+			if *position >= len(data) {
+				return errReviewCommentMalformed
+			}
+			if data[*position] == ']' {
+				*position++
+				return nil
+			}
+			if data[*position] != ',' {
+				return errReviewCommentMalformed
+			}
+			*position++
+			skipWhitespaceInto(data, position)
+		}
+	default:
+		start := *position
+		for *position < len(data) && !isJSONValueDelimiter(data[*position]) {
+			*position++
+		}
+		if *position == start {
+			return errReviewCommentMalformed
+		}
+		return nil
+	}
+}
+
+func scanReviewJSONString(data []byte, position *int) error {
+	if position == nil || *position >= len(data) || data[*position] != '"' {
+		return errReviewCommentMalformed
+	}
+	*position++
+	for *position < len(data) {
+		current := data[*position]
+		*position++
+		if current == '"' {
+			return nil
+		}
+		if current == '\\' {
+			if *position >= len(data) {
+				return errReviewCommentMalformed
+			}
+			*position++
+		}
+	}
+	return errReviewCommentMalformed
+}
+
+func incrementReviewJSONToken(tokens *int) error {
+	if tokens == nil || *tokens >= maxReviewCommentJSONTokens {
+		return errReviewCommentWorkLimit
+	}
+	*tokens++
+	return nil
+}
+
+func isJSONValueDelimiter(value byte) bool {
+	return value == ',' || value == ']' || value == '}' || value == ' ' || value == '\t' || value == '\r' || value == '\n'
+}
+
+func skipJSONWhitespace(data []byte, position int) int {
+	for position < len(data) && (data[position] == ' ' || data[position] == '\t' || data[position] == '\r' || data[position] == '\n') {
+		position++
+	}
+	return position
+}
+
+func skipWhitespaceInto(data []byte, position *int) {
+	*position = skipJSONWhitespace(data, *position)
+}
+
+func (anchor ReviewCommentAnchor) NormalizedDomainAnchor() domain.Anchor {
+	var result domain.Anchor
+	if anchor.originalCommit.state == CommentFieldValid {
+		result.OriginalCommit = anchor.originalCommit.value
+	}
+	if anchor.commentCommit.state == CommentFieldValid {
+		result.CommentCommit = anchor.commentCommit.value
+	}
+	if anchor.path.state == CommentFieldValid {
+		result.Path = anchor.path.value
+	}
+	if anchor.side.state == CommentFieldValid {
+		result.Side = anchor.side.value
+	}
+	if anchor.startSide.state == CommentFieldValid {
+		result.StartSide = anchor.startSide.value
+	}
+	if anchor.subject.state == CommentFieldValid {
+		result.Subject = anchor.subject.value
+	}
+	if anchor.normalizedRange.state == CommentFieldValid {
+		result.OriginalRange = anchor.normalizedRange.value
+	}
+	return domain.NormalizeKnownSingleLineRightAnchor(result)
+}
+
+func cloneCommentFieldString(field CommentField[string]) CommentField[string] {
+	if field.state != CommentFieldValid {
+		return field
+	}
+	field.value = strings.Clone(field.value)
+	return field
+}
+
+func cloneReviewCommentObservation(comment ReviewCommentObservation) ReviewCommentObservation {
+	comment.restID = cloneCommentFieldString(comment.restID)
+	comment.nodeID = cloneCommentFieldString(comment.nodeID)
+	comment.parentRESTID = cloneCommentFieldString(comment.parentRESTID)
+	if comment.author.state == CommentFieldValid {
+		value, ok := comment.author.value.Value()
+		if ok {
+			cloned, err := ports.NewAuthorLogin(strings.Clone(value))
+			if err == nil {
+				comment.author.value = cloned
+			}
+		}
+	}
+	if comment.anchor.originalCommit.state == CommentFieldValid {
+		comment.anchor.originalCommit.value, _ = domain.ParseSHA(strings.Clone(comment.anchor.originalCommit.value.String()))
+	}
+	if comment.anchor.commentCommit.state == CommentFieldValid {
+		comment.anchor.commentCommit.value, _ = domain.ParseSHA(strings.Clone(comment.anchor.commentCommit.value.String()))
+	}
+	if comment.anchor.path.state == CommentFieldValid {
+		comment.anchor.path.value, _ = domain.NewRepoPath(strings.Clone(comment.anchor.path.value.String()))
+	}
+	comment.anchor.diffHunk = cloneCommentFieldString(comment.anchor.diffHunk)
+	return comment
+}
+
+func reviewCommentStringBytes(comment ReviewCommentObservation) int64 {
+	var total int64
+	add := func(size int) {
+		if size > 0 && total <= int64(^uint64(0)>>1)-int64(size) {
+			total += int64(size)
+		}
+	}
+	if comment.restID.state == CommentFieldValid {
+		add(len(comment.restID.value))
+	}
+	if comment.nodeID.state == CommentFieldValid {
+		add(len(comment.nodeID.value))
+	}
+	if comment.parentRESTID.state == CommentFieldValid {
+		add(len(comment.parentRESTID.value))
+	}
+	if comment.author.state == CommentFieldValid {
+		if value, ok := comment.author.value.Value(); ok {
+			add(len(value))
+		}
+	}
+	if comment.anchor.originalCommit.state == CommentFieldValid {
+		add(len(comment.anchor.originalCommit.value.String()))
+	}
+	if comment.anchor.commentCommit.state == CommentFieldValid {
+		add(len(comment.anchor.commentCommit.value.String()))
+	}
+	if comment.anchor.path.state == CommentFieldValid {
+		add(len(comment.anchor.path.value.String()))
+	}
+	if comment.anchor.diffHunk.state == CommentFieldValid {
+		add(len(comment.anchor.diffHunk.value))
+	}
+	return total
+}
