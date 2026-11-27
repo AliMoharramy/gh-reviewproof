@@ -6,15 +6,16 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 )
 
 var (
-	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	sourceURLPattern  = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)(#discussion_r[1-9][0-9]*)?$`)
-	decimalIDPattern  = regexp.MustCompile(`^[1-9][0-9]*$`)
+	sourceURLPattern = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)(#discussion_r[1-9][0-9]*)?$`)
+	decimalIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
+	dateTimePattern  = regexp.MustCompile("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])[Tt]([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?([Zz]|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$")
 )
 
 // Validate checks the v0.1.0 field contract and report cross-field invariants.
@@ -25,12 +26,14 @@ func (report Report) Validate() error {
 	if report.ToolVersion == "" {
 		return invalid("tool_version", "must be nonempty")
 	}
-	if !repositoryPattern.MatchString(report.Repository) {
-		return invalid("repository", "must use owner/repository form")
-	}
 	if report.PullRequest < 1 {
 		return invalid("pull_request", "must be in the positive GraphQL Int range")
 	}
+	if _, err := targetForRepository(report.Repository, int64(report.PullRequest)); err != nil {
+		return invalid("repository", "must satisfy the approved repository target grammar")
+	}
+	// The schema permits a discussion fragment on the report-level PR URL;
+	// only record URLs have a comment_id to bind that fragment to.
 	if err := validateSourceURL(report.SourceURL, report.Repository, report.PullRequest); err != nil {
 		return invalid("source_url", "%v", err)
 	}
@@ -93,6 +96,9 @@ func (report Report) Validate() error {
 	}
 	if err := validateReasons("coverage.reasons", coverage.Reasons); err != nil {
 		return err
+	}
+	if containsReason(coverage.Reasons, ReasonUnknownVisibility) {
+		return invalid("coverage.reasons", "unknown visibility is fatal and cannot produce a report")
 	}
 	if err := validateWarnings(coverage.Warnings); err != nil {
 		return err
@@ -203,6 +209,9 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 	if err := validateSourceURL(record.SourceURL, repository, pullRequest); err != nil {
 		return invalid(path+".source_url", "%v", err)
 	}
+	if err := validateCommentURLIdentity(record.SourceURL, record.CommentID); err != nil {
+		return invalid(path+".source_url", "%v", err)
+	}
 	if record.SemanticVerification != "unknown" {
 		return invalid(path+".semantic_verification", "must always be unknown")
 	}
@@ -221,6 +230,15 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 	if err := validateReasons(path+".coverage.reasons", record.Coverage.Reasons); err != nil {
 		return err
 	}
+	if containsReason(record.Coverage.Reasons, ReasonUnknownVisibility) {
+		return invalid(path+".coverage.reasons", "unknown visibility is fatal and cannot produce a report")
+	}
+	if containsReason(record.Coverage.Reasons, ReasonMissingAuthor) && record.PlatformState.AuthorReplyObserved.Known {
+		return invalid(path+".platform_state.author_reply_observed", "must be null when the author is missing")
+	}
+	if record.PlatformState.AuthorReplyObserved.Known && !record.PlatformState.AuthorReplyObserved.Value && record.Coverage.ReplyEnumeration != CoverageComplete {
+		return invalid(path+".platform_state.author_reply_observed", "known false requires complete reply enumeration")
+	}
 	if record.Coverage.ReplyEnumeration != CoverageComplete &&
 		!containsReason(record.Coverage.Reasons, ReasonIncompleteThreads) &&
 		!containsReason(record.Coverage.Reasons, ReasonIncompleteComments) {
@@ -237,6 +255,9 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 		return invalid(path+".coverage.reasons", "comparison_truncated requires missing selected evidence from a potentially truncated list")
 	}
 	if err := validateProvenance(record.Provenance, record.Anchor, path+".provenance", headSHA); err != nil {
+		return err
+	}
+	if err := validateEvidenceProvenance(record, path, headConsistency); err != nil {
 		return err
 	}
 	if headConsistency != HeadMatchedOnRecheck && patchVerificationIsVerified(record.Evidence.PatchVerification) {
@@ -381,8 +402,13 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 	if !anchorEligibility(record.Anchor).Eligible {
 		return invalid(evidencePath, "definitive classification requires a valid original RIGHT inline anchor")
 	}
-	if record.Coverage.RangeEvidence != CoverageComplete || len(record.Coverage.Reasons) != 0 {
-		return invalid(path+".coverage", "definitive range evidence requires complete coverage without record limitations")
+	if record.Coverage.RangeEvidence != CoverageComplete {
+		return invalid(path+".coverage.range_evidence", "definitive range evidence requires complete range coverage")
+	}
+	for _, reason := range record.Coverage.Reasons {
+		if !reasonIndependentOfRangeEvidence(reason) {
+			return invalid(path+".coverage.reasons", "limitation %q is incompatible with definitive range evidence", reason)
+		}
 	}
 	if !oneOf(record.Provenance.Relation, RelationAncestor, RelationIdentical) {
 		return invalid(path+".provenance.relation", "definitive classification requires a known commit relation")
@@ -562,8 +588,71 @@ func validateProvenance(provenance Provenance, anchor Anchor, path, headSHA stri
 		if !anchor.OriginalCommitSHA.Known || anchor.OriginalCommitSHA.Value == headSHA {
 			return invalid(path+".relation", "ancestor requires distinct known endpoint SHAs")
 		}
+		if !containsSource(provenance.Sources, SourceRESTCompare) {
+			return invalid(path+".sources", "ancestor relation requires compare provenance")
+		}
+		if !oneOf(provenance.CompareFileListCoverage, CompareNotTruncatedObserved, ComparePotentiallyTruncated) {
+			return invalid(path+".compare_file_list_coverage", "ancestor relation requires observed comparison-list coverage")
+		}
 	}
 	return nil
+}
+
+func validateEvidenceProvenance(record Record, path string, headConsistency HeadConsistency) error {
+	if headConsistency != HeadMatchedOnRecheck {
+		// The old provenance remains historical context after structural assertions
+		// have been cleared for an inconsistent head.
+		return nil
+	}
+	if record.Evidence.Classification == ClassificationFileRenamed || record.Evidence.Classification == ClassificationFileRemoved {
+		return nil
+	}
+
+	provenance := record.Provenance
+	evidence := record.Evidence
+	needsVerifiedEndpoints := patchVerificationIsVerified(evidence.PatchVerification) ||
+		evidence.Classification == ClassificationUnknown && evidence.FileChanged.Known
+	if !needsVerifiedEndpoints {
+		return nil
+	}
+	if !provenance.OldBlob.Known || !provenance.HeadBlob.Known {
+		return invalid(path+".provenance", "verified structural or file-change assertions require both endpoint blob identities")
+	}
+	if !hasImmutableEndpointFileSources(provenance.Sources) {
+		return invalid(path+".provenance.sources", "verified file assertions require commit, tree, and contents or blob sources")
+	}
+	if evidence.PatchVerification == PatchLineReconstructionVerified && !containsSource(provenance.Sources, SourceRESTCompare) {
+		return invalid(path+".provenance.sources", "line reconstruction requires compare provenance")
+	}
+	if evidence.PatchVerification == PatchIdenticalBytesVerified && provenance.OldBlob.Value != provenance.HeadBlob.Value {
+		return invalid(path+".provenance", "identical-byte verification requires matching endpoint blob identities")
+	}
+	if evidence.Classification == ClassificationUnknown && evidence.FileChanged.Known {
+		switch provenance.Relation {
+		case RelationAncestor, RelationIdentical:
+		default:
+			return invalid(path+".provenance.relation", "known file_changed requires a known endpoint relation")
+		}
+	}
+	return nil
+}
+
+// Endpoint source enums are consistency metadata for an assertion; their
+// presence does not prove that a provider request or content verification ran.
+func hasImmutableEndpointFileSources(sources []Source) bool {
+	return containsSource(sources, SourceRESTGitCommit) && containsSource(sources, SourceRESTGitTree) &&
+		(containsSource(sources, SourceRESTContents) || containsSource(sources, SourceRESTGitBlob))
+}
+
+func reasonIndependentOfRangeEvidence(reason Reason) bool {
+	// These reasons describe reply/comment observations; all other record
+	// limitations may undermine structural evidence and remain fail-closed.
+	switch reason {
+	case ReasonIncompleteComments, ReasonIncompleteThreads, ReasonMissingAuthor:
+		return true
+	default:
+		return false
+	}
 }
 
 func validateBlobAssertions(record Record, path string) error {
@@ -742,11 +831,36 @@ func validateSourceURL(value, repository string, pullRequest int32) error {
 	if err != nil || !parsed.IsAbs() || parsed.Scheme != "https" || parsed.Host != "github.com" || parsed.User != nil || parsed.RawQuery != "" {
 		return fmt.Errorf("must be an absolute canonical https://github.com URI")
 	}
+	if _, err := targetForRepository(matches[1]+"/"+matches[2], int64(pullRequest)); err != nil {
+		return fmt.Errorf("repository components do not satisfy the approved target grammar")
+	}
 	if matches[1]+"/"+matches[2] != repository {
 		return fmt.Errorf("repository does not match the report identity")
 	}
 	if matches[3] != strconv.FormatInt(int64(pullRequest), 10) {
 		return fmt.Errorf("pull request number does not match the report identity")
+	}
+	return nil
+}
+
+func targetForRepository(repository string, pullRequest int64) (domain.Target, error) {
+	owner, name, hasSlash := strings.Cut(repository, "/")
+	if !hasSlash || strings.Contains(name, "/") {
+		return domain.Target{}, domain.ErrInvalidTarget
+	}
+	return domain.NewTarget(owner, name, pullRequest)
+}
+
+func validateCommentURLIdentity(value string, commentID Nullable[string]) error {
+	if !commentID.Known {
+		return nil
+	}
+	matches := sourceURLPattern.FindStringSubmatch(value)
+	if matches == nil || matches[4] == "" {
+		return nil
+	}
+	if strings.TrimPrefix(matches[4], "#discussion_r") != commentID.Value {
+		return fmt.Errorf("discussion fragment does not match comment_id")
 	}
 	return nil
 }
@@ -757,12 +871,22 @@ func canonicalSHA(value string) bool {
 }
 
 func parseDateTime(value string) (time.Time, error) {
-	if value == "" {
-		return time.Time{}, fmt.Errorf("must be a date-time")
+	if !dateTimePattern.MatchString(value) {
+		return time.Time{}, fmt.Errorf("must be a supported RFC 3339 date-time")
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, value)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("must be a valid RFC 3339 date-time")
+	// time.Time cannot represent leap seconds or more than nanosecond
+	// fractional precision. Normalize lowercase RFC 3339 delimiters only in
+	// this parser copy; the DTO retains the caller's original string.
+	parseValue := []byte(value)
+	if parseValue[10] == 't' {
+		parseValue[10] = 'T'
+	}
+	if parseValue[len(parseValue)-1] == 'z' {
+		parseValue[len(parseValue)-1] = 'Z'
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, string(parseValue))
+	if err != nil || parsed.Year() < 1 {
+		return time.Time{}, fmt.Errorf("must be a valid supported RFC 3339 date-time")
 	}
 	return parsed, nil
 }
