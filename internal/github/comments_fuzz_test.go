@@ -127,22 +127,12 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 		visited, decoded, crossed, err := decodeReviewCommentPage(page, reviewCommentAcquisitionLimit,
 			func(raw []byte, tokens *int) error {
 				observations++
-				result := decodeReviewCommentElement(raw, tokens, 2)
-				if fields, isObject, validKeys := reviewCommentFuzzFields(raw); isObject {
-					// The page scanner, selected-field decoder, and nested author decoder
-					// can each charge tokens. Small objects leave a conservative margin
-					// for strong positive fidelity assertions; larger ones still receive
-					// negative no-fabrication checks when production rejects them.
-					admissible := validKeys && len(raw) <= maxReviewCommentJSONTokens/8
-					if !validKeys || result.wholeObjectRejected {
-						assertReviewCommentFuzzWholeObjectRejected(t, result)
-						if admissible {
-							t.Fatal("independently admissible structured object was rejected as a whole")
-						}
-					} else if admissible {
-						assertReviewCommentFuzzSourceFidelity(t, fields, result)
-					}
+				tokensAtEntry := -1
+				if tokens != nil {
+					tokensAtEntry = *tokens
 				}
+				result := decodeReviewCommentElement(raw, tokens, 2)
+				assertReviewCommentFuzzObjectOutcome(t, raw, tokensAtEntry, result)
 				restID, restOK := result.observation.RESTID().Value()
 				nodeID, nodeOK := result.observation.NodeID().Value()
 				if result.usable != (restOK || nodeOK) {
@@ -175,6 +165,108 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 			t.Fatalf("decoder exceeded bounded work: visited=%d callbacks=%d", visited, observations)
 		}
 	})
+}
+
+func TestReviewCommentFuzzOracleCumulativeTokenBudget(t *testing.T) {
+	runOraclePage := func(t *testing.T, page []byte) []decodedReviewComment {
+		t.Helper()
+		results := make([]decodedReviewComment, 0, 2)
+		visited, decoded, crossed, err := decodeReviewCommentPage(page, reviewCommentAcquisitionLimit,
+			func(raw []byte, tokens *int) error {
+				tokensAtEntry := -1
+				if tokens != nil {
+					tokensAtEntry = *tokens
+				}
+				result := decodeReviewCommentElement(raw, tokens, 2)
+				assertReviewCommentFuzzObjectOutcome(t, raw, tokensAtEntry, result)
+				results = append(results, result)
+				return nil
+			})
+		if err != nil || !decoded || crossed {
+			t.Fatalf("decodeReviewCommentPage() = visited %d, decoded %t, crossed %t, err %v", visited, decoded, crossed, err)
+		}
+		return results
+	}
+
+	t.Run("near-exhausted page budget permits intentional rejection without fabrication", func(t *testing.T) {
+		page := []byte(`[{"id":1,"node_id":"first"` +
+			strings.Repeat(`,"x":0`, 49_996) +
+			`},{"id":2,"node_id":"second"}]`)
+		results := runOraclePage(t, page)
+		if len(results) != 2 {
+			t.Fatalf("oracle observed %d objects, want 2", len(results))
+		}
+		if results[1].usable || !results[1].wholeObjectRejected {
+			t.Fatalf("second object outcome = usable %t, whole-object rejected %t, want false/true", results[1].usable, results[1].wholeObjectRejected)
+		}
+	})
+
+	t.Run("ample page budget requires exact source observations", func(t *testing.T) {
+		page := []byte(`[{"id":17,"node_id":"node-exact","in_reply_to_id":41,"original_commit_id":"` + testOwnerSHA +
+			`","path":"src/main.go","subject_type":"line","side":"RIGHT","start_side":"BOGUS","original_line":4}]`)
+		results := runOraclePage(t, page)
+		if len(results) != 1 {
+			t.Fatalf("oracle observed %d objects, want 1", len(results))
+		}
+		result := results[0]
+		if result.wholeObjectRejected || !result.usable {
+			t.Fatalf("ample-budget object outcome = usable %t, whole-object rejected %t", result.usable, result.wholeObjectRejected)
+		}
+		if value, ok := result.observation.RESTID().Value(); !ok || value != "17" {
+			t.Fatalf("REST ID = %q, valid %t; want exact 17", value, ok)
+		}
+		if value, ok := result.observation.NodeID().Value(); !ok || value != "node-exact" {
+			t.Fatalf("node ID = %q, valid %t; want node-exact", value, ok)
+		}
+		if value, ok := result.observation.ParentRESTID().Value(); !ok || value != "41" || result.observation.Relation() != ReviewCommentReply {
+			t.Fatalf("parent = %q, valid %t, relation %q; want exact 41/reply", value, ok, result.observation.Relation())
+		}
+		wantSHA, err := domain.ParseSHA(testOwnerSHA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := result.observation.Anchor().OriginalCommitID().Value(); !ok || value != wantSHA {
+			t.Fatalf("original SHA = %q, valid %t; want source SHA %s", value, ok, wantSHA)
+		}
+		wantPath, err := domain.NewRepoPath("src/main.go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := result.observation.Anchor().Path().Value(); !ok || value != wantPath {
+			t.Fatalf("path = %q, valid %t; want source path %s", value, ok, wantPath)
+		}
+		if domain.EvaluateAnchorEligibility(result.observation.Anchor().NormalizedDomainAnchor()).Eligible {
+			t.Fatal("invalid start-side became an eligible structural anchor")
+		}
+	})
+}
+
+func assertReviewCommentFuzzObjectOutcome(t *testing.T, raw []byte, tokensAtEntry int, result decodedReviewComment) {
+	t.Helper()
+	if fields, isObject, validKeys := reviewCommentFuzzFields(raw); isObject {
+		// A small object can still be rejected after earlier page elements
+		// consume the shared token budget. Keep positive fidelity assertions
+		// for objects with a conservative remaining-work allowance; rejected
+		// objects still receive negative no-fabrication checks.
+		admissible := validKeys && len(raw) <= maxReviewCommentJSONTokens/8 &&
+			reviewCommentFuzzHasRemainingTokenBudget(tokensAtEntry, len(raw))
+		if !validKeys || result.wholeObjectRejected {
+			assertReviewCommentFuzzWholeObjectRejected(t, result)
+			if admissible {
+				t.Fatal("independently admissible structured object was rejected as a whole")
+			}
+		} else if admissible {
+			assertReviewCommentFuzzSourceFidelity(t, fields, result)
+		}
+	}
+}
+
+func reviewCommentFuzzHasRemainingTokenBudget(tokensAtEntry, objectBytes int) bool {
+	if tokensAtEntry < 0 || tokensAtEntry > maxReviewCommentJSONTokens || objectBytes < 0 {
+		return false
+	}
+	remaining := maxReviewCommentJSONTokens - tokensAtEntry
+	return objectBytes <= remaining/8
 }
 
 type reviewCommentFuzzField struct {
