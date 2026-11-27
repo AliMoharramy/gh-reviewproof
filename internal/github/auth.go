@@ -64,8 +64,11 @@ type authAdapter struct {
 	timeout           time.Duration
 }
 
-// Authenticate retrieves the user's existing github.com credential using a
-// fixed, non-interactive GitHub CLI command. It does not perform network I/O.
+// Authenticate retrieves the user's existing github.com credential with gh's
+// non-refreshing token command. Its context has a five-second maximum or the
+// caller's earlier deadline. It relies on a trusted gh installation and
+// responsive local OS operations; the deadline cannot interrupt every blocked
+// syscall or guarantee termination of arbitrary child processes.
 func Authenticate(ctx context.Context) (Credential, error) {
 	return (authAdapter{
 		resolveExecutable: resolveGitHubCLI,
@@ -77,7 +80,7 @@ func Authenticate(ctx context.Context) (Credential, error) {
 
 func (a authAdapter) authenticate(callerCtx context.Context) (Credential, error) {
 	timeout := a.timeout
-	if timeout <= 0 {
+	if timeout <= 0 || timeout > defaultAuthTimeout {
 		timeout = defaultAuthTimeout
 	}
 	authCtx, cancel := context.WithTimeout(callerCtx, timeout)
@@ -113,12 +116,16 @@ func (a authAdapter) authenticate(callerCtx context.Context) (Credential, error)
 	if environment == nil {
 		environment = os.Environ
 	}
+	childEnv := childEnvironment(environment(), runtime.GOOS == "windows")
 
 	var output boundedCapture
 	output.data = make([]byte, 0, maxAuthOutput)
 	output.cancel = cancel
-	args := []string{"auth", "token", "--hostname", "github.com"}
-	if err := runner.Run(authCtx, executable, args, childEnvironment(environment(), runtime.GOOS == "windows"), &output); err != nil {
+	args := []string{"auth", "token", "--hostname", "github.com", "--no-refresh"}
+	if err := authContextError(callerCtx, authCtx); err != nil {
+		return Credential{}, err
+	}
+	if err := runner.Run(authCtx, executable, args, childEnv, &output); err != nil {
 		defer clearBytes(output.data)
 		if output.overflow {
 			return Credential{}, ErrAuthenticationOutputSize
@@ -151,9 +158,9 @@ func (execProcessRunner) Run(ctx context.Context, executable string, args, env [
 	command.Stdin = nil
 	command.Stdout = stdout
 	command.Stderr = io.Discard
-	// WaitDelay bounds pipe cleanup. Context cancellation terminates the direct
-	// gh process; it does not guarantee termination of arbitrary descendants,
-	// especially on Windows. This adapter assumes the installed gh is trusted.
+	// WaitDelay configures pipe cleanup; it is not an absolute wall-clock bound.
+	// Context cancellation terminates the direct gh process but does not
+	// guarantee termination of arbitrary descendants, especially on Windows.
 	command.WaitDelay = processWaitDelay
 	return command.Run()
 }
@@ -204,11 +211,11 @@ func isWindowsBatchOrCommand(path string) bool {
 }
 
 func childEnvironment(parent []string, windows bool) []string {
-	result := make([]string, 0, len(parent)+3)
+	result := make([]string, 0, len(parent)+4)
 	indexes := make(map[string]int, len(parent))
 	for _, entry := range parent {
 		key, _, ok := splitEnvironmentEntry(entry, windows)
-		if !ok || isAuthenticationEnvironmentKey(key, windows) {
+		if !ok || isControlledEnvironmentKey(key, windows) {
 			continue
 		}
 		indexKey := key
@@ -226,6 +233,7 @@ func childEnvironment(parent []string, windows bool) []string {
 		"GH_PROMPT_DISABLED=1",
 		"GH_NO_UPDATE_NOTIFIER=1",
 		"GH_NO_EXTENSION_UPDATE_NOTIFIER=1",
+		"GH_TELEMETRY=false",
 	)
 	return result
 }
@@ -243,12 +251,12 @@ func splitEnvironmentEntry(entry string, windows bool) (string, string, bool) {
 	return entry[:separator], entry[separator+1:], true
 }
 
-func isAuthenticationEnvironmentKey(key string, windows bool) bool {
+func isControlledEnvironmentKey(key string, windows bool) bool {
 	if windows {
 		key = strings.ToUpper(key)
 	}
 	switch key {
-	case "GH_DEBUG", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER":
+	case "GH_DEBUG", "DEBUG", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER", "GH_TELEMETRY":
 		return true
 	default:
 		return false

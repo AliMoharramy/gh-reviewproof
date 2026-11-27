@@ -16,13 +16,15 @@ const (
 )
 
 type helperReport struct {
-	Args                  []string `json:"args"`
-	PromptDisabled        []string `json:"prompt_disabled"`
-	DebugKeys             []string `json:"debug_keys"`
-	UpdateNotifier        []string `json:"update_notifier"`
-	ExtensionNotifier     []string `json:"extension_notifier"`
-	TokenEnvironmentNames []string `json:"token_environment_names"`
-	StdinBytes            int      `json:"stdin_bytes"`
+	Args                      []string `json:"args"`
+	PromptDisabled            bool     `json:"prompt_disabled"`
+	GitHubDebugPresent        bool     `json:"github_debug_present"`
+	LegacyDebugPresent        bool     `json:"legacy_debug_present"`
+	UpdateNotifierDisabled    bool     `json:"update_notifier_disabled"`
+	ExtensionNotifierDisabled bool     `json:"extension_notifier_disabled"`
+	TelemetryDisabled         bool     `json:"telemetry_disabled"`
+	TokenEnvironmentNames     []string `json:"token_environment_names"`
+	StdinBytes                int      `json:"stdin_bytes"`
 }
 
 func main() {
@@ -33,13 +35,15 @@ func main() {
 	stdin, _ := io.ReadAll(os.Stdin)
 	if reportPath := os.Getenv("RP_TEST_REPORT_PATH"); reportPath != "" {
 		report := helperReport{
-			Args:                  append([]string(nil), os.Args[1:]...),
-			PromptDisabled:        matchingEnvironment("GH_PROMPT_DISABLED"),
-			DebugKeys:             matchingEnvironment("GH_DEBUG"),
-			UpdateNotifier:        matchingEnvironment("GH_NO_UPDATE_NOTIFIER"),
-			ExtensionNotifier:     matchingEnvironment("GH_NO_EXTENSION_UPDATE_NOTIFIER"),
-			TokenEnvironmentNames: tokenEnvironmentNames(),
-			StdinBytes:            len(stdin),
+			Args:                      append([]string(nil), os.Args[1:]...),
+			PromptDisabled:            hasOneEnvironmentValue("GH_PROMPT_DISABLED", "1"),
+			GitHubDebugPresent:        hasEnvironmentKey("GH_DEBUG"),
+			LegacyDebugPresent:        hasEnvironmentKey("DEBUG"),
+			UpdateNotifierDisabled:    hasOneEnvironmentValue("GH_NO_UPDATE_NOTIFIER", "1"),
+			ExtensionNotifierDisabled: hasOneEnvironmentValue("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1"),
+			TelemetryDisabled:         hasOneEnvironmentValue("GH_TELEMETRY", "false"),
+			TokenEnvironmentNames:     tokenEnvironmentNames(),
+			StdinBytes:                len(stdin),
 		}
 		if encoded, err := json.Marshal(report); err == nil {
 			_ = os.WriteFile(reportPath, encoded, 0o600)
@@ -81,6 +85,11 @@ func main() {
 		writeOutput([]byte(helpSyntheticToken + "\n"))
 		_, _ = io.WriteString(os.Stderr, helpSyntheticCanary)
 		exitCode = 23
+	case "unsupported-flag":
+		writeOutput([]byte(helpSyntheticToken))
+		if hasArgument("--no-refresh") {
+			exitCode = 23
+		}
 	default:
 		writeOutput([]byte(helpSyntheticToken))
 	}
@@ -145,15 +154,37 @@ func integerEnvironment(key string) int {
 	return value
 }
 
-func matchingEnvironment(want string) []string {
-	var matches []string
+func hasOneEnvironmentValue(want, value string) bool {
+	count := 0
 	for _, entry := range os.Environ() {
-		key, value, ok := strings.Cut(entry, "=")
+		key, current, ok := strings.Cut(entry, "=")
 		if ok && strings.EqualFold(key, want) {
-			matches = append(matches, key+"="+value)
+			count++
+			if current != value {
+				return false
+			}
 		}
 	}
-	return matches
+	return count == 1
+}
+
+func hasEnvironmentKey(want string) bool {
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.EqualFold(key, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasArgument(want string) bool {
+	for _, argument := range os.Args[1:] {
+		if argument == want {
+			return true
+		}
+	}
+	return false
 }
 
 func tokenEnvironmentNames() []string {

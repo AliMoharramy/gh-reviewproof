@@ -18,13 +18,15 @@ import (
 )
 
 type helperReport struct {
-	Args                  []string `json:"args"`
-	PromptDisabled        []string `json:"prompt_disabled"`
-	DebugKeys             []string `json:"debug_keys"`
-	UpdateNotifier        []string `json:"update_notifier"`
-	ExtensionNotifier     []string `json:"extension_notifier"`
-	TokenEnvironmentNames []string `json:"token_environment_names"`
-	StdinBytes            int      `json:"stdin_bytes"`
+	Args                      []string `json:"args"`
+	PromptDisabled            bool     `json:"prompt_disabled"`
+	GitHubDebugPresent        bool     `json:"github_debug_present"`
+	LegacyDebugPresent        bool     `json:"legacy_debug_present"`
+	UpdateNotifierDisabled    bool     `json:"update_notifier_disabled"`
+	ExtensionNotifierDisabled bool     `json:"extension_notifier_disabled"`
+	TelemetryDisabled         bool     `json:"telemetry_disabled"`
+	TokenEnvironmentNames     []string `json:"token_environment_names"`
+	StdinBytes                int      `json:"stdin_bytes"`
 }
 
 type runnerFunc func(context.Context, string, []string, []string, io.Writer) error
@@ -71,8 +73,10 @@ func TestAuthenticateUsesFixedCommandAndNoninteractiveEnvironment(t *testing.T) 
 		"PATH=trusted-path",
 		"GH_PROMPT_DISABLED=0",
 		"GH_DEBUG=api",
+		"DEBUG=api",
 		"GH_NO_UPDATE_NOTIFIER=0",
 		"GH_NO_EXTENSION_UPDATE_NOTIFIER=0",
+		"GH_TELEMETRY=true",
 		"GH_TOKEN=" + canary,
 	}
 	before := append([]string(nil), parentEnv...)
@@ -104,14 +108,14 @@ func TestAuthenticateUsesFixedCommandAndNoninteractiveEnvironment(t *testing.T) 
 	if gotExecutable != executable {
 		t.Fatalf("runner executable path = %q, want the resolved path", gotExecutable)
 	}
-	if want := []string{"auth", "token", "--hostname", "github.com"}; !reflect.DeepEqual(gotArgs, want) {
+	if want := []string{"auth", "token", "--hostname", "github.com", "--no-refresh"}; !reflect.DeepEqual(gotArgs, want) {
 		t.Fatalf("runner args = %#v, want %#v", gotArgs, want)
 	}
 	if countTestEnvKey(gotEnv, "GH_PROMPT_DISABLED") != 1 || testEnvValue(gotEnv, "GH_PROMPT_DISABLED") != "1" {
 		t.Fatalf("child environment did not force GH_PROMPT_DISABLED=1")
 	}
-	if countTestEnvKey(gotEnv, "GH_DEBUG") != 0 {
-		t.Fatalf("child environment retained GH_DEBUG")
+	if countTestEnvKey(gotEnv, "GH_DEBUG") != 0 || countTestEnvKey(gotEnv, "DEBUG") != 0 {
+		t.Fatalf("child environment retained a debug control")
 	}
 	if testEnvValue(gotEnv, "GH_NO_UPDATE_NOTIFIER") != "1" || testEnvValue(gotEnv, "GH_NO_EXTENSION_UPDATE_NOTIFIER") != "1" {
 		t.Fatalf("child environment did not disable GitHub CLI update notifications")
@@ -119,13 +123,108 @@ func TestAuthenticateUsesFixedCommandAndNoninteractiveEnvironment(t *testing.T) 
 	if testEnvValue(gotEnv, "GH_TOKEN") != canary {
 		t.Fatalf("child environment did not preserve existing gh authentication environment")
 	}
+	if countTestEnvKey(gotEnv, "GH_TELEMETRY") != 1 || testEnvValue(gotEnv, "GH_TELEMETRY") != "false" {
+		t.Fatalf("child environment did not force GH_TELEMETRY=false exactly once")
+	}
 	if !reflect.DeepEqual(parentEnv, before) {
 		t.Fatalf("parent environment input changed")
 	}
 }
 
+func TestAuthenticationInvokesRunnerExactlyOnceAndFailsClosedOnUnsupportedFlag(t *testing.T) {
+	wantArgs := []string{"auth", "token", "--hostname", "github.com", "--no-refresh"}
+	tests := []struct {
+		name      string
+		runErr    error
+		wantError error
+	}{
+		{name: "success"},
+		{name: "unsupported flag", runErr: errors.New("unknown flag --no-refresh; synthetic-output-canary"), wantError: ErrAuthenticationExecution},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			var gotArgs []string
+			auth := authAdapter{
+				resolveExecutable: func() (string, error) { return filepath.Join(t.TempDir(), "gh.exe"), nil },
+				environment:       func() []string { return nil },
+				timeout:           defaultAuthTimeout,
+				runner: runnerFunc(func(_ context.Context, _ string, args, _ []string, stdout io.Writer) error {
+					calls++
+					gotArgs = append([]string(nil), args...)
+					if _, err := io.WriteString(stdout, "synthetic-plausible-token"); err != nil {
+						return err
+					}
+					return test.runErr
+				}),
+			}
+			credential, err := auth.authenticate(context.Background())
+			if calls != 1 {
+				t.Fatalf("runner calls = %d, want exactly one", calls)
+			}
+			if !reflect.DeepEqual(gotArgs, wantArgs) {
+				t.Errorf("runner args = %#v, want %#v", gotArgs, wantArgs)
+			}
+			if test.wantError != nil {
+				if !errors.Is(err, test.wantError) || credentialValue(t, credential) != "" {
+					t.Errorf("unsupported flag returned a credential or the wrong safe error category")
+				}
+				if err != nil && strings.Contains(err.Error(), "synthetic-output-canary") {
+					t.Errorf("unsupported flag error exposed a synthetic canary")
+				}
+				return
+			}
+			if err != nil || credentialValue(t, credential) != "synthetic-plausible-token" {
+				t.Errorf("successful single runner invocation did not return its credential")
+			}
+		})
+	}
+}
+
+func TestRunnerOutputAfterCancellationOrDeadlineIsRejected(t *testing.T) {
+	t.Run("cancellation", func(t *testing.T) {
+		callerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		auth := authAdapter{
+			resolveExecutable: func() (string, error) { return filepath.Join(t.TempDir(), "gh.exe"), nil },
+			environment:       func() []string { return nil },
+			timeout:           defaultAuthTimeout,
+			runner: runnerFunc(func(_ context.Context, _ string, _ []string, _ []string, stdout io.Writer) error {
+				cancel()
+				_, err := io.WriteString(stdout, "synthetic-plausible-token")
+				return err
+			}),
+		}
+		credential, err := auth.authenticate(callerCtx)
+		if !errors.Is(err, ErrAuthenticationCanceled) || credentialValue(t, credential) != "" {
+			t.Fatalf("runner output after cancellation was accepted")
+		}
+	})
+
+	t.Run("deadline", func(t *testing.T) {
+		auth := authAdapter{
+			resolveExecutable: func() (string, error) { return filepath.Join(t.TempDir(), "gh.exe"), nil },
+			environment:       func() []string { return nil },
+			timeout:           20 * time.Millisecond,
+			runner: runnerFunc(func(ctx context.Context, _ string, _ []string, _ []string, stdout io.Writer) error {
+				<-ctx.Done()
+				_, err := io.WriteString(stdout, "synthetic-plausible-token")
+				return err
+			}),
+		}
+		credential, err := auth.authenticate(context.Background())
+		if !errors.Is(err, ErrAuthenticationDeadline) || credentialValue(t, credential) != "" {
+			t.Fatalf("runner output after deadline was accepted")
+		}
+	})
+}
+
 func TestProductionRunnerExecutesResolvedBinaryWithoutInheritedStdin(t *testing.T) {
-	auth, reportPath := helperAuthenticator(t, "")
+	extraEnvironment := []string{"GH_DEBUG=synthetic-debug-setting", "DEBUG=synthetic-legacy-debug-setting", "GH_TELEMETRY=true"}
+	if runtime.GOOS == "windows" {
+		extraEnvironment = append(extraEnvironment, "gH_dEbUg=synthetic-case-debug-setting", "dEbUg=synthetic-case-legacy-debug-setting", "gH_tElEmEtRy=true")
+	}
+	auth, reportPath := helperAuthenticator(t, "", extraEnvironment...)
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("create synthetic parent stdin: %v", err)
@@ -152,19 +251,19 @@ func TestProductionRunnerExecutesResolvedBinaryWithoutInheritedStdin(t *testing.
 		t.Fatalf("controlled helper path did not exercise a path containing spaces")
 	}
 	report := readHelperReport(t, reportPath)
-	if want := []string{"auth", "token", "--hostname", "github.com"}; !reflect.DeepEqual(report.Args, want) {
+	if want := []string{"auth", "token", "--hostname", "github.com", "--no-refresh"}; !reflect.DeepEqual(report.Args, want) {
 		t.Fatalf("helper argv = %#v, want %#v", report.Args, want)
 	}
 	if report.StdinBytes != 0 {
 		t.Fatalf("helper received inherited stdin bytes")
 	}
-	if !reflect.DeepEqual(report.PromptDisabled, []string{"GH_PROMPT_DISABLED=1"}) {
+	if !report.PromptDisabled {
 		t.Fatalf("helper prompt environment was not forced safely")
 	}
-	if len(report.DebugKeys) != 0 {
-		t.Fatalf("helper environment retained GH_DEBUG")
+	if report.GitHubDebugPresent || report.LegacyDebugPresent {
+		t.Fatalf("helper environment retained a debug control")
 	}
-	if !reflect.DeepEqual(report.UpdateNotifier, []string{"GH_NO_UPDATE_NOTIFIER=1"}) || !reflect.DeepEqual(report.ExtensionNotifier, []string{"GH_NO_EXTENSION_UPDATE_NOTIFIER=1"}) {
+	if !report.UpdateNotifierDisabled || !report.ExtensionNotifierDisabled || !report.TelemetryDisabled {
 		t.Fatalf("helper update notifications were not disabled")
 	}
 	if len(report.TokenEnvironmentNames) != 0 {
@@ -176,6 +275,9 @@ func TestProductionRunnerExecutesResolvedBinaryWithoutInheritedStdin(t *testing.
 	}
 	if bytes.Contains(encodedReport, []byte("synthetic-helper-credential")) || bytes.Contains(encodedReport, []byte("synthetic-output-canary")) {
 		t.Fatalf("helper report persisted a synthetic credential")
+	}
+	if bytes.Contains(encodedReport, []byte("synthetic-debug-setting")) || bytes.Contains(encodedReport, []byte("synthetic-legacy-debug-setting")) {
+		t.Fatalf("helper report serialized a raw debug value")
 	}
 }
 
@@ -253,8 +355,14 @@ func TestChildEnvironmentDeduplicatesWindowsKeysAndPreservesExistingToken(t *tes
 		"gh_prompt_disabled=0",
 		"Gh_Prompt_Disabled=unsafe",
 		"Gh_DeBuG=api",
+		"DeBuG=legacy",
+		"dEbUg=other-legacy",
 		"gh_no_update_notifier=0",
 		"GH_NO_UPDATE_NOTIFIER=0",
+		"Gh_No_Extension_Update_Notifier=0",
+		"GH_NO_EXTENSION_UPDATE_NOTIFIER=0",
+		"Gh_TeLeMeTrY=true",
+		"GH_TELEMETRY=true",
 		"GH_TOKEN=" + canary,
 	}
 	before := append([]string(nil), parent...)
@@ -262,11 +370,17 @@ func TestChildEnvironmentDeduplicatesWindowsKeysAndPreservesExistingToken(t *tes
 	if countTestEnvKeyFold(child, "GH_PROMPT_DISABLED") != 1 || testEnvValueFold(child, "GH_PROMPT_DISABLED") != "1" {
 		t.Fatalf("Windows child environment retained conflicting prompt settings")
 	}
-	if countTestEnvKeyFold(child, "GH_DEBUG") != 0 {
+	if countTestEnvKeyFold(child, "GH_DEBUG") != 0 || countTestEnvKeyFold(child, "DEBUG") != 0 {
 		t.Fatalf("Windows child environment retained a case-variant debug key")
 	}
 	if countTestEnvKeyFold(child, "GH_NO_UPDATE_NOTIFIER") != 1 || testEnvValueFold(child, "GH_NO_UPDATE_NOTIFIER") != "1" {
 		t.Fatalf("Windows child environment retained conflicting update settings")
+	}
+	if countTestEnvKeyFold(child, "GH_NO_EXTENSION_UPDATE_NOTIFIER") != 1 || testEnvValueFold(child, "GH_NO_EXTENSION_UPDATE_NOTIFIER") != "1" {
+		t.Fatalf("Windows child environment retained conflicting extension update settings")
+	}
+	if countTestEnvKeyFold(child, "GH_TELEMETRY") != 1 || testEnvValueFold(child, "GH_TELEMETRY") != "false" {
+		t.Fatalf("Windows child environment retained a case-variant telemetry setting")
 	}
 	if countTestEnvKeyFold(child, "PATH") != 1 || testEnvValueFold(child, "PATH") != "last" {
 		t.Fatalf("Windows child environment did not deduplicate other case-variant keys")
@@ -279,16 +393,27 @@ func TestChildEnvironmentDeduplicatesWindowsKeysAndPreservesExistingToken(t *tes
 	}
 }
 
+func TestChildEnvironmentForcesMissingTelemetryOptOut(t *testing.T) {
+	child := childEnvironment([]string{"PATH=synthetic-path"}, false)
+	if countTestEnvKey(child, "GH_TELEMETRY") != 1 || testEnvValue(child, "GH_TELEMETRY") != "false" {
+		t.Fatalf("child environment did not add GH_TELEMETRY=false when missing")
+	}
+}
+
 func TestAuthenticationDoesNotMutateParentProcessEnvironment(t *testing.T) {
 	t.Setenv("GH_PROMPT_DISABLED", "synthetic-parent-prompt-value")
 	t.Setenv("GH_DEBUG", "synthetic-parent-debug-value")
+	t.Setenv("DEBUG", "synthetic-parent-legacy-debug-value")
+	t.Setenv("GH_TELEMETRY", "true")
 	beforePrompt := os.Getenv("GH_PROMPT_DISABLED")
 	beforeDebug := os.Getenv("GH_DEBUG")
+	beforeLegacyDebug := os.Getenv("DEBUG")
+	beforeTelemetry := os.Getenv("GH_TELEMETRY")
 	auth, _ := helperAuthenticator(t, "")
 	if _, err := auth.authenticate(context.Background()); err != nil {
 		t.Fatalf("controlled helper authentication failed: %v", err)
 	}
-	if os.Getenv("GH_PROMPT_DISABLED") != beforePrompt || os.Getenv("GH_DEBUG") != beforeDebug {
+	if os.Getenv("GH_PROMPT_DISABLED") != beforePrompt || os.Getenv("GH_DEBUG") != beforeDebug || os.Getenv("DEBUG") != beforeLegacyDebug || os.Getenv("GH_TELEMETRY") != beforeTelemetry {
 		t.Fatalf("authentication changed parent process environment")
 	}
 }
@@ -413,6 +538,88 @@ func TestAuthenticationContextUsesMaximumAndCallerDeadline(t *testing.T) {
 	if !observedCallerDeadline.Equal(callerDeadline) {
 		t.Fatalf("authentication extended or replaced the caller deadline")
 	}
+
+	var cappedDeadline time.Time
+	if _, err := makeAuth(defaultAuthTimeout+time.Second, &cappedDeadline).authenticate(context.Background()); err != nil {
+		t.Fatalf("capped timeout authentication failed: %v", err)
+	}
+	remaining = time.Until(cappedDeadline)
+	if remaining <= 4*time.Second || remaining > 5*time.Second {
+		t.Fatalf("injected authentication timeout exceeded the five-second production maximum")
+	}
+}
+
+func TestResolverReturningAfterDeadlineDoesNotRun(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		resolveErr error
+	}{
+		{name: "successful resolution"},
+		{name: "failed resolution", resolveErr: errors.New("synthetic resolver detail")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			callerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			resolveCalls, runnerCalls := 0, 0
+			auth := authAdapter{
+				resolveExecutable: func() (string, error) {
+					resolveCalls++
+					<-callerCtx.Done()
+					return filepath.Join(t.TempDir(), "gh.exe"), test.resolveErr
+				},
+				environment: func() []string { return nil },
+				timeout:     defaultAuthTimeout,
+				runner: runnerFunc(func(context.Context, string, []string, []string, io.Writer) error {
+					runnerCalls++
+					return nil
+				}),
+			}
+			_, err := auth.authenticate(callerCtx)
+			if !errors.Is(err, ErrAuthenticationDeadline) || resolveCalls != 1 || runnerCalls != 0 {
+				t.Fatalf("expired resolver outcome was not returned before process execution")
+			}
+		})
+	}
+}
+
+func TestEnvironmentPreparationDeadlineAndCancellationDoNotRun(t *testing.T) {
+	t.Run("deadline during preparation", func(t *testing.T) {
+		callerCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		runnerCalls := 0
+		auth := authAdapter{
+			resolveExecutable: func() (string, error) { return filepath.Join(t.TempDir(), "gh.exe"), nil },
+			environment:       func() []string { <-callerCtx.Done(); return nil },
+			timeout:           defaultAuthTimeout,
+			runner: runnerFunc(func(context.Context, string, []string, []string, io.Writer) error {
+				runnerCalls++
+				return nil
+			}),
+		}
+		_, err := auth.authenticate(callerCtx)
+		if !errors.Is(err, ErrAuthenticationDeadline) || runnerCalls != 0 {
+			t.Fatalf("deadline during environment preparation did not stop runner invocation")
+		}
+	})
+
+	t.Run("caller cancellation during preparation", func(t *testing.T) {
+		callerCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		runnerCalls := 0
+		auth := authAdapter{
+			resolveExecutable: func() (string, error) { return filepath.Join(t.TempDir(), "gh.exe"), nil },
+			environment:       func() []string { cancel(); return nil },
+			timeout:           defaultAuthTimeout,
+			runner: runnerFunc(func(context.Context, string, []string, []string, io.Writer) error {
+				runnerCalls++
+				return nil
+			}),
+		}
+		_, err := auth.authenticate(callerCtx)
+		if !errors.Is(err, ErrAuthenticationCanceled) || runnerCalls != 0 {
+			t.Fatalf("caller cancellation during environment preparation did not stop runner invocation")
+		}
+	})
 }
 
 func TestAlreadyCanceledContextDoesNotResolveOrRun(t *testing.T) {
@@ -505,6 +712,17 @@ func TestProductionRunnerBoundsStderrAndDoesNotLeakFailureDetails(t *testing.T) 
 	}
 }
 
+func TestProductionRunnerFailsClosedWhenNoRefreshFlagIsUnsupported(t *testing.T) {
+	auth, reportPath := helperAuthenticator(t, "unsupported-flag")
+	credential, err := auth.authenticate(context.Background())
+	if !errors.Is(err, ErrAuthenticationExecution) || credentialValue(t, credential) != "" {
+		t.Fatalf("unsupported no-refresh flag returned a plausible stdout credential")
+	}
+	if report := readHelperReport(t, reportPath); !reflect.DeepEqual(report.Args, []string{"auth", "token", "--hostname", "github.com", "--no-refresh"}) {
+		t.Fatalf("synthetic unsupported-flag helper observed unexpected argv")
+	}
+}
+
 func TestProductionRunnerBoundsWaitForInheritedDescendantPipes(t *testing.T) {
 	directory := t.TempDir()
 	readyPath := filepath.Join(directory, "pipe-holder-ready")
@@ -533,16 +751,20 @@ func TestProductionRunnerBoundsWaitForInheritedDescendantPipes(t *testing.T) {
 func TestProductionRunnerRespectsCancellationAndAuthenticationTimeout(t *testing.T) {
 	cancelAuth, reportPath := helperAuthenticator(t, "sleep", "RP_TEST_SLEEP_MS=5000")
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
+	type authenticationResult struct {
+		credential Credential
+		err        error
+	}
+	done := make(chan authenticationResult, 1)
 	go func() {
-		_, err := cancelAuth.authenticate(ctx)
-		done <- err
+		credential, err := cancelAuth.authenticate(ctx)
+		done <- authenticationResult{credential: credential, err: err}
 	}()
 	waitForFile(t, reportPath)
 	cancel()
 	select {
-	case err := <-done:
-		if !errors.Is(err, ErrAuthenticationCanceled) {
+	case result := <-done:
+		if !errors.Is(result.err, ErrAuthenticationCanceled) || credentialValue(t, result.credential) != "" {
 			t.Fatalf("caller cancellation returned the wrong safe error category")
 		}
 	case <-time.After(time.Second):
@@ -552,7 +774,8 @@ func TestProductionRunnerRespectsCancellationAndAuthenticationTimeout(t *testing
 	callerDeadlineAuth, _ := helperAuthenticator(t, "sleep", "RP_TEST_SLEEP_MS=5000")
 	callerDeadline, callerDeadlineCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 	started := time.Now()
-	if _, err := callerDeadlineAuth.authenticate(callerDeadline); !errors.Is(err, ErrAuthenticationDeadline) {
+	credential, err := callerDeadlineAuth.authenticate(callerDeadline)
+	if !errors.Is(err, ErrAuthenticationDeadline) || credentialValue(t, credential) != "" {
 		t.Fatalf("short caller deadline returned the wrong safe error category")
 	}
 	callerDeadlineCancel()
@@ -563,7 +786,8 @@ func TestProductionRunnerRespectsCancellationAndAuthenticationTimeout(t *testing
 	timeoutAuth, _ := helperAuthenticator(t, "sleep", "RP_TEST_SLEEP_MS=5000")
 	timeoutAuth.timeout = 60 * time.Millisecond
 	started = time.Now()
-	if _, err := timeoutAuth.authenticate(context.Background()); !errors.Is(err, ErrAuthenticationDeadline) {
+	credential, err = timeoutAuth.authenticate(context.Background())
+	if !errors.Is(err, ErrAuthenticationDeadline) || credentialValue(t, credential) != "" {
 		t.Fatalf("authentication timeout returned the wrong safe error category")
 	}
 	if time.Since(started) >= time.Second {
