@@ -30,6 +30,26 @@ var (
 	errReviewCommentWorkLimit = errors.New("review comments decoding work limit was reached")
 )
 
+func checkReviewCommentWork(check func() error) error {
+	if check == nil {
+		return nil
+	}
+	return check()
+}
+
+func isReviewCommentInterruption(err error) bool {
+	var transport *TransportError
+	if !errors.As(err, &transport) || transport == nil {
+		return false
+	}
+	switch transport.Class() {
+	case ErrorCanceled, ErrorDeadline, ErrorResourceLimit:
+		return true
+	default:
+		return false
+	}
+}
+
 type reviewCommentJSONField uint8
 
 const (
@@ -79,8 +99,24 @@ type decodedReviewComment struct {
 // selected strings cloned into the collection are charged to its shared
 // retained-payload lease.
 func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *int) error) (visited int64, decoded, crossedCap bool, err error) {
-	if remaining < 0 || visit == nil || len(data) == 0 || !utf8.Valid(data) || !json.Valid(data) {
+	return decodeReviewCommentPageChecked(data, remaining, nil, visit)
+}
+
+func decodeReviewCommentPageChecked(data []byte, remaining int64, check func() error, visit func([]byte, *int) error) (visited int64, decoded, crossedCap bool, err error) {
+	if err := checkReviewCommentWork(check); err != nil {
+		return 0, false, false, err
+	}
+	if remaining < 0 || visit == nil || len(data) == 0 || !utf8.Valid(data) {
 		return 0, false, false, errReviewCommentMalformed
+	}
+	if err := checkReviewCommentWork(check); err != nil {
+		return 0, false, false, err
+	}
+	if !json.Valid(data) {
+		return 0, false, false, errReviewCommentMalformed
+	}
+	if err := checkReviewCommentWork(check); err != nil {
+		return 0, false, false, err
 	}
 	position := skipJSONWhitespace(data, 0)
 	if position >= len(data) || data[position] != '[' {
@@ -94,9 +130,15 @@ func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *i
 		if skipJSONWhitespace(data, position) != len(data) {
 			return 0, false, false, errReviewCommentMalformed
 		}
+		if err := checkReviewCommentWork(check); err != nil {
+			return 0, false, false, err
+		}
 		return 0, true, false, nil
 	}
 	for {
+		if err := checkReviewCommentWork(check); err != nil {
+			return visited, false, false, err
+		}
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
 			return visited, false, false, errReviewCommentMalformed
@@ -114,11 +156,21 @@ func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *i
 			return visited + 1, false, true, nil
 		}
 		start := position
-		if scanReviewJSONValue(data, &position, 2, &tokens) != nil {
+		scanErr := scanReviewJSONValue(data, &position, 2, &tokens, check)
+		if scanErr != nil {
+			if isReviewCommentInterruption(scanErr) {
+				return visited, false, false, scanErr
+			}
 			return visited, false, false, errReviewCommentWorkLimit
 		}
 		visited++
+		if err := checkReviewCommentWork(check); err != nil {
+			return visited, false, false, err
+		}
 		if err := visit(data[start:position], &tokens); err != nil {
+			return visited, false, false, err
+		}
+		if err := checkReviewCommentWork(check); err != nil {
 			return visited, false, false, err
 		}
 		skipWhitespaceInto(data, &position)
@@ -133,6 +185,9 @@ func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *i
 			if skipJSONWhitespace(data, position) != len(data) {
 				return visited, false, false, errReviewCommentMalformed
 			}
+			if err := checkReviewCommentWork(check); err != nil {
+				return visited, false, false, err
+			}
 			return visited, true, false, nil
 		default:
 			return visited, false, false, errReviewCommentMalformed
@@ -141,9 +196,20 @@ func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *i
 }
 
 func decodeReviewCommentElement(data []byte, tokens *int, depth int) decodedReviewComment {
+	result, _ := decodeReviewCommentElementChecked(data, tokens, depth, nil)
+	return result
+}
+
+func decodeReviewCommentElementChecked(data []byte, tokens *int, depth int, check func() error) (decodedReviewComment, error) {
+	if err := checkReviewCommentWork(check); err != nil {
+		return decodedReviewComment{}, err
+	}
 	var fields [reviewFieldCount]rawCommentJSONField
-	if parseCommentJSONObject(data, reviewCommentJSONFieldNames[:], fields[:], depth, tokens) != nil {
-		return decodedReviewComment{invalid: true}
+	if err := parseCommentJSONObject(data, reviewCommentJSONFieldNames[:], fields[:], depth, tokens, check); err != nil {
+		if isReviewCommentInterruption(err) {
+			return decodedReviewComment{}, err
+		}
+		return decodedReviewComment{invalid: true}, nil
 	}
 
 	var comment ReviewCommentObservation
@@ -158,7 +224,11 @@ func decodeReviewCommentElement(data []byte, tokens *int, depth int) decodedRevi
 	default:
 		comment.relation = ReviewCommentUnknown
 	}
-	comment.author = decodeReviewCommentAuthor(fields[reviewFieldUser], depth+1, tokens)
+	author, err := decodeReviewCommentAuthor(fields[reviewFieldUser], depth+1, tokens, check)
+	if err != nil {
+		return decodedReviewComment{}, err
+	}
+	comment.author = author
 	comment.createdAt = decodeCommentTimestamp(fields[reviewFieldCreatedAt])
 	comment.anchor.originalCommit = decodeCommentSHA(fields[reviewFieldOriginalCommitID])
 	comment.anchor.commentCommit = decodeCommentSHA(fields[reviewFieldCommitID])
@@ -168,7 +238,10 @@ func decodeReviewCommentElement(data []byte, tokens *int, depth int) decodedRevi
 	comment.anchor.subject = decodeCommentSubject(fields[reviewFieldSubjectType])
 	comment.anchor.originalLine = decodeCommentPositiveLine(fields[reviewFieldOriginalLine])
 	comment.anchor.originalStartLine = decodeCommentPositiveLine(fields[reviewFieldOriginalStartLine])
-	comment.anchor.diffHunk = decodeCommentHunk(fields[reviewFieldDiffHunk])
+	comment.anchor.diffHunk, err = decodeCommentHunkChecked(fields[reviewFieldDiffHunk], check)
+	if err != nil {
+		return decodedReviewComment{}, err
+	}
 	comment.anchor.normalizedRange = normalizeOriginalRange(comment.anchor)
 
 	invalid := false
@@ -194,15 +267,21 @@ func decodeReviewCommentElement(data []byte, tokens *int, depth int) decodedRevi
 	}
 	_, restValid := comment.restID.Value()
 	_, nodeValid := comment.nodeID.Value()
+	if err := checkReviewCommentWork(check); err != nil {
+		return decodedReviewComment{}, err
+	}
 	return decodedReviewComment{
 		observation:  comment,
 		usable:       restValid || nodeValid,
 		invalid:      invalid,
 		weakIdentity: !restValid || !nodeValid,
-	}
+	}, nil
 }
 
-func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSONField, depth int, tokens *int) error {
+func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSONField, depth int, tokens *int, check func() error) error {
+	if err := checkReviewCommentWork(check); err != nil {
+		return err
+	}
 	for index := range fields {
 		fields[index].state = CommentFieldMissing
 	}
@@ -220,14 +299,29 @@ func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSON
 		return nil
 	}
 	for {
+		if tokens != nil && *tokens%64 == 0 {
+			if err := checkReviewCommentWork(check); err != nil {
+				return err
+			}
+		}
 		if incrementReviewJSONToken(tokens) != nil {
 			return errReviewCommentWorkLimit
 		}
 		keyStart := position
-		if scanReviewJSONString(data, &position) != nil {
+		if err := scanReviewJSONString(data, &position, check); err != nil {
+			if isReviewCommentInterruption(err) {
+				return err
+			}
 			return errReviewCommentMalformed
 		}
 		keyEnd := position
+		validEscapes, escapeErr := validJSONStringUnicodeEscapesChecked(data[keyStart:keyEnd], check)
+		if escapeErr != nil {
+			return escapeErr
+		}
+		if !validEscapes {
+			return errReviewCommentMalformed
+		}
 		fieldIndex := -1
 		canonicalKey := ""
 		if keyEnd-keyStart <= maxEncodedReviewCommentKey {
@@ -260,7 +354,10 @@ func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSON
 		position++
 		skipWhitespaceInto(data, &position)
 		valueStart := position
-		if scanReviewJSONValue(data, &position, depth+1, tokens) != nil {
+		if err := scanReviewJSONValue(data, &position, depth+1, tokens, check); err != nil {
+			if isReviewCommentInterruption(err) {
+				return err
+			}
 			return errReviewCommentWorkLimit
 		}
 		if fieldIndex >= 0 {
@@ -294,23 +391,26 @@ func parseCommentJSONObject(data []byte, names []string, fields []rawCommentJSON
 	}
 }
 
-func decodeReviewCommentAuthor(field rawCommentJSONField, depth int, tokens *int) CommentField[ports.AuthorLogin] {
+func decodeReviewCommentAuthor(field rawCommentJSONField, depth int, tokens *int, check func() error) (CommentField[ports.AuthorLogin], error) {
 	if field.state == CommentFieldMissing || field.state == CommentFieldNull || field.state == CommentFieldInvalid {
-		return CommentField[ports.AuthorLogin]{state: field.state}
+		return CommentField[ports.AuthorLogin]{state: field.state}, nil
 	}
 	var fields [1]rawCommentJSONField
-	if parseCommentJSONObject(field.raw, reviewCommentAuthorJSONFieldNames[:], fields[:], depth, tokens) != nil {
-		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}
+	if err := parseCommentJSONObject(field.raw, reviewCommentAuthorJSONFieldNames[:], fields[:], depth, tokens, check); err != nil {
+		if isReviewCommentInterruption(err) {
+			return CommentField[ports.AuthorLogin]{}, err
+		}
+		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}, nil
 	}
 	login := decodeStringField(fields[0], maxReviewCommentAuthorBytes)
 	if login.state != CommentFieldValid {
-		return CommentField[ports.AuthorLogin]{state: login.state}
+		return CommentField[ports.AuthorLogin]{state: login.state}, nil
 	}
 	author, err := ports.NewAuthorLogin(login.value)
 	if err != nil {
-		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}
+		return CommentField[ports.AuthorLogin]{state: CommentFieldInvalid}, nil
 	}
-	return CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: author}
+	return CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: author}, nil
 }
 
 func decodeRESTIDField(field rawCommentJSONField) CommentField[string] {
@@ -355,6 +455,9 @@ func decodeStringField(field rawCommentJSONField, maximum int) CommentField[stri
 	}
 	if maximum < 1 || len(field.raw) > maximum*6+2 {
 		return CommentField[string]{state: CommentFieldLimited}
+	}
+	if !validJSONStringUnicodeEscapes(field.raw) {
+		return CommentField[string]{state: CommentFieldInvalid}
 	}
 	var value string
 	if json.Unmarshal(field.raw, &value) != nil || !utf8.ValidString(value) {
@@ -445,28 +548,38 @@ func decodeCommentTimestamp(field rawCommentJSONField) CommentField[time.Time] {
 	if value.state != CommentFieldValid {
 		return CommentField[time.Time]{state: value.state}
 	}
-	parsed, err := time.Parse(time.RFC3339Nano, value.value)
-	if err != nil || parsed.Year() < 1 {
+	parsed, ok := parseStrictReviewCommentTimestamp(value.value)
+	if !ok {
 		return CommentField[time.Time]{state: CommentFieldInvalid}
 	}
 	return CommentField[time.Time]{state: CommentFieldValid, value: parsed.UTC()}
 }
 
-func decodeCommentHunk(field rawCommentJSONField) CommentField[string] {
+func decodeCommentHunkChecked(field rawCommentJSONField, check func() error) (CommentField[string], error) {
 	if field.state != CommentFieldValid {
-		return CommentField[string]{state: field.state}
+		return CommentField[string]{state: field.state}, nil
 	}
 	if len(field.raw) > maxReviewCommentHunkBytes*6+2 {
-		return CommentField[string]{state: CommentFieldLimited}
+		return CommentField[string]{state: CommentFieldLimited}, nil
+	}
+	validEscapes, err := validJSONStringUnicodeEscapesChecked(field.raw, check)
+	if err != nil {
+		return CommentField[string]{}, err
+	}
+	if !validEscapes {
+		return CommentField[string]{state: CommentFieldInvalid}, nil
 	}
 	var value string
 	if json.Unmarshal(field.raw, &value) != nil || !utf8.ValidString(value) {
-		return CommentField[string]{state: CommentFieldInvalid}
+		return CommentField[string]{state: CommentFieldInvalid}, nil
 	}
 	if len(value) > maxReviewCommentHunkBytes {
-		return CommentField[string]{state: CommentFieldLimited}
+		return CommentField[string]{state: CommentFieldLimited}, nil
 	}
-	return CommentField[string]{state: CommentFieldValid, value: value}
+	if err := checkReviewCommentWork(check); err != nil {
+		return CommentField[string]{}, err
+	}
+	return CommentField[string]{state: CommentFieldValid, value: value}, nil
 }
 
 func normalizeOriginalRange(anchor ReviewCommentAnchor) CommentField[domain.LineRange] {
@@ -522,7 +635,12 @@ func normalizeOriginalRange(anchor ReviewCommentAnchor) CommentField[domain.Line
 	return CommentField[domain.LineRange]{state: CommentFieldValid, value: rangeValue}
 }
 
-func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) error {
+func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int, check func() error) error {
+	if tokens != nil && *tokens%64 == 0 {
+		if err := checkReviewCommentWork(check); err != nil {
+			return err
+		}
+	}
 	if depth > maxReviewCommentJSONDepth || incrementReviewJSONToken(tokens) != nil {
 		return errReviewCommentWorkLimit
 	}
@@ -532,7 +650,7 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 	}
 	switch data[*position] {
 	case '"':
-		return scanReviewJSONString(data, position)
+		return scanReviewJSONString(data, position, check)
 	case '{':
 		*position++
 		skipWhitespaceInto(data, position)
@@ -541,7 +659,13 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 			return nil
 		}
 		for {
-			if incrementReviewJSONToken(tokens) != nil || scanReviewJSONString(data, position) != nil {
+			if incrementReviewJSONToken(tokens) != nil {
+				return errReviewCommentWorkLimit
+			}
+			if err := scanReviewJSONString(data, position, check); err != nil {
+				if isReviewCommentInterruption(err) {
+					return err
+				}
 				return errReviewCommentWorkLimit
 			}
 			skipWhitespaceInto(data, position)
@@ -549,7 +673,7 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 				return errReviewCommentMalformed
 			}
 			*position++
-			if err := scanReviewJSONValue(data, position, depth+1, tokens); err != nil {
+			if err := scanReviewJSONValue(data, position, depth+1, tokens, check); err != nil {
 				return err
 			}
 			skipWhitespaceInto(data, position)
@@ -574,7 +698,7 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 			return nil
 		}
 		for {
-			if err := scanReviewJSONValue(data, position, depth+1, tokens); err != nil {
+			if err := scanReviewJSONValue(data, position, depth+1, tokens, check); err != nil {
 				return err
 			}
 			skipWhitespaceInto(data, position)
@@ -595,6 +719,11 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 		start := *position
 		for *position < len(data) && !isJSONValueDelimiter(data[*position]) {
 			*position++
+			if check != nil && *position-start >= 4096 && (*position-start)%4096 == 0 {
+				if err := checkReviewCommentWork(check); err != nil {
+					return err
+				}
+			}
 		}
 		if *position == start {
 			return errReviewCommentMalformed
@@ -603,12 +732,22 @@ func scanReviewJSONValue(data []byte, position *int, depth int, tokens *int) err
 	}
 }
 
-func scanReviewJSONString(data []byte, position *int) error {
+func scanReviewJSONString(data []byte, position *int, check func() error) error {
 	if position == nil || *position >= len(data) || data[*position] != '"' {
 		return errReviewCommentMalformed
 	}
+	if err := checkReviewCommentWork(check); err != nil {
+		return err
+	}
 	*position++
+	nextCheck := *position + 4096
 	for *position < len(data) {
+		if check != nil && *position >= nextCheck {
+			if err := checkReviewCommentWork(check); err != nil {
+				return err
+			}
+			nextCheck = *position + 4096
+		}
 		current := data[*position]
 		*position++
 		if current == '"' {
@@ -622,6 +761,149 @@ func scanReviewJSONString(data []byte, position *int) error {
 		}
 	}
 	return errReviewCommentMalformed
+}
+
+func validJSONStringUnicodeEscapes(raw []byte) bool {
+	valid, _ := validJSONStringUnicodeEscapesChecked(raw, nil)
+	return valid
+}
+
+func validJSONStringUnicodeEscapesChecked(raw []byte, check func() error) (bool, error) {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' || !utf8.Valid(raw) {
+		return false, nil
+	}
+	nextCheck := 1
+	for index := 1; index < len(raw)-1; {
+		if check != nil && index >= nextCheck {
+			if err := checkReviewCommentWork(check); err != nil {
+				return false, err
+			}
+			nextCheck = index + 4096
+		}
+		if raw[index] != '\\' {
+			index++
+			continue
+		}
+		if index+1 >= len(raw)-1 {
+			return false, nil
+		}
+		if raw[index+1] != 'u' {
+			index += 2
+			continue
+		}
+		if index+6 > len(raw)-1 {
+			return false, nil
+		}
+		codeUnit, ok := parseJSONHexCodeUnit(raw[index+2 : index+6])
+		if !ok {
+			return false, nil
+		}
+		switch {
+		case codeUnit >= 0xd800 && codeUnit <= 0xdbff:
+			if index+12 > len(raw)-1 || raw[index+6] != '\\' || raw[index+7] != 'u' {
+				return false, nil
+			}
+			low, ok := parseJSONHexCodeUnit(raw[index+8 : index+12])
+			if !ok || low < 0xdc00 || low > 0xdfff {
+				return false, nil
+			}
+			index += 12
+		case codeUnit >= 0xdc00 && codeUnit <= 0xdfff:
+			return false, nil
+		default:
+			index += 6
+		}
+	}
+	if err := checkReviewCommentWork(check); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func parseJSONHexCodeUnit(raw []byte) (uint16, bool) {
+	if len(raw) != 4 {
+		return 0, false
+	}
+	var value uint16
+	for _, current := range raw {
+		value <<= 4
+		switch {
+		case current >= '0' && current <= '9':
+			value |= uint16(current - '0')
+		case current >= 'a' && current <= 'f':
+			value |= uint16(current-'a') + 10
+		case current >= 'A' && current <= 'F':
+			value |= uint16(current-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
+func parseStrictReviewCommentTimestamp(value string) (time.Time, bool) {
+	if len(value) < 20 || !asciiDigits(value[0:4]) || value[4] != '-' || !asciiDigits(value[5:7]) ||
+		value[7] != '-' || !asciiDigits(value[8:10]) || value[10] != 'T' || !asciiDigits(value[11:13]) ||
+		value[13] != ':' || !asciiDigits(value[14:16]) || value[16] != ':' || !asciiDigits(value[17:19]) {
+		return time.Time{}, false
+	}
+	year := decimalPair(value[0:2])*100 + decimalPair(value[2:4])
+	hour, minute, second := decimalPair(value[11:13]), decimalPair(value[14:16]), decimalPair(value[17:19])
+	if year == 0 || hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, false
+	}
+	position := 19
+	if position < len(value) && value[position] == '.' {
+		position++
+		fractionStart := position
+		for position < len(value) && value[position] >= '0' && value[position] <= '9' {
+			position++
+		}
+		if position == fractionStart || position-fractionStart > 9 {
+			return time.Time{}, false
+		}
+	}
+	if position >= len(value) {
+		return time.Time{}, false
+	}
+	switch value[position] {
+	case 'Z':
+		if position+1 != len(value) {
+			return time.Time{}, false
+		}
+	case '+', '-':
+		if position+6 != len(value) || !asciiDigits(value[position+1:position+3]) || value[position+3] != ':' ||
+			!asciiDigits(value[position+4:position+6]) {
+			return time.Time{}, false
+		}
+		offsetHour, offsetMinute := decimalPair(value[position+1:position+3]), decimalPair(value[position+4:position+6])
+		if offsetHour > 23 || offsetMinute > 59 {
+			return time.Time{}, false
+		}
+	default:
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil || parsed.Year() < 1 {
+		return time.Time{}, false
+	}
+	return parsed, true
+}
+
+func asciiDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for index := range value {
+		if value[index] < '0' || value[index] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func decimalPair(value string) int {
+	return int(value[0]-'0')*10 + int(value[1]-'0')
 }
 
 func incrementReviewJSONToken(tokens *int) error {
@@ -669,6 +951,9 @@ func (anchor ReviewCommentAnchor) NormalizedDomainAnchor() domain.Anchor {
 	}
 	if anchor.normalizedRange.state == CommentFieldValid {
 		result.OriginalRange = anchor.normalizedRange.value
+	}
+	if anchor.startSide.state != CommentFieldMissing && anchor.startSide.state != CommentFieldNull {
+		return result
 	}
 	return domain.NormalizeKnownSingleLineRightAnchor(result)
 }

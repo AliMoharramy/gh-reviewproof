@@ -5,56 +5,64 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 )
 
 const maxCommentsRelationValueBytes = maxCommentsLinkBytes
 
 var (
 	errCommentsLinkSyntax    = errors.New("review comments Link metadata is malformed")
-	errCommentsLinkAmbiguous = errors.New("review comments Link metadata has ambiguous next relations")
+	errCommentsLinkAmbiguous = errors.New("review comments Link metadata has ambiguous relations")
+	errCommentsLinkContext   = errors.New("review comments Link metadata uses an unsupported anchor context")
 )
+
+type commentsPaginationRelation uint8
+
+const (
+	commentsRelationNext commentsPaginationRelation = 1 << iota
+	commentsRelationPrev
+	commentsRelationFirst
+	commentsRelationLast
+)
+
+type parsedCommentsLink struct {
+	target    string
+	relations commentsPaginationRelation
+}
+
+func (link parsedCommentsLink) has(relation commentsPaginationRelation) bool {
+	return link.relations&relation != 0
+}
 
 // parseCommentsLinkValues accepts a bounded RFC 8288 subset: angle-bracket
 // URI references; token parameter names and values; quoted values with
-// visible-ASCII quoted-pair escapes; and tokenized rel values. It deliberately
-// rejects duplicate rel parameters and every duplicate next relation. Commas
-// and semicolons are separators only outside URI references and quoted values.
-func parseCommentsLinkValues(values [][]byte) (string, bool, error) {
+// visible-ASCII quoted-pair escapes; and a required rel parameter containing
+// tokenized relation types. It retains only next, prev, first, and last; other
+// valid relations are ignored. Duplicate recognized tokens within one rel
+// value and unsupported anchor parameters are rejected. Commas and semicolons
+// are separators only outside URI references and quoted values.
+func parseCommentsLinkValues(values [][]byte) ([]parsedCommentsLink, error) {
 	if len(values) == 0 || len(values) > maxCommentsLinkValues {
-		return "", false, errCommentsLinkSyntax
+		return nil, errCommentsLinkSyntax
 	}
-	var next string
-	foundNext := false
+	links := make([]parsedCommentsLink, 0, 2)
 	for _, value := range values {
 		if len(value) == 0 || len(value) > maxCommentsLinkBytes || !utf8.Valid(value) {
-			return "", false, errCommentsLinkSyntax
+			return nil, errCommentsLinkSyntax
 		}
 		for _, current := range value {
 			if (current < 0x20 && current != '\t') || current == 0x7f {
-				return "", false, errCommentsLinkSyntax
+				return nil, errCommentsLinkSyntax
 			}
 		}
 		parsed, err := parseCommentsLinkField(value)
 		if err != nil {
-			return "", false, err
+			return nil, err
 		}
-		for _, link := range parsed {
-			if !link.next {
-				continue
-			}
-			if foundNext {
-				return "", false, errCommentsLinkAmbiguous
-			}
-			foundNext = true
-			next = strings.Clone(link.target)
-		}
+		links = append(links, parsed...)
 	}
-	return next, foundNext, nil
-}
-
-type parsedCommentsLink struct {
-	target string
-	next   bool
+	return links, nil
 }
 
 func parseCommentsLinkField(value []byte) ([]parsedCommentsLink, error) {
@@ -87,7 +95,6 @@ func parseCommentsLinkField(value []byte) ([]parsedCommentsLink, error) {
 		}
 		link := parsedCommentsLink{target: string(targetBytes)}
 		relSeen := false
-		relNextSeen := false
 		skipHTTPWhitespace(value, &position)
 		for position < len(value) && value[position] == ';' {
 			position++
@@ -117,28 +124,30 @@ func parseCommentsLinkField(value []byte) ([]parsedCommentsLink, error) {
 					parameterValue = value[tokenStart:position]
 				}
 			}
+			if asciiEqualFold(name, "anchor") {
+				return nil, errCommentsLinkContext
+			}
 			if asciiEqualFold(name, "rel") {
 				if relSeen || !valuePresent {
 					return nil, errCommentsLinkSyntax
 				}
 				relSeen = true
-				isNext, duplicateNext, ok := parseCommentsRelations(parameterValue)
+				relations, duplicate, ok := parseCommentsRelations(parameterValue)
 				if !ok {
 					return nil, errCommentsLinkSyntax
 				}
-				if duplicateNext {
+				if duplicate {
 					return nil, errCommentsLinkAmbiguous
 				}
-				link.next = isNext
-				relNextSeen = isNext
+				link.relations = relations
 			}
 			skipHTTPWhitespace(value, &position)
 			if position < len(value) && value[position] != ';' && value[position] != ',' {
 				return nil, errCommentsLinkSyntax
 			}
 		}
-		if relNextSeen {
-			link.next = true
+		if !relSeen {
+			return nil, errCommentsLinkSyntax
 		}
 		links = append(links, link)
 		skipHTTPWhitespace(value, &position)
@@ -194,9 +203,11 @@ func parseCommentsQuotedString(value []byte, position *int) ([]byte, bool) {
 	return nil, false
 }
 
-func parseCommentsRelations(value []byte) (containsNext, duplicateNext, ok bool) {
+func parseCommentsRelations(value []byte) (commentsPaginationRelation, bool, bool) {
 	position := 0
+	var relations commentsPaginationRelation
 	seenToken := false
+	duplicate := false
 	for position < len(value) {
 		for position < len(value) && isHTTPWhitespace(value[position]) {
 			position++
@@ -210,17 +221,28 @@ func parseCommentsRelations(value []byte) (containsNext, duplicateNext, ok bool)
 		}
 		relation := value[start:position]
 		if !validRelationType(relation) {
-			return false, false, false
+			return 0, false, false
 		}
-		if asciiEqualFold(string(relation), "next") {
-			if containsNext {
-				duplicateNext = true
+		var flag commentsPaginationRelation
+		switch {
+		case asciiEqualFold(string(relation), "next"):
+			flag = commentsRelationNext
+		case asciiEqualFold(string(relation), "prev"):
+			flag = commentsRelationPrev
+		case asciiEqualFold(string(relation), "first"):
+			flag = commentsRelationFirst
+		case asciiEqualFold(string(relation), "last"):
+			flag = commentsRelationLast
+		}
+		if flag != 0 {
+			if relations&flag != 0 {
+				duplicate = true
 			}
-			containsNext = true
+			relations |= flag
 		}
 		seenToken = true
 	}
-	return containsNext, duplicateNext, seenToken
+	return relations, duplicate, seenToken
 }
 
 func validRelationType(value []byte) bool {
@@ -232,6 +254,96 @@ func validRelationType(value []byte) bool {
 	}
 	parsed, err := url.Parse(string(value))
 	return err == nil && parsed.IsAbs() && parsed.Scheme != ""
+}
+
+func validateCommentsPagination(target domain.Target, current int, links []parsedCommentsLink) (string, bool, ReviewCommentIssueKind) {
+	type relationObservation struct {
+		seen bool
+		page int
+	}
+	var observed [4]relationObservation
+	var nextURL string
+	for _, link := range links {
+		if link.relations == 0 {
+			continue
+		}
+		page, err := validateCommentsPaginationPage(target, link.target)
+		if err != nil {
+			if link.has(commentsRelationNext) {
+				return "", false, ReviewCommentIssueInvalidNextDestination
+			}
+			return "", false, ReviewCommentIssueInvalidPaginationDestination
+		}
+		for index, relation := range [...]commentsPaginationRelation{
+			commentsRelationNext, commentsRelationPrev, commentsRelationFirst, commentsRelationLast,
+		} {
+			if !link.has(relation) {
+				continue
+			}
+			if observed[index].seen && observed[index].page != page {
+				if relation == commentsRelationNext {
+					return "", false, ReviewCommentIssueAmbiguousNextRelation
+				}
+				return "", false, ReviewCommentIssuePaginationInconsistency
+			}
+			observed[index] = relationObservation{seen: true, page: page}
+			if relation == commentsRelationNext && nextURL == "" {
+				nextURL = link.target
+			}
+		}
+	}
+	first, prev := observed[2], observed[1]
+	next, last := observed[0], observed[3]
+	if first.seen && first.page != 1 || prev.seen && (current <= 1 || prev.page != current-1) {
+		return "", false, ReviewCommentIssuePaginationInconsistency
+	}
+	if last.seen && last.page < current {
+		return "", false, ReviewCommentIssuePaginationInconsistency
+	}
+	if next.seen && last.seen && next.page > last.page {
+		return "", false, ReviewCommentIssuePaginationInconsistency
+	}
+	if last.seen && last.page > current && !next.seen {
+		return "", false, ReviewCommentIssuePaginationInconsistency
+	}
+	return nextURL, next.seen, ""
+}
+
+func validateCommentsPaginationPage(target domain.Target, raw string) (int, error) {
+	page, err := ValidateNextCommentsPage(target, raw)
+	if err == nil {
+		return page.Page(), nil
+	}
+	canonical, ok := canonicalPageOneLink(target, raw)
+	if !ok {
+		return 0, err
+	}
+	page, err = ValidateNextCommentsPage(target, canonical)
+	if err != nil {
+		return 0, err
+	}
+	return page.Page(), nil
+}
+
+func canonicalPageOneLink(target domain.Target, raw string) (string, bool) {
+	if !target.Valid() || raw == "" || len(raw) > maxPaginationURLBytes || strings.Contains(raw, "#") {
+		return "", false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || !parsed.IsAbs() || parsed.Scheme != apiScheme || parsed.Opaque != "" ||
+		parsed.Host != apiHost || parsed.Hostname() != apiHost || parsed.Port() != "" || parsed.User != nil ||
+		parsed.RawFragment != "" || parsed.Fragment != "" {
+		return "", false
+	}
+	expected, err := commentsRoute(target, 1)
+	if err != nil || parsed.EscapedPath() != expected.url.EscapedPath() {
+		return "", false
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil || len(query) != 1 || len(query["per_page"]) != 1 || query.Get("per_page") != "100" {
+		return "", false
+	}
+	return apiOrigin + expected.url.EscapedPath() + "?page=1&per_page=100", true
 }
 
 func parseHTTPToken(value []byte, position *int) (string, bool) {

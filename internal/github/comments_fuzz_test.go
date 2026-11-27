@@ -1,17 +1,24 @@
 package github
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 )
 
 func FuzzParseCommentsLinkValues(f *testing.F) {
+	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=1&per_page=100>; rel="first last"`))
 	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel="next"`))
+	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=3&per_page=100>; rel="next"`))
 	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=1&per_page=100>; rel="first prev"`))
 	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="comma, semicolon; quote: \"x\""; rel="prev next"`))
+	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="link without rel"`))
+	f.Add([]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=next; anchor="https://api.github.com/other"`))
 	f.Add([]byte(`<https://evil.example/comments?page=2>; rel=next`))
 	f.Add([]byte(`<unterminated; rel=next`))
 	target, err := domain.NewTarget("Owner", "Repo_Name", 42)
@@ -22,22 +29,61 @@ func FuzzParseCommentsLinkValues(f *testing.F) {
 		if len(value) > maxCommentsLinkBytes {
 			return
 		}
-		nextURL, hasNext, parseErr := parseCommentsLinkValues([][]byte{value})
+		links, parseErr := parseCommentsLinkValues([][]byte{value})
 		if parseErr != nil {
-			if hasNext || nextURL != "" {
-				t.Fatalf("parse error returned a usable next decision: found=%t url-bytes=%d", hasNext, len(nextURL))
+			if len(links) != 0 {
+				t.Fatalf("parse error returned %d usable pagination links", len(links))
 			}
 			return
 		}
-		if !hasNext {
-			if nextURL != "" {
-				t.Fatalf("terminal Link result retained a destination of %d bytes", len(nextURL))
+		for _, link := range links {
+			const recognized = commentsRelationNext | commentsRelationPrev | commentsRelationFirst | commentsRelationLast
+			if link.relations&^recognized != 0 {
+				t.Fatalf("parser returned unsupported pagination relation bits %#x", link.relations&^recognized)
 			}
-			return
+			if link.relations == 0 {
+				continue
+			}
+			page, validationErr := ValidateNextCommentsPage(target, link.target)
+			if validationErr == nil && (page.Page() < 1 || page.Page() > maxCommentsPage) {
+				t.Fatalf("C06 validator returned out-of-range typed page %d", page.Page())
+			}
+			if validationErr == nil {
+				parsed, parseErr := url.Parse(link.target)
+				if parseErr != nil {
+					t.Fatalf("C06 accepted an unparsable pagination target: %q", link.target)
+				}
+				query, queryErr := url.ParseQuery(parsed.RawQuery)
+				if queryErr != nil || len(query["page"]) > 1 {
+					t.Fatalf("C06 accepted a pagination target that cannot be independently read: %q", link.target)
+				}
+				wantPage := 1
+				if values := query["page"]; len(values) == 1 {
+					parsedPage, pageErr := strconv.Atoi(values[0])
+					if pageErr != nil {
+						t.Fatalf("C06 accepted non-integer page value %q", values[0])
+					}
+					wantPage = parsedPage
+				}
+				if page.Page() != wantPage {
+					t.Fatalf("C06 typed page %d differs from explicit Link target page %d", page.Page(), wantPage)
+				}
+			}
 		}
-		page, validationErr := ValidateNextCommentsPage(target, nextURL)
-		if validationErr == nil && page.Page() != 2 {
-			t.Fatalf("page-one next decision accepted noncontiguous page %d", page.Page())
+		nextURL, hasNext, paginationIssue := validateCommentsPagination(target, 1, links)
+		if paginationIssue == "" {
+			if hasNext != (nextURL != "") {
+				t.Fatal("pagination decision lost next-relation semantics")
+			}
+			if hasNext {
+				found := false
+				for _, link := range links {
+					found = found || link.has(commentsRelationNext) && link.target == nextURL
+				}
+				if !found {
+					t.Fatal("pagination decision returned a destination without a next relation")
+				}
+			}
 		}
 	})
 }
@@ -49,6 +95,26 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 	f.Add([]byte(`[true,{"id":1,"node_id":"valid"}]`))
 	f.Add([]byte(`[{"id":1,"id":2,"node_id":"valid"}]`))
 	f.Add([]byte(`{} []`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ud800"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\udc00"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ud83d\ude00"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ud83d\ud83d"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ude00\ude00"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ude00\ud83d"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\ufffd"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-�"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"node-\\ud800"}]`))
+	f.Add([]byte(`[{"id":17,"path":"src/\ud800.go","original_commit_id":"` + testOwnerSHA + `","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"path":"src/\ud83d\ude00.go","original_commit_id":"` + testOwnerSHA + `","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"path":"src/�.go","original_commit_id":"` + testOwnerSHA + `","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"path":"src/\\ufffd.go","original_commit_id":"` + testOwnerSHA + `","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"path":"src/main.go","diff_hunk":"@@ -1 +1 @@\n\ud800","original_commit_id":"` + testOwnerSHA + `","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"created_at":"2026-11-27T12:00:00.1234567891Z"}]`))
+	f.Add([]byte(`[{"id":17,"start_side":"BOGUS","original_commit_id":"` + testOwnerSHA + `","path":"src/main.go","side":"RIGHT","subject_type":"line","original_line":4}]`))
+	f.Add([]byte(`[{"id":17,"in_reply_to_id":0}]`))
+	f.Add([]byte(`[{"id":17,"id":18,"node_id":"duplicate"}]`))
+	f.Add([]byte(`[{"id":17,"ID":18,"node_id":"alias"}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":"src/main.go","in_reply_to_id":0}]`))
 	f.Fuzz(func(t *testing.T, page []byte) {
 		if len(page) > 1<<20 {
 			return
@@ -58,6 +124,9 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 			func(raw []byte, tokens *int) error {
 				observations++
 				result := decodeReviewCommentElement(raw, tokens, 2)
+				if fields, isObject := reviewCommentFuzzFields(raw); isObject {
+					assertReviewCommentFuzzSourceFidelity(t, fields, result)
+				}
 				restID, restOK := result.observation.RESTID().Value()
 				nodeID, nodeOK := result.observation.NodeID().Value()
 				if result.usable != (restOK || nodeOK) {
@@ -90,4 +159,206 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 			t.Fatalf("decoder exceeded bounded work: visited=%d callbacks=%d", visited, observations)
 		}
 	})
+}
+
+type reviewCommentFuzzField struct {
+	name  string
+	value json.RawMessage
+}
+
+func reviewCommentFuzzFields(raw []byte) ([]reviewCommentFuzzField, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return nil, false
+	}
+	fields := make([]reviewCommentFuzzField, 0, 8)
+	for decoder.More() {
+		key, err := decoder.Token()
+		if err != nil {
+			return nil, false
+		}
+		name, ok := key.(string)
+		if !ok {
+			return nil, false
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, false
+		}
+		fields = append(fields, reviewCommentFuzzField{name: name, value: value})
+	}
+	closing, err := decoder.Token()
+	return fields, err == nil && closing == json.Delim('}')
+}
+
+func reviewCommentFuzzFieldValue(fields []reviewCommentFuzzField, canonical string) ([]byte, int, bool) {
+	var raw []byte
+	count := 0
+	exact := false
+	for _, field := range fields {
+		if !strings.EqualFold(field.name, canonical) {
+			continue
+		}
+		count++
+		raw = field.value
+		exact = field.name == canonical
+	}
+	return raw, count, exact && count == 1
+}
+
+func reviewCommentFuzzString(raw []byte) (string, bool) {
+	if !fuzzJSONStringHasValidSurrogatePairs(raw) {
+		return "", false
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// This small oracle checks only JSON string escape pairing; it does not reuse
+// the production decoder's scanner or Unicode validator.
+func fuzzJSONStringHasValidSurrogatePairs(raw []byte) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	for index := 1; index < len(raw)-1; {
+		if raw[index] != '\\' {
+			index++
+			continue
+		}
+		if index+1 >= len(raw)-1 {
+			return false
+		}
+		if raw[index+1] != 'u' {
+			index += 2
+			continue
+		}
+		if index+6 > len(raw)-1 {
+			return false
+		}
+		unit, err := strconv.ParseUint(string(raw[index+2:index+6]), 16, 16)
+		if err != nil {
+			return false
+		}
+		switch {
+		case unit >= 0xd800 && unit <= 0xdbff:
+			if index+12 > len(raw)-1 || raw[index+6] != '\\' || raw[index+7] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(string(raw[index+8:index+12]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			index += 12
+		case unit >= 0xdc00 && unit <= 0xdfff:
+			return false
+		default:
+			index += 6
+		}
+	}
+	return true
+}
+
+func assertReviewCommentFuzzSourceFidelity(t *testing.T, fields []reviewCommentFuzzField, result decodedReviewComment) {
+	t.Helper()
+	comment := result.observation
+
+	idRaw, idCount, idCanonical := reviewCommentFuzzFieldValue(fields, "id")
+	idValue, idOK := fuzzPositiveRESTID(idRaw)
+	if idCanonical && idOK {
+		if value, ok := comment.RESTID().Value(); !ok || value != idValue {
+			t.Fatalf("REST ID lost source precision: got=%q valid=%t want=%q", value, ok, idValue)
+		}
+	} else if comment.RESTID().State() == CommentFieldValid {
+		t.Fatalf("REST ID became valid without one exact positive integer field (count=%d canonical=%t)", idCount, idCanonical)
+	}
+
+	nodeRaw, nodeCount, nodeCanonical := reviewCommentFuzzFieldValue(fields, "node_id")
+	nodeValue, nodeStringOK := reviewCommentFuzzString(nodeRaw)
+	if nodeCanonical && nodeStringOK && nodeValue != "" && len(nodeValue) <= maxReviewCommentNodeIDBytes && validOpaqueValue(nodeValue, maxReviewCommentNodeIDBytes, false) {
+		if value, ok := comment.NodeID().Value(); !ok || value != nodeValue {
+			t.Fatalf("opaque node ID lost source fidelity: got=%q valid=%t want=%q", value, ok, nodeValue)
+		}
+	} else if comment.NodeID().State() == CommentFieldValid {
+		t.Fatalf("node ID became valid without one exact bounded source string (count=%d canonical=%t)", nodeCount, nodeCanonical)
+	}
+
+	shaRaw, shaCount, shaCanonical := reviewCommentFuzzFieldValue(fields, "original_commit_id")
+	shaText, shaStringOK := reviewCommentFuzzString(shaRaw)
+	expectedSHA, shaErr := domain.ParseSHA(shaText)
+	if !shaCanonical || !shaStringOK || shaErr != nil {
+		if comment.Anchor().OriginalCommitID().State() == CommentFieldValid {
+			t.Fatalf("original SHA became valid without one exact valid source SHA (count=%d canonical=%t)", shaCount, shaCanonical)
+		}
+	} else if value, ok := comment.Anchor().OriginalCommitID().Value(); ok && value != expectedSHA {
+		t.Fatalf("original SHA changed from its explicit source value: got=%q want=%q", value.String(), expectedSHA.String())
+	} else if !ok {
+		t.Fatalf("valid explicit original SHA was not preserved: state=%q", comment.Anchor().OriginalCommitID().State())
+	}
+
+	pathRaw, pathCount, pathCanonical := reviewCommentFuzzFieldValue(fields, "path")
+	pathText, pathStringOK := reviewCommentFuzzString(pathRaw)
+	expectedPath, pathErr := domain.NewRepoPath(pathText)
+	pathValid := pathStringOK && pathErr == nil && len(pathText) <= maxReviewCommentRepoPathBytes
+	if !pathCanonical || !pathValid {
+		if comment.Anchor().Path().State() == CommentFieldValid {
+			t.Fatalf("path became valid without one exact valid source path (count=%d canonical=%t)", pathCount, pathCanonical)
+		}
+	} else if value, ok := comment.Anchor().Path().Value(); ok && value != expectedPath {
+		t.Fatalf("repository path changed from its source value: got=%q want=%q", value.String(), expectedPath.String())
+	} else if !ok {
+		t.Fatalf("valid explicit repository path was not preserved: state=%q", comment.Anchor().Path().State())
+	}
+
+	hunkRaw, hunkCount, hunkCanonical := reviewCommentFuzzFieldValue(fields, "diff_hunk")
+	hunkText, hunkStringOK := reviewCommentFuzzString(hunkRaw)
+	if !hunkCanonical || !hunkStringOK || len(hunkText) > maxReviewCommentHunkBytes {
+		if comment.Anchor().DiffHunk().State() == CommentFieldValid {
+			t.Fatalf("diff hunk became valid without one exact bounded source string (count=%d canonical=%t)", hunkCount, hunkCanonical)
+		}
+	} else if value, ok := comment.Anchor().DiffHunk().Value(); ok && value != hunkText {
+		t.Fatalf("retained diff hunk changed from its source value")
+	}
+
+	parentRaw, parentCount, parentCanonical := reviewCommentFuzzFieldValue(fields, "in_reply_to_id")
+	parentID, parentValid := fuzzPositiveRESTID(parentRaw)
+	expectedRelation := ReviewCommentUnknown
+	if parentCount == 0 || (parentCanonical && bytes.Equal(bytes.TrimSpace(parentRaw), []byte("null"))) {
+		expectedRelation = ReviewCommentRoot
+	} else if parentCanonical && parentValid {
+		expectedRelation = ReviewCommentReply
+		if value, ok := comment.ParentRESTID().Value(); !ok || value != parentID {
+			t.Fatalf("parent REST ID lost source precision: got=%q valid=%t want=%q", value, ok, parentID)
+		}
+	}
+	if comment.Relation() != expectedRelation {
+		t.Fatalf("parent relationship fabricated: got=%q want=%q (count=%d canonical=%t)", comment.Relation(), expectedRelation, parentCount, parentCanonical)
+	}
+
+	startSide := comment.Anchor().StartSide()
+	if startSide.State() == CommentFieldInvalid || startSide.State() == CommentFieldLimited {
+		if domain.EvaluateAnchorEligibility(comment.Anchor().NormalizedDomainAnchor()).Eligible {
+			t.Fatal("invalid or limited start-side became an eligible structural anchor")
+		}
+	}
+}
+
+func fuzzPositiveRESTID(raw []byte) (string, bool) {
+	value := bytes.TrimSpace(raw)
+	if len(value) == 0 || len(value) > 20 {
+		return "", false
+	}
+	for _, current := range value {
+		if current < '0' || current > '9' {
+			return "", false
+		}
+	}
+	parsed, err := strconv.ParseUint(string(value), 10, 64)
+	if err != nil || parsed == 0 {
+		return "", false
+	}
+	return strconv.FormatUint(parsed, 10), true
 }

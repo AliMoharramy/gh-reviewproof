@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,8 +99,7 @@ func TestCommentsLinkParserHandlesBoundedRFC8288Subset(t *testing.T) {
 	tests := []struct {
 		name      string
 		values    [][]byte
-		wantNext  string
-		wantFound bool
+		want      []parsedCommentsLink
 		wantIssue error
 	}{
 		{
@@ -107,36 +108,56 @@ func TestCommentsLinkParserHandlesBoundedRFC8288Subset(t *testing.T) {
 				[]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="first, page"; rel="prev NEXT"`),
 				[]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=20&per_page=100>; rel=last`),
 			},
-			wantNext:  "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100",
-			wantFound: true,
+			want: []parsedCommentsLink{
+				{target: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100", relations: commentsRelationPrev | commentsRelationNext},
+				{target: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=20&per_page=100", relations: commentsRelationLast},
+			},
 		},
 		{
-			name:      "multiple link values with escaped quoted parameter",
-			values:    [][]byte{[]byte(`<https://example.invalid/first>; title="a, b; \\\"quoted\\\""; rel=prev, <https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=3&per_page=100>; rel="next last"`)},
-			wantNext:  "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=3&per_page=100",
-			wantFound: true,
+			name:   "multiple link values with escaped quoted parameter",
+			values: [][]byte{[]byte(`<https://example.invalid/first>; title="a, b; \\\"quoted\\\""; rel=prev, <https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=3&per_page=100>; rel="next last"`)},
+			want: []parsedCommentsLink{
+				{target: "https://example.invalid/first", relations: commentsRelationPrev},
+				{target: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=3&per_page=100", relations: commentsRelationNext | commentsRelationLast},
+			},
 		},
 		{
 			name:   "valid terminal relation set",
 			values: [][]byte{[]byte(`<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=1&per_page=100>; rel="first prev"`)},
+			want:   []parsedCommentsLink{{target: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=1&per_page=100", relations: commentsRelationFirst | commentsRelationPrev}},
 		},
 		{name: "missing opening bracket", values: [][]byte{[]byte(`https://example.invalid; rel=next`)}, wantIssue: errCommentsLinkSyntax},
 		{name: "missing closing bracket", values: [][]byte{[]byte(`<https://example.invalid; rel=next`)}, wantIssue: errCommentsLinkSyntax},
 		{name: "unterminated quoted value", values: [][]byte{[]byte(`<https://example.invalid>; title="unterminated; rel=next`)}, wantIssue: errCommentsLinkSyntax},
 		{name: "duplicate next token", values: [][]byte{[]byte(`<https://example.invalid>; rel="next NEXT"`)}, wantIssue: errCommentsLinkAmbiguous},
-		{name: "conflicting next links", values: [][]byte{[]byte(`<https://example.invalid/one>; rel=next, <https://example.invalid/two>; rel=next`)}, wantIssue: errCommentsLinkAmbiguous},
+		{name: "duplicate recognized relation tokens", values: [][]byte{[]byte(`<https://example.invalid/one>; rel="next NEXT"`)}, wantIssue: errCommentsLinkAmbiguous},
+		{name: "missing relation parameter", values: [][]byte{[]byte(`<https://example.invalid/one>; title="orphan"`)}, wantIssue: errCommentsLinkSyntax},
+		{name: "unsupported anchor context", values: [][]byte{[]byte(`<https://example.invalid/one>; rel=first; anchor="https://example.invalid/context"`)}, wantIssue: errCommentsLinkContext},
+		{
+			name:   "conflicting next links remain available to consistency validation",
+			values: [][]byte{[]byte(`<https://example.invalid/one>; rel=next, <https://example.invalid/two>; rel=next`)},
+			want: []parsedCommentsLink{
+				{target: "https://example.invalid/one", relations: commentsRelationNext},
+				{target: "https://example.invalid/two", relations: commentsRelationNext},
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			gotURL, gotFound, err := parseCommentsLinkValues(test.values)
+			got, err := parseCommentsLinkValues(test.values)
 			if test.wantIssue != nil {
 				if !errors.Is(err, test.wantIssue) {
 					t.Fatalf("parse error = %v, want %v", err, test.wantIssue)
 				}
 				return
 			}
-			if err != nil || gotURL != test.wantNext || gotFound != test.wantFound {
-				t.Fatalf("parse result url=%q found=%t err=%v, want url=%q found=%t", gotURL, gotFound, err, test.wantNext, test.wantFound)
+			if err != nil || len(got) != len(test.want) {
+				t.Fatalf("parse result links=%v err=%v, want %v", got, err, test.want)
+			}
+			for index := range got {
+				if got[index] != test.want[index] {
+					t.Fatalf("parsed link %d=%+v, want %+v", index, got[index], test.want[index])
+				}
 			}
 		})
 	}
@@ -200,7 +221,7 @@ func TestCollectReviewCommentsAcceptsMultipleLinkFieldValues(t *testing.T) {
 		requestedPages = append(requestedPages, page)
 		response := successResponse(request, []byte(`[]`))
 		if page == "1" {
-			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="next, page"; rel="prev next"`)
+			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="next, page"; rel=next`)
 			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=20&per_page=100>; rel=last`)
 		}
 		return response, nil
@@ -228,9 +249,11 @@ func TestCollectReviewCommentsRequiresOneUnambiguousNextRelation(t *testing.T) {
 		wantError    bool
 	}{
 		{
-			name:         "terminal last relation is not a fallback",
+			name:         "last relation proves later pages exist and is not a fallback",
 			link:         `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=20&per_page=100>; rel=last`,
-			wantCoverage: ReviewCommentsComplete,
+			wantCoverage: ReviewCommentsPartial,
+			wantIssue:    ReviewCommentIssuePaginationInconsistency,
+			wantError:    true,
 		},
 		{
 			name:         "conflicting next relations fail closed",
@@ -279,6 +302,76 @@ func TestCollectReviewCommentsRequiresOneUnambiguousNextRelation(t *testing.T) {
 	}
 }
 
+func TestCollectReviewCommentsValidatesPaginationConsistencyBeforeCompleting(t *testing.T) {
+	pageURL := func(page int) string {
+		return "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=" + strconv.Itoa(page) + "&per_page=100>"
+	}
+	tests := []struct {
+		name         string
+		links        map[string][]string
+		wantCoverage ReviewCommentsCoverage
+		wantError    bool
+		wantPages    []string
+	}{
+		{name: "absent Link is a valid terminal observation", wantCoverage: ReviewCommentsComplete, wantPages: []string{"1"}},
+		{name: "last current is valid terminal metadata", links: map[string][]string{"1": {pageURL(1) + "; rel=last"}}, wantCoverage: ReviewCommentsComplete, wantPages: []string{"1"}},
+		{
+			name:         "valid prev only terminal page",
+			links:        map[string][]string{"1": {pageURL(2) + "; rel=next"}, "2": {pageURL(1) + "; rel=prev"}},
+			wantCoverage: ReviewCommentsComplete,
+			wantPages:    []string{"1", "2"},
+		},
+		{name: "later last page without next is incomplete", links: map[string][]string{"1": {pageURL(20) + "; rel=last"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{
+			name:         "last below current is inconsistent",
+			links:        map[string][]string{"1": {pageURL(2) + "; rel=next"}, "2": {pageURL(1) + "; rel=last"}},
+			wantCoverage: ReviewCommentsPartial,
+			wantError:    true,
+			wantPages:    []string{"1", "2"},
+		},
+		{name: "next beyond last is rejected before request", links: map[string][]string{"1": {pageURL(2) + "; rel=next, " + pageURL(1) + "; rel=last"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "conflicting duplicate last relations are incomplete", links: map[string][]string{"1": {pageURL(2) + "; rel=last, " + pageURL(3) + "; rel=last"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "first relation must identify page one", links: map[string][]string{"1": {pageURL(2) + "; rel=first"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "prev is contradictory on page one", links: map[string][]string{"1": {pageURL(1) + "; rel=prev"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "relation parameter is required", links: map[string][]string{"1": {pageURL(2) + `; title="orphan link"`}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "unsupported anchor context is rejected", links: map[string][]string{"1": {pageURL(1) + `; rel=first; anchor="https://api.github.com/other"`}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "unsafe first destination is rejected", links: map[string][]string{"1": {"<https://evil.example/comments?page=1&per_page=100>; rel=first"}}, wantCoverage: ReviewCommentsPartial, wantError: true, wantPages: []string{"1"}},
+		{name: "canonical page one may omit page query for first relation", links: map[string][]string{"1": {"<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100>; rel=first"}}, wantCoverage: ReviewCommentsComplete, wantPages: []string{"1"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requestedPages []string
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				page := request.URL.Query().Get("page")
+				if page == "" {
+					page = "1"
+				}
+				requestedPages = append(requestedPages, page)
+				response := successResponse(request, []byte(`[]`))
+				for _, link := range test.links[page] {
+					response.Header.Add("Link", link)
+				}
+				return response, nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewComments(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			if collection.Coverage() != test.wantCoverage || (err != nil) != test.wantError || strings.Join(requestedPages, ",") != strings.Join(test.wantPages, ",") {
+				t.Fatalf("pagination decision coverage=%q pages=%v issues=%v err=%v; want coverage=%q pages=%v error=%t", collection.Coverage(), requestedPages, collection.Issues(), err, test.wantCoverage, test.wantPages, test.wantError)
+			}
+			if test.wantError && len(collection.Issues()) == 0 {
+				t.Fatal("partial decision did not retain a typed issue")
+			}
+		})
+	}
+}
+
 func TestCollectReviewCommentsRejectsInvalidLinkMetadataState(t *testing.T) {
 	var requested int
 	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
@@ -302,10 +395,14 @@ func TestCollectReviewCommentsRejectsInvalidLinkMetadataState(t *testing.T) {
 }
 
 func TestCollectReviewCommentsStopsOnCancellationBetweenPages(t *testing.T) {
+	// Cancellation at the current response's close may prevent C06 from
+	// returning a payload for decoding; this initial page has no earlier record.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	budget := testBudget(t)
 	var requestedPages []string
-	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+	bodyClosed := false
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
 		page := request.URL.Query().Get("page")
 		if page == "" {
 			page = "1"
@@ -314,7 +411,7 @@ func TestCollectReviewCommentsStopsOnCancellationBetweenPages(t *testing.T) {
 		response := successResponse(request, []byte(`[{"id":1,"node_id":"first-page"}]`))
 		response.Header.Set("Link", "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=next")
 		if page == "1" {
-			response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel}
+			response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel, closed: &bodyClosed}
 		}
 		return response, nil
 	})
@@ -328,8 +425,206 @@ func TestCollectReviewCommentsStopsOnCancellationBetweenPages(t *testing.T) {
 	}
 	defer collection.Release()
 	if err == nil || collection.Coverage() != ReviewCommentsPartial || len(requestedPages) != 1 ||
-		collection.ObservationCount() != 1 || !collectionHasIssue(collection, ReviewCommentIssueCanceled) {
-		t.Fatalf("canceled traversal coverage=%q pages=%v records=%d issues=%v err=%v", collection.Coverage(), requestedPages, collection.ObservationCount(), collection.Issues(), err)
+		collection.ObservationCount() != 0 || !bodyClosed || !collectionHasIssue(collection, ReviewCommentIssueCanceled) {
+		t.Fatalf("nonterminal close cancellation coverage=%q pages=%v records=%d closed=%t issues=%v err=%v", collection.Coverage(), requestedPages, collection.ObservationCount(), bodyClosed, collection.Issues(), err)
+	}
+	if budget.RetainedPayloads().Used() != collection.state.lease.Size() {
+		t.Fatalf("nonterminal page payload remained leased: used=%d collection=%d", budget.RetainedPayloads().Used(), collection.state.lease.Size())
+	}
+}
+
+func TestCollectReviewCommentsPreservesPartialAfterCancellationDuringTerminalBodyClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	budget := testBudget(t)
+	identity := testPublicPRIdentity(t)
+	var requestedPages []string
+	terminalBodyClosed := false
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(request.URL.Path, "/comments") {
+			page := request.URL.Query().Get("page")
+			if page == "" {
+				page = "1"
+			}
+			requestedPages = append(requestedPages, page)
+			if page == "1" {
+				response := successResponse(request, []byte(`[{"id":41,"node_id":"first-page"}]`))
+				response.Header.Set("Link", "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=next")
+				return response, nil
+			}
+			response := successResponse(request, []byte(`[{"id":42,"node_id":"terminal-page"}]`))
+			response.Body = &cancelOnCloseBody{ReadCloser: response.Body, cancel: cancel, closed: &terminalBodyClosed}
+			return response, nil
+		}
+		return successResponse(request, []byte(`[]`)), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(ctx, identity)
+	if collection == nil {
+		t.Fatal("canceled terminal collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || collection.ObservationCount() != 1 ||
+		strings.Join(requestedPages, ",") != "1,2" || !terminalBodyClosed || !collectionHasIssue(collection, ReviewCommentIssueCanceled) {
+		t.Fatalf("terminal cancellation coverage=%q pages=%v records=%d closed=%t issues=%v err=%v", collection.Coverage(), requestedPages, collection.ObservationCount(), terminalBodyClosed, collection.Issues(), err)
+	}
+	if budget.RetainedPayloads().Used() != collection.state.lease.Size() {
+		t.Fatalf("page payload remained leased: used=%d collection=%d", budget.RetainedPayloads().Used(), collection.state.lease.Size())
+	}
+	for _, finalRead := range []func(context.Context, domain.Target) (Response, error){client.FinalRepository, client.FinalPullRequest} {
+		response, finalErr := finalRead(context.Background(), identity.Target())
+		if finalErr != nil {
+			t.Fatalf("reserved final read unavailable after collection cancellation: %v", finalErr)
+		}
+		response.Payload.Release()
+	}
+}
+
+func TestCollectReviewCommentsStopsWhenCanceledDuringLocalDecode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	budget := testBudget(t)
+	identity := testPublicPRIdentity(t)
+	probe, err := newReviewCommentsCollection(identity, fixedCommentClock(), budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBytes := probe.state.lease.Size()
+	probe.Release()
+	body := []byte(`[{"id":51,"node_id":"first"},{"id":52,"node_id":"second"}]`)
+	responseReturned := false
+	budget.now = func() time.Time {
+		if responseReturned && budget.RetainedPayloads().Used() > baseBytes+int64(len(body)) {
+			cancel()
+		}
+		return time.Now()
+	}
+	var requested int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requested++
+		responseReturned = true
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(ctx, identity)
+	if collection == nil {
+		t.Fatal("locally canceled collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || collection.ObservationCount() != 1 || requested != 1 ||
+		!collectionHasIssue(collection, ReviewCommentIssueCanceled) {
+		t.Fatalf("local decode cancellation coverage=%q requests=%d records=%d counts=%+v issues=%v err=%v", collection.Coverage(), requested, collection.ObservationCount(), collection.Counts(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewCommentsStopsWhenEarlierCallerDeadlineExpires(t *testing.T) {
+	deadline := time.Now().Add(30 * time.Second)
+	ctx := newManualReviewCommentsDeadlineContext(deadline, time.Now())
+	budget := testBudget(t)
+	budget.now = func() time.Time { return ctx.currentTime() }
+	identity := testPublicPRIdentity(t)
+	var requestedPages []string
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		page := request.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		requestedPages = append(requestedPages, page)
+		if page == "1" {
+			response := successResponse(request, []byte(`[{"id":61,"node_id":"first-page"}]`))
+			response.Header.Set("Link", "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=next")
+			return response, nil
+		}
+		ctx.advance(deadline.Add(time.Second))
+		return successResponse(request, []byte(`[{"id":62,"node_id":"second-page"}]`)), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(ctx, identity)
+	if collection == nil {
+		t.Fatal("deadline-limited collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || collection.ObservationCount() != 1 ||
+		strings.Join(requestedPages, ",") != "1,2" || !collectionHasIssue(collection, ReviewCommentIssueDeadline) {
+		t.Fatalf("caller deadline result coverage=%q pages=%v records=%d issues=%v err=%v", collection.Coverage(), requestedPages, collection.ObservationCount(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewCommentsStopsWhenSharedOrdinaryTimeReserveExpires(t *testing.T) {
+	budget := testBudget(t)
+	identity := testPublicPRIdentity(t)
+	responseReturned := false
+	budget.now = func() time.Time {
+		if responseReturned {
+			return budget.Deadline().Add(-5 * time.Second)
+		}
+		return time.Now()
+	}
+	var requestedPages []string
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		page := request.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		requestedPages = append(requestedPages, page)
+		if page == "1" {
+			response := successResponse(request, []byte(`[{"id":71,"node_id":"first-page"}]`))
+			response.Header.Set("Link", "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=next")
+			return response, nil
+		}
+		responseReturned = true
+		return successResponse(request, []byte(`[{"id":72,"node_id":"second-page"}]`)), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(context.Background(), identity)
+	if collection == nil {
+		t.Fatal("reserve-limited collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || collection.ObservationCount() != 1 ||
+		strings.Join(requestedPages, ",") != "1,2" || !collectionHasIssue(collection, ReviewCommentIssueResourceLimit) {
+		t.Fatalf("ordinary reserve result coverage=%q pages=%v records=%d issues=%v err=%v", collection.Coverage(), requestedPages, collection.ObservationCount(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewCommentsReservationFailureReturnsDiagnosticOnlyState(t *testing.T) {
+	budget := testBudget(t)
+	blocker, err := budget.RetainedPayloads().Reserve(retainedPayloadLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Release()
+	usedBefore := budget.RetainedPayloads().Used()
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte(`[]`)), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("budget failure did not return bounded diagnostic metadata")
+	}
+	defer collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || collection.ObservationCount() != 0 || collection.Counts().RetainedRecords != 0 ||
+		budget.RetainedPayloads().Used() != usedBefore || !collectionHasIssue(collection, ReviewCommentIssueResourceLimit) {
+		t.Fatalf("initial reservation failure returned evidence: coverage=%q records=%d counts=%+v used=%d before=%d issues=%v err=%v", collection.Coverage(), collection.ObservationCount(), collection.Counts(), budget.RetainedPayloads().Used(), usedBefore, collection.Issues(), err)
+	}
+	if _, _, ok := collection.PublicPRObservation(); ok {
+		t.Fatal("diagnostic-only reservation failure retained unaccounted public identity strings")
 	}
 }
 
@@ -366,6 +661,9 @@ func TestCollectReviewCommentsTreatsAuthenticationRejectionAfterDataAsFatal(t *t
 	}
 	if strings.Contains(fmt.Sprint(collection, err, collection.Issues()), "auth-canary") || strings.Contains(fmt.Sprint(collection, err, collection.Issues()), "private-canary") {
 		t.Fatal("fatal result formatting disclosed upstream canary data")
+	}
+	if _, _, ok := collection.PublicPRObservation(); ok {
+		t.Fatal("fatal collection kept identity provenance accessible")
 	}
 }
 
@@ -459,13 +757,56 @@ func TestCollectReviewCommentsReleasesPagePayloadBeforeNextRequest(t *testing.T)
 type cancelOnCloseBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
+	closed *bool
 }
 
 func (body *cancelOnCloseBody) Close() error {
 	err := body.ReadCloser.Close()
+	if body.closed != nil {
+		*body.closed = true
+	}
 	body.cancel()
 	return err
 }
+
+type manualReviewCommentsDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	now      atomic.Int64
+	done     chan struct{}
+	once     sync.Once
+}
+
+func newManualReviewCommentsDeadlineContext(deadline, now time.Time) *manualReviewCommentsDeadlineContext {
+	ctx := &manualReviewCommentsDeadlineContext{Context: context.Background(), deadline: deadline, done: make(chan struct{})}
+	ctx.now.Store(now.UnixNano())
+	return ctx
+}
+
+func (ctx *manualReviewCommentsDeadlineContext) Deadline() (time.Time, bool) {
+	return ctx.deadline, true
+}
+
+func (ctx *manualReviewCommentsDeadlineContext) Done() <-chan struct{} { return ctx.done }
+
+func (ctx *manualReviewCommentsDeadlineContext) Err() error {
+	if err := ctx.Context.Err(); err != nil {
+		return err
+	}
+	if ctx.currentTime().Before(ctx.deadline) {
+		return nil
+	}
+	ctx.once.Do(func() { close(ctx.done) })
+	return context.DeadlineExceeded
+}
+
+func (ctx *manualReviewCommentsDeadlineContext) Value(key any) any { return ctx.Context.Value(key) }
+
+func (ctx *manualReviewCommentsDeadlineContext) currentTime() time.Time {
+	return time.Unix(0, ctx.now.Load())
+}
+
+func (ctx *manualReviewCommentsDeadlineContext) advance(now time.Time) { ctx.now.Store(now.UnixNano()) }
 
 func TestCollectReviewCommentsKeepsConflictingRESTIdentitiesSeparate(t *testing.T) {
 	var requestedPages []string
@@ -874,6 +1215,182 @@ func collectCommentBody(t *testing.T, body []byte) *ReviewCommentsCollection {
 	return collection
 }
 
+func TestCollectReviewCommentsRejectsUnpairedSurrogatesInSelectedStrings(t *testing.T) {
+	tests := []struct {
+		name      string
+		jsonValue string
+		wantState CommentFieldState
+		wantValue string
+	}{
+		{name: "unpaired high in node id", jsonValue: `"node-\ud800"`, wantState: CommentFieldInvalid},
+		{name: "unpaired low in node id", jsonValue: `"node-\udc00"`, wantState: CommentFieldInvalid},
+		{name: "two high surrogates", jsonValue: `"node-\ud800\ud801"`, wantState: CommentFieldInvalid},
+		{name: "two low surrogates", jsonValue: `"node-\udc00\udc01"`, wantState: CommentFieldInvalid},
+		{name: "reversed surrogate pair", jsonValue: `"node-\udc00\ud800"`, wantState: CommentFieldInvalid},
+		{name: "high surrogate followed by ordinary escape", jsonValue: `"node-\ud800\u0041"`, wantState: CommentFieldInvalid},
+		{name: "valid surrogate pair", jsonValue: `"node-\ud83d\ude00"`, wantState: CommentFieldValid, wantValue: "node-😀"},
+		{name: "literal replacement character", jsonValue: strconv.Quote("node-�"), wantState: CommentFieldValid, wantValue: "node-�"},
+		{name: "escaped replacement character", jsonValue: `"node-\ufffd"`, wantState: CommentFieldValid, wantValue: "node-�"},
+		{name: "escaped literal backslash", jsonValue: `"node-\\ud800"`, wantState: CommentFieldValid, wantValue: `node-\ud800`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := []byte(`[{"id":17,"node_id":` + test.jsonValue + `}]`)
+			collection := collectCommentBody(t, body)
+			defer collection.Release()
+			if collection.ObservationCount() != 1 {
+				t.Fatalf("comment was discarded for selected node_id state %q", test.name)
+			}
+			node := mustCommentObservation(t, collection, 0).NodeID()
+			if node.State() != test.wantState {
+				t.Fatalf("node_id state=%q, want %q", node.State(), test.wantState)
+			}
+			if value, ok := node.Value(); ok != (test.wantState == CommentFieldValid) || ok && value != test.wantValue {
+				t.Fatalf("node_id value=%q valid=%t, want %q valid=%t", value, ok, test.wantValue, test.wantState == CommentFieldValid)
+			}
+		})
+	}
+
+	t.Run("malformed path cannot become an eligible anchor", func(t *testing.T) {
+		body := []byte(`[{"id":18,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":"src/\ud800.go","side":"RIGHT","subject_type":"line","original_line":4}]`)
+		collection := collectCommentBody(t, body)
+		defer collection.Release()
+		if collection.ObservationCount() != 1 {
+			t.Fatalf("comment with malformed path was discarded")
+		}
+		anchor := mustCommentObservation(t, collection, 0).Anchor()
+		if anchor.Path().State() != CommentFieldInvalid || domain.EvaluateAnchorEligibility(anchor.NormalizedDomainAnchor()).Eligible {
+			t.Fatalf("malformed path state=%q yielded an eligible anchor", anchor.Path().State())
+		}
+	})
+
+	t.Run("valid surrogate pair remains a supported path", func(t *testing.T) {
+		body := []byte(`[{"id":19,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":"src/\ud83d\ude00.go","side":"RIGHT","subject_type":"line","original_line":4}]`)
+		collection := collectCommentBody(t, body)
+		defer collection.Release()
+		path, ok := mustCommentObservation(t, collection, 0).Anchor().Path().Value()
+		if !ok || path.String() != "src/😀.go" {
+			t.Fatalf("valid Unicode path=%q valid=%t", path.String(), ok)
+		}
+	})
+
+	for _, pathJSON := range []string{strconv.Quote("src/�.go"), `"src/\ufffd.go"`} {
+		t.Run("replacement character path remains literal "+pathJSON, func(t *testing.T) {
+			body := []byte(`[{"id":19,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":` + pathJSON + `,"side":"RIGHT","subject_type":"line","original_line":4}]`)
+			collection := collectCommentBody(t, body)
+			defer collection.Release()
+			path, ok := mustCommentObservation(t, collection, 0).Anchor().Path().Value()
+			if !ok || path.String() != "src/�.go" {
+				t.Fatalf("replacement-character path=%q valid=%t", path.String(), ok)
+			}
+		})
+	}
+
+	t.Run("malformed author and hunk remain invalid", func(t *testing.T) {
+		body := []byte(`[{"id":20,"node_id":"opaque","user":{"login":"bot-\ud800"},"diff_hunk":"@@ -1 +1 @@\n-\ud800\n"}]`)
+		collection := collectCommentBody(t, body)
+		defer collection.Release()
+		comment := mustCommentObservation(t, collection, 0)
+		if comment.AuthorLogin().State() != CommentFieldInvalid || comment.Anchor().DiffHunk().State() != CommentFieldInvalid {
+			t.Fatalf("selected string states author=%q hunk=%q, want both invalid", comment.AuthorLogin().State(), comment.Anchor().DiffHunk().State())
+		}
+	})
+}
+
+func TestCollectReviewCommentsRequiresStrictCreationTimestamp(t *testing.T) {
+	tests := []struct {
+		name      string
+		value     string
+		wantState CommentFieldState
+		wantUTC   time.Time
+	}{
+		{name: "invalid 24 hour offset", value: "2026-11-27T12:00:00+24:00", wantState: CommentFieldInvalid},
+		{name: "single digit hour", value: "2026-11-27T1:00:00Z", wantState: CommentFieldInvalid},
+		{name: "fraction exceeds nanosecond precision", value: "2026-11-27T12:00:00.1234567891Z", wantState: CommentFieldInvalid},
+		{name: "leap second is not coerced", value: "2026-11-27T23:59:60Z", wantState: CommentFieldInvalid},
+		{name: "valid nanosecond fraction", value: "2026-11-27T12:00:00.123456789Z", wantState: CommentFieldValid, wantUTC: time.Date(2026, 11, 27, 12, 0, 0, 123456789, time.UTC)},
+		{name: "valid maximum numeric offset", value: "2026-11-27T12:00:00+23:59", wantState: CommentFieldValid, wantUTC: time.Date(2026, 11, 26, 12, 1, 0, 0, time.UTC)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := []byte(`[{"id":21,"node_id":"opaque","created_at":"` + test.value + `"}]`)
+			collection := collectCommentBody(t, body)
+			defer collection.Release()
+			if collection.ObservationCount() != 1 {
+				t.Fatal("invalid creation time caused its comment to be discarded")
+			}
+			createdAt := mustCommentObservation(t, collection, 0).CreatedAt()
+			if createdAt.State() != test.wantState {
+				t.Fatalf("created_at state=%q, want %q", createdAt.State(), test.wantState)
+			}
+			if value, ok := createdAt.Value(); ok != (test.wantState == CommentFieldValid) || ok && (!value.Equal(test.wantUTC) || value.Location() != time.UTC) {
+				t.Fatalf("created_at=%v valid=%t, want UTC %v valid=%t", value, ok, test.wantUTC, test.wantState == CommentFieldValid)
+			}
+		})
+	}
+}
+
+func TestCollectReviewCommentsDoesNotDeduplicateMalformedIdentityAsReplacementCharacter(t *testing.T) {
+	body := []byte(`[{"id":22,"node_id":"node-\ud800"},{"id":22,"node_id":"node-\ufffd"}]`)
+	collection := collectCommentBody(t, body)
+	defer collection.Release()
+	if collection.ObservationCount() != 2 || collection.Counts().ExactDuplicateObservations != 0 ||
+		collection.Coverage() != ReviewCommentsPartial || !collectionHasIssue(collection, ReviewCommentIssueIdentityConflict) {
+		t.Fatalf("malformed and literal replacement identity were merged: coverage=%q counts=%+v", collection.Coverage(), collection.Counts())
+	}
+	first, second := mustCommentObservation(t, collection, 0), mustCommentObservation(t, collection, 1)
+	if first.NodeID().State() != CommentFieldInvalid || second.NodeID().State() != CommentFieldValid || !first.IdentityConflicted() || !second.IdentityConflicted() {
+		t.Fatalf("collision states first=%q/%t second=%q/%t", first.NodeID().State(), first.IdentityConflicted(), second.NodeID().State(), second.IdentityConflicted())
+	}
+	if strings.Contains(fmt.Sprint(collection.Issues()), "node-") || strings.Contains(fmt.Sprint(collection.Issues()), "ud800") {
+		t.Fatal("diagnostics exposed a selected identity value")
+	}
+}
+
+func TestCollectReviewCommentsDoesNotNormalizeInvalidStartSideAsAbsent(t *testing.T) {
+	base := `[{"id":1,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":"src/main.go","side":"RIGHT","subject_type":"line","original_line":4`
+	tests := []struct {
+		name          string
+		fields        string
+		state         CommentFieldState
+		wantStartSide domain.Side
+		wantEligible  bool
+	}{
+		{name: "missing", state: CommentFieldMissing, wantStartSide: domain.SideRight, wantEligible: true},
+		{name: "null", fields: `,"start_side":null`, state: CommentFieldNull, wantStartSide: domain.SideRight, wantEligible: true},
+		{name: "valid right", fields: `,"start_side":"RIGHT"`, state: CommentFieldValid, wantStartSide: domain.SideRight, wantEligible: true},
+		{name: "valid left", fields: `,"start_side":"LEFT"`, state: CommentFieldValid, wantStartSide: domain.SideLeft},
+		{name: "unsupported string", fields: `,"start_side":"BOGUS"`, state: CommentFieldInvalid},
+		{name: "wrong JSON type", fields: `,"start_side":7`, state: CommentFieldInvalid},
+		{name: "duplicate", fields: `,"start_side":"RIGHT","start_side":"RIGHT"`, state: CommentFieldInvalid},
+		{name: "ASCII case alias", fields: `,"START_SIDE":"RIGHT"`, state: CommentFieldInvalid},
+		{name: "Unicode case alias", fields: `,"ſtart_side":"RIGHT"`, state: CommentFieldInvalid},
+		{name: "limited", fields: `,"start_side":"` + strings.Repeat("x", 100) + `"`, state: CommentFieldLimited},
+		{name: "multiline with missing start side", fields: `,"original_start_line":3`, state: CommentFieldMissing},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			collection := collectCommentBody(t, []byte(base+test.fields+`}]`))
+			defer collection.Release()
+			if collection.ObservationCount() != 1 {
+				t.Fatalf("comment was discarded: records=%d coverage=%q", collection.ObservationCount(), collection.Coverage())
+			}
+			anchor := mustCommentObservation(t, collection, 0).Anchor()
+			if got := anchor.StartSide().State(); got != test.state {
+				t.Fatalf("start_side state=%q, want %q", got, test.state)
+			}
+			normalized := anchor.NormalizedDomainAnchor()
+			if normalized.StartSide != test.wantStartSide {
+				t.Fatalf("normalized start_side=%q, want %q", normalized.StartSide, test.wantStartSide)
+			}
+			eligibility := domain.EvaluateAnchorEligibility(normalized)
+			if eligibility.Eligible != test.wantEligible {
+				t.Fatalf("anchor eligibility=%t reasons=%v, want eligible=%t", eligibility.Eligible, eligibility.Reasons, test.wantEligible)
+			}
+		})
+	}
+}
+
 func TestCollectReviewCommentsDoesNotUseHeadWhenOriginalSHAIsMissing(t *testing.T) {
 	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
 		return successResponse(request, []byte(`[{"id":99,"node_id":"opaque-comment","commit_id":"`+testHeadSHA+`"}]`)), nil
@@ -1024,7 +1541,11 @@ func TestReleasePartialReviewCommentsRestoresOnlyItsReservation(t *testing.T) {
 	if _, ok := mustCommentObservation(t, collection, 0).RESTID().Value(); !ok {
 		t.Fatal("mutating an accessor copy changed collection-owned observations")
 	}
-	collection.Release()
+	copiedHandle := *collection
+	copiedHandle.Release()
+	if collection.ObservationCount() != 0 || collection.Counts().RetainedRecords != 0 {
+		t.Fatalf("copied-handle release left live-record accounting: observations=%d counts=%+v", collection.ObservationCount(), collection.Counts())
+	}
 	if _, _, ok := collection.PublicPRObservation(); ok {
 		t.Fatal("Release retained public PR provenance after returning its reservation")
 	}
@@ -1032,6 +1553,7 @@ func TestReleasePartialReviewCommentsRestoresOnlyItsReservation(t *testing.T) {
 		t.Fatalf("after collection release used=%d, want unrelated 777-byte reservation", got)
 	}
 	collection.Release()
+	copiedHandle.Release()
 	if got := budget.RetainedPayloads().Used(); got != 777 {
 		t.Fatalf("after repeated release used=%d, want unrelated 777-byte reservation", got)
 	}
