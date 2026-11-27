@@ -8,7 +8,7 @@ All tasks require explicit assignment. M0.4 replacement requirements must be exp
 | [C02](tasks/C02.md) | Strict PR target and option parser | C01 + ratified M0.4 + explicit assignment | blocked_pending_m04_ratification |
 | [C03](tasks/C03.md) | Domain identities and nullable observations | C02 | blocked |
 | [C04](tasks/C04.md) | Report DTO and invariant foundation | C03 | blocked |
-| [C05](tasks/C05.md) | Safe GitHub CLI auth adapter | C01 | blocked |
+| [C05](tasks/C05.md) | Safe GitHub CLI auth adapter / C05-R | C01 + merged ADR-020/021 + explicit assignment | remediation_pending_contract_merge_and_assignment |
 | [C06](tasks/C06.md) | Bounded HTTP transport | C05 | blocked |
 | [C07](tasks/C07.md) | Public repo and PR identity | C03;C06 | blocked |
 | [C08](tasks/C08.md) | REST review comments pagination | C07 | blocked |
