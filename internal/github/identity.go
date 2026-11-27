@@ -67,7 +67,11 @@ func (source *IdentitySource) GetPR(ctx context.Context, requested domain.Target
 }
 
 // GetFinalPR performs only C06's reserved final PR read. It returns validated
-// PR metadata without asserting that visibility remains public.
+// PR metadata without asserting that visibility remains public. An explicit
+// nonpublic base observation is a privacy failure and must be fatal to future
+// C17 orchestration, not downgraded to an ordinary head inconsistency. A
+// successful PR observation does not replace GetFinalRepository; the reads
+// do not imply an atomic visibility or head-state snapshot.
 func (source *IdentitySource) GetFinalPR(ctx context.Context, target domain.Target) (ports.PRObservation, error) {
 	if !target.Valid() {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)

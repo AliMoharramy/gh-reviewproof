@@ -18,10 +18,37 @@ const (
 	maxIdentityJSONTokens = 100_000
 )
 
-var identityCriticalJSONKeys = [...]string{
-	"private", "visibility", "full_name", "owner", "login", "name",
-	"number", "state", "merged", "base", "repo", "head", "sha", "user",
+type identityJSONObjectKind uint8
+
+const (
+	identityJSONObjectUnknown identityJSONObjectKind = iota
+	identityJSONObjectRepository
+	identityJSONObjectOwner
+	identityJSONObjectPullRequest
+	identityJSONObjectPullRequestBase
+	identityJSONObjectPullRequestHead
+)
+
+type identityJSONField struct {
+	name  string
+	child identityJSONObjectKind
 }
+
+var (
+	identityRepositoryJSONFields = [...]identityJSONField{
+		{name: "full_name"}, {name: "name"}, {name: "owner", child: identityJSONObjectOwner},
+		{name: "private"}, {name: "visibility"},
+	}
+	identityOwnerJSONFields       = [...]identityJSONField{{name: "login"}}
+	identityPullRequestJSONFields = [...]identityJSONField{
+		{name: "number"}, {name: "state"}, {name: "merged"},
+		{name: "base", child: identityJSONObjectPullRequestBase},
+		{name: "head", child: identityJSONObjectPullRequestHead},
+		{name: "user", child: identityJSONObjectOwner},
+	}
+	identityPullRequestBaseJSONFields = [...]identityJSONField{{name: "repo", child: identityJSONObjectRepository}}
+	identityPullRequestHeadJSONFields = [...]identityJSONField{{name: "sha"}}
+)
 
 type repositoryResponse struct {
 	FullName   json.RawMessage `json:"full_name"`
@@ -56,7 +83,7 @@ func decodeRepositoryMetadata(data []byte, requested domain.Target) (ports.Publi
 	if !requested.Valid() {
 		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
-	if !validIdentityJSON(data) {
+	if !validIdentityJSON(data, identityJSONObjectRepository) {
 		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
 	}
 	var response repositoryResponse
@@ -64,25 +91,8 @@ func decodeRepositoryMetadata(data []byte, requested domain.Target) (ports.Publi
 		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
 	}
 
-	private, present, valid := parseJSONBool(response.Private)
-	if !present || !valid {
-		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureUnknownVisibility)
-	}
-	if private {
-		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailurePrivateRepository)
-	}
-	if response.Visibility != nil {
-		visibility, _, valid := parseJSONString(response.Visibility)
-		if !valid {
-			return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureUnknownVisibility)
-		}
-		switch visibility {
-		case "public":
-		case "private", "internal":
-			return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailurePrivateRepository)
-		default:
-			return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureUnknownVisibility)
-		}
+	if err := validateObservedRepositoryPrivacy(response.Private, response.Visibility, true); err != nil {
+		return ports.PublicRepositoryIdentity{}, err
 	}
 
 	canonical, err := decodeRepositoryLocation(data, requested)
@@ -151,11 +161,46 @@ func validateOptionalRepositoryOwner(raw json.RawMessage, canonicalOwner string)
 	return nil
 }
 
+// validateObservedRepositoryPrivacy applies the public gate to the initial
+// repository read and treats any privacy values on nested base repositories
+// as corroborating evidence. Nested privacy fields may both be absent, but
+// every explicitly supplied value must be well-formed and public.
+func validateObservedRepositoryPrivacy(privateRaw, visibilityRaw json.RawMessage, requirePrivateObservation bool) error {
+	if privateRaw == nil {
+		if requirePrivateObservation {
+			return ports.NewAcquisitionError(ports.FailureUnknownVisibility)
+		}
+	} else {
+		private, _, valid := parseJSONBool(privateRaw)
+		if !valid {
+			return ports.NewAcquisitionError(ports.FailureUnknownVisibility)
+		}
+		if private {
+			return ports.NewAcquisitionError(ports.FailurePrivateRepository)
+		}
+	}
+	if visibilityRaw == nil {
+		return nil
+	}
+	visibility, _, valid := parseJSONString(visibilityRaw)
+	if !valid {
+		return ports.NewAcquisitionError(ports.FailureUnknownVisibility)
+	}
+	switch visibility {
+	case "public":
+		return nil
+	case "private", "internal":
+		return ports.NewAcquisitionError(ports.FailurePrivateRepository)
+	default:
+		return ports.NewAcquisitionError(ports.FailureUnknownVisibility)
+	}
+}
+
 func decodePRResponse(data []byte, expected domain.Target, observe func() time.Time) (ports.PRObservation, error) {
 	if !expected.Valid() {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
-	if !validIdentityJSON(data) {
+	if !validIdentityJSON(data, identityJSONObjectPullRequest) {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
 	}
 	var response pullRequestResponse
@@ -210,7 +255,18 @@ func decodePRBaseRepository(raw json.RawMessage, expected domain.Target) (domain
 	if json.Unmarshal(raw, &base) != nil || !isJSONObject(base.Repo) {
 		return domain.Target{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
 	}
-	return decodeRepositoryLocation(base.Repo, expected)
+	var repository repositoryResponse
+	if json.Unmarshal(base.Repo, &repository) != nil {
+		return domain.Target{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+	}
+	if err := validateObservedRepositoryPrivacy(repository.Private, repository.Visibility, false); err != nil {
+		return domain.Target{}, err
+	}
+	canonical, err := decodeRepositoryLocation(base.Repo, expected)
+	if err != nil {
+		return domain.Target{}, err
+	}
+	return canonical, nil
 }
 
 func decodePRHeadSHA(raw json.RawMessage) (domain.SHA, error) {
@@ -319,7 +375,7 @@ func isJSONObject(data []byte) bool {
 // validIdentityJSON checks one bounded object, rejects ambiguous duplicates
 // of consumed fields after JSON escape decoding, and caps nesting and token
 // work before DTO decoding.
-func validIdentityJSON(data []byte) bool {
+func validIdentityJSON(data []byte, rootKind identityJSONObjectKind) bool {
 	if len(data) == 0 || !utf8.Valid(data) || !isJSONObject(data) {
 		return false
 	}
@@ -330,7 +386,7 @@ func validIdentityJSON(data []byte) bool {
 	if err != nil || token != json.Delim('{') {
 		return false
 	}
-	if !scanIdentityObject(decoder, 1, &tokenCount) {
+	if !scanIdentityObject(decoder, 1, &tokenCount, rootKind) {
 		return false
 	}
 	if _, err := decoder.Token(); err != io.EOF {
@@ -339,7 +395,7 @@ func validIdentityJSON(data []byte) bool {
 	return true
 }
 
-func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int) bool {
+func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int, objectKind identityJSONObjectKind) bool {
 	if depth > maxIdentityJSONDepth {
 		return false
 	}
@@ -353,14 +409,23 @@ func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int) bool 
 		if !ok {
 			return false
 		}
-		if index, critical := identityCriticalKeyIndex(key); critical {
+		childKind := identityJSONObjectUnknown
+		if index, field, critical := identityCriticalKeyIndex(objectKind, key); critical {
+			// encoding/json matches struct field names using Unicode-aware
+			// case folding. Require the exact canonical spelling in consumed
+			// objects so an alias cannot overwrite a DTO field. Unrelated objects
+			// remain forward-compatible and are still bounded while scanning.
+			if key != field.name {
+				return false
+			}
 			bit := uint64(1) << index
 			if seen&bit != 0 {
 				return false
 			}
 			seen |= bit
+			childKind = field.child
 		}
-		if !scanIdentityValue(decoder, depth, tokenCount) {
+		if !scanIdentityValue(decoder, depth, tokenCount, childKind) {
 			return false
 		}
 	}
@@ -373,7 +438,7 @@ func scanIdentityArray(decoder *json.Decoder, depth int, tokenCount *int) bool {
 		return false
 	}
 	for decoder.More() {
-		if !scanIdentityValue(decoder, depth, tokenCount) {
+		if !scanIdentityValue(decoder, depth, tokenCount, identityJSONObjectUnknown) {
 			return false
 		}
 	}
@@ -381,7 +446,7 @@ func scanIdentityArray(decoder *json.Decoder, depth int, tokenCount *int) bool {
 	return err == nil && closing == json.Delim(']')
 }
 
-func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int) bool {
+func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int, childKind identityJSONObjectKind) bool {
 	token, err := nextJSONToken(decoder, tokenCount)
 	if err != nil {
 		return false
@@ -392,7 +457,7 @@ func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int) 
 	}
 	switch delimiter {
 	case '{':
-		return scanIdentityObject(decoder, parentDepth+1, tokenCount)
+		return scanIdentityObject(decoder, parentDepth+1, tokenCount, childKind)
 	case '[':
 		return scanIdentityArray(decoder, parentDepth+1, tokenCount)
 	default:
@@ -408,30 +473,29 @@ func nextJSONToken(decoder *json.Decoder, tokenCount *int) (json.Token, error) {
 	return decoder.Token()
 }
 
-func identityCriticalKeyIndex(key string) (int, bool) {
-	for index, critical := range identityCriticalJSONKeys {
-		if asciiEqualFold(key, critical) {
-			return index, true
+func identityCriticalKeyIndex(objectKind identityJSONObjectKind, key string) (int, identityJSONField, bool) {
+	fields := identityJSONFields(objectKind)
+	for index, field := range fields {
+		if strings.EqualFold(key, field.name) {
+			return index, field, true
 		}
 	}
-	return 0, false
+	return 0, identityJSONField{}, false
 }
 
-func asciiEqualFold(first, second string) bool {
-	if len(first) != len(second) {
-		return false
+func identityJSONFields(objectKind identityJSONObjectKind) []identityJSONField {
+	switch objectKind {
+	case identityJSONObjectRepository:
+		return identityRepositoryJSONFields[:]
+	case identityJSONObjectOwner:
+		return identityOwnerJSONFields[:]
+	case identityJSONObjectPullRequest:
+		return identityPullRequestJSONFields[:]
+	case identityJSONObjectPullRequestBase:
+		return identityPullRequestBaseJSONFields[:]
+	case identityJSONObjectPullRequestHead:
+		return identityPullRequestHeadJSONFields[:]
+	default:
+		return nil
 	}
-	for index := 0; index < len(first); index++ {
-		left, right := first[index], second[index]
-		if left >= 'A' && left <= 'Z' {
-			left += 'a' - 'A'
-		}
-		if right >= 'A' && right <= 'Z' {
-			right += 'a' - 'A'
-		}
-		if left != right {
-			return false
-		}
-	}
-	return true
 }

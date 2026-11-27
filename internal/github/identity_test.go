@@ -164,6 +164,166 @@ func TestGetPRFailsClosedOnVisibilityAndAmbiguousRepositoryJSON(t *testing.T) {
 	}
 }
 
+func TestGetPRRejectsNoncanonicalUnicodeCriticalRepositoryKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "canonical private visibility then Unicode alias",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"private","viſibility":"public"}`,
+		},
+		{
+			name: "Unicode alias before canonical visibility",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"viſibility":"public","visibility":"private"}`,
+		},
+		{
+			name: "single literal Unicode alias",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"viſibility":"public"}`,
+		},
+		{
+			name: "single escaped Unicode alias",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"vi\u017fibility":"public"}`,
+		},
+		{
+			name: "single ASCII case alias",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"VISIBILITY":"public"}`,
+		},
+		{
+			name: "escaped exact duplicate visibility",
+			body: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"public","visi\u0062ility":"private"}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			identity, err, requests, budget := runIdentityBodies(t, test.body, identityTestPRBody)
+			if kind, ok := ports.FailureKindOf(err); !ok || kind != ports.FailureInvalidResponse || identity.Valid() {
+				t.Fatalf("ambiguous repository metadata identity=%#v failure=%q known=%t; want invalid response", identity, kind, ok)
+			}
+			if len(requests) != 1 || budget.RequestCount() != 1 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("ambiguous repository metadata requests=%d budget=%d retained=%d", len(requests), budget.RequestCount(), budget.RetainedPayloads().Used())
+			}
+		})
+	}
+}
+
+func TestGetPRRejectsNoncanonicalUnicodeCriticalPRKeys(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "canonical state then Unicode alias",
+			body: `{"number":42,"state":"open","ſtate":"closed","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		},
+		{
+			name: "Unicode state alias before canonical state",
+			body: `{"number":42,"ſtate":"closed","state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		},
+		{
+			name: "canonical SHA then escaped Unicode alias",
+			body: `{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef","\u017fha":"short"}}`,
+		},
+		{
+			name: "Unicode SHA alias before canonical SHA",
+			body: `{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"ſha":"short","sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			identity, err, requests, budget := runIdentityBodies(t, identityTestRepositoryBody, test.body)
+			if kind, ok := ports.FailureKindOf(err); !ok || kind != ports.FailureInvalidResponse || identity.Valid() {
+				t.Fatalf("ambiguous PR metadata identity=%#v failure=%q known=%t; want invalid response", identity, kind, ok)
+			}
+			if len(requests) != 2 || budget.RequestCount() != 2 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("ambiguous PR metadata requests=%d budget=%d retained=%d", len(requests), budget.RequestCount(), budget.RetainedPayloads().Used())
+			}
+		})
+	}
+}
+
+func TestGetPRRejectsExplicitNonpublicOrMalformedBasePrivacy(t *testing.T) {
+	tests := []struct {
+		name     string
+		baseRepo string
+		kind     ports.AcquisitionFailureKind
+	}{
+		{name: "private true", baseRepo: `{"full_name":"Owner/Repo_Name","private":true,"description":"c07-r2-base-privacy-canary"}`, kind: ports.FailurePrivateRepository},
+		{name: "private visibility", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":"private"}`, kind: ports.FailurePrivateRepository},
+		{name: "internal visibility", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":"internal"}`, kind: ports.FailurePrivateRepository},
+		{name: "null private", baseRepo: `{"full_name":"Owner/Repo_Name","private":null}`, kind: ports.FailureUnknownVisibility},
+		{name: "null visibility", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":null}`, kind: ports.FailureUnknownVisibility},
+		{name: "wrong private type", baseRepo: `{"full_name":"Owner/Repo_Name","private":"false"}`, kind: ports.FailureUnknownVisibility},
+		{name: "wrong visibility type", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":true}`, kind: ports.FailureUnknownVisibility},
+		{name: "unsupported visibility", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":"enterprise"}`, kind: ports.FailureUnknownVisibility},
+		{name: "private true contradicts public", baseRepo: `{"full_name":"Owner/Repo_Name","private":true,"visibility":"public"}`, kind: ports.FailurePrivateRepository},
+		{name: "private false contradicts private", baseRepo: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"private"}`, kind: ports.FailurePrivateRepository},
+		{name: "private evidence remains a privacy failure with bad identity", baseRepo: `{"full_name":"Other/Repo_Name","private":true}`, kind: ports.FailurePrivateRepository},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			prBody := strings.Replace(identityTestPRBody, `{"full_name":"Owner/Repo_Name","name":"Repo_Name","owner":{"login":"Owner"}}`, test.baseRepo, 1)
+			if prBody == identityTestPRBody {
+				t.Fatal("test PR body did not receive the base repository fixture")
+			}
+			identity, err, requests, budget := runIdentityBodies(t, identityTestRepositoryBody, prBody)
+			if kind, ok := ports.FailureKindOf(err); !ok || kind != test.kind || identity.Valid() {
+				t.Fatalf("base privacy identity=%#v failure=%q known=%t; want %q", identity, kind, ok, test.kind)
+			}
+			if strings.Contains(err.Error(), "c07-r2-base-privacy-canary") {
+				t.Fatal("base privacy failure exposed upstream metadata")
+			}
+			if len(requests) != 2 || budget.RequestCount() != 2 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("base privacy rejection requests=%d budget=%d retained=%d", len(requests), budget.RequestCount(), budget.RetainedPayloads().Used())
+			}
+		})
+	}
+}
+
+func TestGetPRAcceptsAbsentOrConsistentBasePrivacy(t *testing.T) {
+	tests := []struct {
+		name     string
+		baseRepo string
+		forkHead bool
+	}{
+		{name: "both privacy fields absent", baseRepo: `{"full_name":"Owner/Repo_Name"}`},
+		{name: "explicit private false", baseRepo: `{"full_name":"Owner/Repo_Name","private":false}`},
+		{name: "explicit public visibility", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":"public"}`},
+		{name: "consistent private false and public", baseRepo: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"public"}`},
+		{name: "fork head repository is unrelated", baseRepo: `{"full_name":"Owner/Repo_Name"}`, forkHead: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			prBody := strings.Replace(identityTestPRBody, `{"full_name":"Owner/Repo_Name","name":"Repo_Name","owner":{"login":"Owner"}}`, test.baseRepo, 1)
+			if prBody == identityTestPRBody {
+				t.Fatal("test PR body did not receive the base repository fixture")
+			}
+			if test.forkHead {
+				prBody = strings.Replace(prBody, `"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}`, `"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef","repo":{"full_name":"ForkOwner/OtherRepo"}}`, 1)
+			}
+			identity, err, requests, budget := runIdentityBodies(t, identityTestRepositoryBody, prBody)
+			if err != nil || !identity.Valid() || identity.Target().Owner() != "Owner" || identity.Target().Repository() != "Repo_Name" || identity.Target().PRNumber() != 42 {
+				t.Fatalf("valid base privacy identity=%#v error=%v", identity, err)
+			}
+			if !identity.HeadSHA().Valid() || len(requests) != 2 || budget.RequestCount() != 2 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("valid base privacy head=%q requests=%d budget=%d retained=%d", identity.HeadSHA().String(), len(requests), budget.RequestCount(), budget.RetainedPayloads().Used())
+			}
+		})
+	}
+}
+
+func TestGetPRAcceptsUnrelatedNestedFieldsThatUseIdentityNames(t *testing.T) {
+	repositoryBody := strings.TrimSuffix(identityTestRepositoryBody, "}") + `,"metadata":{"VISIBILITY":"private","ſtate":"closed","private":true}}`
+	prBody := strings.TrimSuffix(identityTestPRBody, "}") + `,"metadata":{"STATE":"draft","head":{"SHA":"short"}}}`
+	identity, err, requests, budget := runIdentityBodies(t, repositoryBody, prBody)
+	if err != nil || !identity.Valid() {
+		t.Fatal("valid unrelated nested metadata prevented PR identity validation")
+	}
+	if len(requests) != 2 || budget.RequestCount() != 2 || budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("unrelated nested metadata requests=%d budget=%d retained=%d", len(requests), budget.RequestCount(), budget.RetainedPayloads().Used())
+	}
+}
+
 func TestGetPRRejectsRepositoryIdentityMismatchAndContradictions(t *testing.T) {
 	tests := []struct {
 		name string
@@ -602,6 +762,7 @@ func TestFinalRepositoryReadReusesFailClosedVisibilityDecoder(t *testing.T) {
 	}{
 		{name: "private", body: `{"full_name":"Owner/Repo_Name","private":true}`, kind: ports.FailurePrivateRepository},
 		{name: "unknown", body: `{"full_name":"Owner/Repo_Name"}`, kind: ports.FailureUnknownVisibility},
+		{name: "Unicode visibility alias", body: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"private","viſibility":"public"}`, kind: ports.FailureInvalidResponse},
 		{name: "mismatch", body: `{"full_name":"Other/Repo_Name","private":false}`, kind: ports.FailureRepositoryIdentity},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -671,6 +832,51 @@ func TestFinalPRReadRejectsIdentityMismatch(t *testing.T) {
 	}
 	if requests != 1 || budget.RequestCount() != 1 || budget.RetainedPayloads().Used() != 0 {
 		t.Fatalf("final PR mismatch requests=%d budget=%d retained=%d", requests, budget.RequestCount(), budget.RetainedPayloads().Used())
+	}
+}
+
+func TestFinalPRReadValidatesOptionalBasePrivacyEvidence(t *testing.T) {
+	tests := []struct {
+		name     string
+		baseRepo string
+		kind     ports.AcquisitionFailureKind
+	}{
+		{name: "explicit private base is fatal", baseRepo: `{"full_name":"Owner/Repo_Name","private":true,"description":"c07-r2-base-privacy-canary"}`, kind: ports.FailurePrivateRepository},
+		{name: "private visibility is fatal", baseRepo: `{"full_name":"Owner/Repo_Name","visibility":"private"}`, kind: ports.FailurePrivateRepository},
+		{name: "both privacy fields absent remains valid", baseRepo: `{"full_name":"Owner/Repo_Name"}`},
+		{name: "consistent public privacy remains valid", baseRepo: `{"full_name":"Owner/Repo_Name","private":false,"visibility":"public"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			prBody := strings.Replace(identityTestPRBody, `{"full_name":"Owner/Repo_Name","name":"Repo_Name","owner":{"login":"Owner"}}`, test.baseRepo, 1)
+			if prBody == identityTestPRBody {
+				t.Fatal("test PR body did not receive the base repository fixture")
+			}
+			requests := 0
+			budget := testBudget(t)
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				requests++
+				return successResponse(request, []byte(prBody)), nil
+			})
+			source, err := NewIdentitySource(client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			observation, err := source.GetFinalPR(context.Background(), identityTestTarget(t))
+			if test.kind != "" {
+				if kind, ok := ports.FailureKindOf(err); !ok || kind != test.kind || observation.Valid() {
+					t.Fatalf("final PR observation=%#v failure=%q known=%t; want %q", observation, kind, ok, test.kind)
+				}
+			} else if err != nil || !observation.Valid() {
+				t.Fatalf("valid final PR observation=%#v error=%v", observation, err)
+			}
+			if requests != 1 || budget.RequestCount() != 1 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("final PR privacy requests=%d budget=%d retained=%d", requests, budget.RequestCount(), budget.RetainedPayloads().Used())
+			}
+			if err != nil && strings.Contains(err.Error(), "c07-r2-base-privacy-canary") {
+				t.Fatalf("final PR privacy failure exposed upstream metadata: %q", err)
+			}
+		})
 	}
 }
 
