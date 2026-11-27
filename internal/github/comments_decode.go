@@ -84,10 +84,11 @@ type rawCommentJSONField struct {
 }
 
 type decodedReviewComment struct {
-	observation  ReviewCommentObservation
-	usable       bool
-	invalid      bool
-	weakIdentity bool
+	observation         ReviewCommentObservation
+	usable              bool
+	invalid             bool
+	weakIdentity        bool
+	wholeObjectRejected bool
 }
 
 // decodeReviewCommentPage visits independently framed elements in one valid
@@ -209,7 +210,7 @@ func decodeReviewCommentElementChecked(data []byte, tokens *int, depth int, chec
 		if isReviewCommentInterruption(err) {
 			return decodedReviewComment{}, err
 		}
-		return decodedReviewComment{invalid: true}, nil
+		return decodedReviewComment{invalid: true, wholeObjectRejected: true}, nil
 	}
 
 	var comment ReviewCommentObservation

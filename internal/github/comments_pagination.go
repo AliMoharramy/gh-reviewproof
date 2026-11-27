@@ -31,6 +31,20 @@ type parsedCommentsLink struct {
 	relations commentsPaginationRelation
 }
 
+// commentsPaginationState carries only the validated last-page observation
+// across responses owned by one review-comment collection.
+type commentsPaginationState struct {
+	lastPage    CommentsPage
+	hasLastPage bool
+}
+
+type commentsPaginationDecision struct {
+	nextURL string
+	hasNext bool
+	state   commentsPaginationState
+	issue   ReviewCommentIssueKind
+}
+
 func (link parsedCommentsLink) has(relation commentsPaginationRelation) bool {
 	return link.relations&relation != 0
 }
@@ -256,7 +270,7 @@ func validRelationType(value []byte) bool {
 	return err == nil && parsed.IsAbs() && parsed.Scheme != ""
 }
 
-func validateCommentsPagination(target domain.Target, current int, links []parsedCommentsLink) (string, bool, ReviewCommentIssueKind) {
+func validateCommentsPagination(target domain.Target, current int, links []parsedCommentsLink, previous commentsPaginationState) commentsPaginationDecision {
 	type relationObservation struct {
 		seen bool
 		page int
@@ -270,9 +284,9 @@ func validateCommentsPagination(target domain.Target, current int, links []parse
 		page, err := validateCommentsPaginationPage(target, link.target)
 		if err != nil {
 			if link.has(commentsRelationNext) {
-				return "", false, ReviewCommentIssueInvalidNextDestination
+				return commentsPaginationDecision{state: previous, issue: ReviewCommentIssueInvalidNextDestination}
 			}
-			return "", false, ReviewCommentIssueInvalidPaginationDestination
+			return commentsPaginationDecision{state: previous, issue: ReviewCommentIssueInvalidPaginationDestination}
 		}
 		for index, relation := range [...]commentsPaginationRelation{
 			commentsRelationNext, commentsRelationPrev, commentsRelationFirst, commentsRelationLast,
@@ -280,13 +294,13 @@ func validateCommentsPagination(target domain.Target, current int, links []parse
 			if !link.has(relation) {
 				continue
 			}
-			if observed[index].seen && observed[index].page != page {
+			if observed[index].seen && observed[index].page != page.Page() {
 				if relation == commentsRelationNext {
-					return "", false, ReviewCommentIssueAmbiguousNextRelation
+					return commentsPaginationDecision{state: previous, issue: ReviewCommentIssueAmbiguousNextRelation}
 				}
-				return "", false, ReviewCommentIssuePaginationInconsistency
+				return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
 			}
-			observed[index] = relationObservation{seen: true, page: page}
+			observed[index] = relationObservation{seen: true, page: page.Page()}
 			if relation == commentsRelationNext && nextURL == "" {
 				nextURL = link.target
 			}
@@ -295,34 +309,45 @@ func validateCommentsPagination(target domain.Target, current int, links []parse
 	first, prev := observed[2], observed[1]
 	next, last := observed[0], observed[3]
 	if first.seen && first.page != 1 || prev.seen && (current <= 1 || prev.page != current-1) {
-		return "", false, ReviewCommentIssuePaginationInconsistency
+		return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
 	}
 	if last.seen && last.page < current {
-		return "", false, ReviewCommentIssuePaginationInconsistency
+		return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
 	}
 	if next.seen && last.seen && next.page > last.page {
-		return "", false, ReviewCommentIssuePaginationInconsistency
+		return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
 	}
 	if last.seen && last.page > current && !next.seen {
-		return "", false, ReviewCommentIssuePaginationInconsistency
+		return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
 	}
-	return nextURL, next.seen, ""
+	if previous.hasLastPage {
+		previousLast := previous.lastPage.Page()
+		if previousLast < 1 || current > previousLast || last.seen && last.page != previousLast ||
+			next.seen && next.page > previousLast || !next.seen && current < previousLast {
+			return commentsPaginationDecision{state: previous, issue: ReviewCommentIssuePaginationInconsistency}
+		}
+	}
+	state := previous
+	if last.seen {
+		state = commentsPaginationState{lastPage: CommentsPage{page: last.page}, hasLastPage: true}
+	}
+	return commentsPaginationDecision{nextURL: nextURL, hasNext: next.seen, state: state}
 }
 
-func validateCommentsPaginationPage(target domain.Target, raw string) (int, error) {
+func validateCommentsPaginationPage(target domain.Target, raw string) (CommentsPage, error) {
 	page, err := ValidateNextCommentsPage(target, raw)
 	if err == nil {
-		return page.Page(), nil
+		return page, nil
 	}
 	canonical, ok := canonicalPageOneLink(target, raw)
 	if !ok {
-		return 0, err
+		return CommentsPage{}, err
 	}
 	page, err = ValidateNextCommentsPage(target, canonical)
 	if err != nil {
-		return 0, err
+		return CommentsPage{}, err
 	}
-	return page.Page(), nil
+	return page, nil
 }
 
 func canonicalPageOneLink(target domain.Target, raw string) (string, bool) {

@@ -228,6 +228,7 @@ const maxReviewCommentIssues = 32
 type reviewCommentsCollectionState struct {
 	mu                 sync.Mutex
 	coverage           ReviewCommentsCoverage
+	pagination         commentsPaginationState
 	observations       []ReviewCommentObservation
 	counts             ReviewCommentCounts
 	issues             [maxReviewCommentIssues]ReviewCommentIssue
@@ -314,6 +315,7 @@ func (collection *ReviewCommentsCollection) Release() {
 	state.counts.RetainedRecords = 0
 	clear(state.issues[:])
 	state.issueCount = 0
+	state.pagination = commentsPaginationState{}
 	state.publicPRHead = domain.SHA{}
 	state.publicPRObservedAt = time.Time{}
 	if state.lease != nil {
@@ -1070,6 +1072,7 @@ func clearReviewCommentRecords(state *reviewCommentsCollectionState, retention *
 	clear(state.observations)
 	state.observations = nil
 	state.counts.RetainedRecords = 0
+	state.pagination = commentsPaginationState{}
 	state.publicPRHead = domain.SHA{}
 	state.publicPRObservedAt = time.Time{}
 	if state.lease != nil {
@@ -1085,6 +1088,10 @@ func collectPageLinks(response Response, target domain.Target, state *reviewComm
 	link := response.CommentsLinkMetadata()
 	stateName := link.State()
 	if stateName == "absent" {
+		if state.pagination.hasLastPage && page != state.pagination.lastPage.Page() {
+			state.addIssue(ReviewCommentIssuePaginationInconsistency, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
+			return "", false, true
+		}
 		return "", false, false
 	}
 	if stateName != "available" {
@@ -1116,14 +1123,15 @@ func collectPageLinks(response Response, target domain.Target, state *reviewComm
 		state.addIssue(issue, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
 		return "", false, true
 	}
-	next, hasNext, issue := validateCommentsPagination(target, page, links)
-	if issue == "" {
-		return next, hasNext, false
+	decision := validateCommentsPagination(target, page, links, state.pagination)
+	if decision.issue == "" {
+		state.pagination = decision.state
+		return decision.nextURL, decision.hasNext, false
 	}
 	class := ErrorInvalidResponse
-	if issue == ReviewCommentIssueInvalidPaginationDestination || issue == ReviewCommentIssueInvalidNextDestination {
+	if decision.issue == ReviewCommentIssueInvalidPaginationDestination || decision.issue == ReviewCommentIssueInvalidNextDestination {
 		class = ErrorUnsafeDestination
 	}
-	state.addIssue(issue, ReviewCommentCoverageGap, class, page, 1)
+	state.addIssue(decision.issue, ReviewCommentCoverageGap, class, page, 1)
 	return "", false, true
 }

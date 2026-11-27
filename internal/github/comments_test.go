@@ -222,7 +222,7 @@ func TestCollectReviewCommentsAcceptsMultipleLinkFieldValues(t *testing.T) {
 		response := successResponse(request, []byte(`[]`))
 		if page == "1" {
 			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; title="next, page"; rel=next`)
-			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=20&per_page=100>; rel=last`)
+			response.Header.Add("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel=last`)
 		}
 		return response, nil
 	})
@@ -369,6 +369,290 @@ func TestCollectReviewCommentsValidatesPaginationConsistencyBeforeCompleting(t *
 				t.Fatal("partial decision did not retain a typed issue")
 			}
 		})
+	}
+}
+
+func TestCollectReviewCommentsRetainsLastPageEvidenceAcrossPages(t *testing.T) {
+	pageURL := func(page int) string {
+		return "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=" + strconv.Itoa(page) + "&per_page=100>"
+	}
+	link := func(page int, relation string) string { return pageURL(page) + "; rel=" + relation }
+	type scenario struct {
+		name              string
+		links             map[int][]string
+		wantPages         []string
+		wantIDs           []string
+		wantCoverage      ReviewCommentsCoverage
+		wantInconsistency bool
+	}
+	tests := []scenario{
+		{
+			name:              "prior last page three and absent terminal Link is partial",
+			links:             map[int][]string{1: {link(2, "next"), link(3, "last")}},
+			wantPages:         []string{"1", "2"},
+			wantIDs:           []string{"801", "802"},
+			wantCoverage:      ReviewCommentsPartial,
+			wantInconsistency: true,
+		},
+		{
+			name:              "prior last page three and prev-only terminal Link is partial",
+			links:             map[int][]string{1: {link(2, "next"), link(3, "last")}, 2: {link(1, "prev")}},
+			wantPages:         []string{"1", "2"},
+			wantIDs:           []string{"801", "802"},
+			wantCoverage:      ReviewCommentsPartial,
+			wantInconsistency: true,
+		},
+		{
+			name:              "later last page shrinks",
+			links:             map[int][]string{1: {link(2, "next"), link(3, "last")}, 2: {link(2, "last")}},
+			wantPages:         []string{"1", "2"},
+			wantIDs:           []string{"801", "802"},
+			wantCoverage:      ReviewCommentsPartial,
+			wantInconsistency: true,
+		},
+		{
+			name:              "later last page grows",
+			links:             map[int][]string{1: {link(2, "next"), link(3, "last")}, 2: {link(3, "next"), link(4, "last")}},
+			wantPages:         []string{"1", "2"},
+			wantIDs:           []string{"801", "802"},
+			wantCoverage:      ReviewCommentsPartial,
+			wantInconsistency: true,
+		},
+		{
+			name:              "next page exceeds previously observed last",
+			links:             map[int][]string{1: {link(2, "next"), link(2, "last")}, 2: {link(3, "next")}},
+			wantPages:         []string{"1", "2"},
+			wantIDs:           []string{"801", "802"},
+			wantCoverage:      ReviewCommentsPartial,
+			wantInconsistency: true,
+		},
+		{
+			name:         "reaches prior last page and terminal Link is absent",
+			links:        map[int][]string{1: {link(2, "next"), link(3, "last")}, 2: {link(3, "next")}},
+			wantPages:    []string{"1", "2", "3"},
+			wantIDs:      []string{"801", "802", "803"},
+			wantCoverage: ReviewCommentsComplete,
+		},
+		{
+			name:         "reaches prior last page and terminal last agrees",
+			links:        map[int][]string{1: {link(2, "next"), link(3, "last")}, 2: {link(3, "next")}, 3: {link(3, "last")}},
+			wantPages:    []string{"1", "2", "3"},
+			wantIDs:      []string{"801", "802", "803"},
+			wantCoverage: ReviewCommentsComplete,
+		},
+		{
+			name:         "no last evidence preserves ordinary terminal behavior",
+			links:        map[int][]string{1: {link(2, "next")}},
+			wantPages:    []string{"1", "2"},
+			wantIDs:      []string{"801", "802"},
+			wantCoverage: ReviewCommentsComplete,
+		},
+		{
+			name:         "single empty terminal page remains complete",
+			wantPages:    []string{"1"},
+			wantCoverage: ReviewCommentsComplete,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			budget := testBudget(t)
+			var requestedPages []string
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(request.URL.Path, "/comments") {
+					return successResponse(request, []byte(`{}`)), nil
+				}
+				pageText := request.URL.Query().Get("page")
+				if pageText == "" {
+					pageText = "1"
+				}
+				page, err := strconv.Atoi(pageText)
+				if err != nil {
+					t.Fatalf("request contained non-integer page %q", pageText)
+				}
+				requestedPages = append(requestedPages, pageText)
+				body := []byte("[]")
+				if page >= 1 && page <= 3 && page <= len(test.wantIDs) {
+					body = []byte(`[{"id":` + strconv.Itoa(800+page) + `,"node_id":"page-` + pageText + `"}]`)
+				}
+				response := successResponse(request, body)
+				for _, value := range test.links[page] {
+					response.Header.Add("Link", value)
+				}
+				return response, nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewComments(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer func() {
+				collection.Release()
+				if used := budget.RetainedPayloads().Used(); used != 0 {
+					t.Errorf("collection release left %d retained payload bytes", used)
+				}
+			}()
+			if collection.Coverage() != test.wantCoverage || (err != nil) != (test.wantCoverage == ReviewCommentsPartial) ||
+				strings.Join(requestedPages, ",") != strings.Join(test.wantPages, ",") {
+				t.Fatalf("pagination coverage=%q pages=%v counts=%+v issues=%v err=%v; want coverage=%q pages=%v",
+					collection.Coverage(), requestedPages, collection.Counts(), collection.Issues(), err, test.wantCoverage, test.wantPages)
+			}
+			counts := collection.Counts()
+			wantCount := int64(len(test.wantIDs))
+			if collection.ObservationCount() != len(test.wantIDs) || counts.RawCommentElements != wantCount ||
+				counts.UsableObservations != wantCount || counts.RetainedRecords != wantCount ||
+				counts.DecodedPages != int64(len(test.wantPages)) {
+				t.Fatalf("pagination observation counts=%+v observations=%d, want records=%d pages=%d",
+					counts, collection.ObservationCount(), wantCount, len(test.wantPages))
+			}
+			if test.wantInconsistency != collectionHasIssue(collection, ReviewCommentIssuePaginationInconsistency) {
+				t.Fatalf("pagination inconsistency issue=%t, issues=%v", test.wantInconsistency, collection.Issues())
+			}
+			if test.wantInconsistency {
+				var collectionErr *ReviewCommentsCollectionError
+				if !errors.As(err, &collectionErr) || collectionErr.IssueKind() != ReviewCommentIssuePaginationInconsistency {
+					t.Fatalf("typed pagination error=%v, want %q", err, ReviewCommentIssuePaginationInconsistency)
+				}
+			}
+			for index, wantID := range test.wantIDs {
+				comment := mustCommentObservation(t, collection, index)
+				if got, ok := comment.RESTID().Value(); !ok || got != wantID {
+					t.Fatalf("retained record %d id=%q valid=%t, want %q", index, got, ok, wantID)
+				}
+			}
+			if budget.RequestCount() != len(test.wantPages) {
+				t.Fatalf("shared request accounting=%d, want page requests=%d", budget.RequestCount(), len(test.wantPages))
+			}
+			if budget.RetainedPayloads().Used() != collection.state.lease.Size() {
+				t.Fatalf("page payload remained leased: used=%d collection=%d", budget.RetainedPayloads().Used(), collection.state.lease.Size())
+			}
+			for _, finalRead := range []func(context.Context, domain.Target) (Response, error){client.FinalRepository, client.FinalPullRequest} {
+				response, finalErr := finalRead(context.Background(), testPublicPRIdentity(t).Target())
+				if finalErr != nil {
+					t.Fatalf("reserved final read unavailable after pagination decision: %v", finalErr)
+				}
+				if response.Payload == nil {
+					t.Fatal("reserved final read returned no payload")
+				}
+				response.Payload.Release()
+			}
+			if budget.RequestCount() != len(test.wantPages)+2 {
+				t.Fatalf("finalization request accounting=%d, want page requests plus two reads", budget.RequestCount())
+			}
+		})
+	}
+}
+
+func TestCollectReviewCommentsRejectsMalformedObjectKeysAndKeepsValidNeighbors(t *testing.T) {
+	const canary = "key-canary-should-not-escape"
+	body := []byte(`[
+		{"id":9007199254740993,"node_id":"node-�","path":"src/�.go"},
+		{"id":17,"node_id":"` + canary + `-high","\ud800":0},
+		{"id":18,"node_id":"` + canary + `-paired-with-ordinary","\ud800\u0041":0},
+		{"id":19,"node_id":"unicode-key","雪":0},
+		{"id":20,"node_id":"after-malformed-keys"}
+	]`)
+	budget := testBudget(t)
+	var requested int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requested++
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer func() {
+		collection.Release()
+		if used := budget.RetainedPayloads().Used(); used != 0 {
+			t.Errorf("collection release left %d retained payload bytes", used)
+		}
+	}()
+	counts := collection.Counts()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || requested != 1 || budget.RequestCount() != 1 ||
+		collection.ObservationCount() != 3 || counts.RawCommentElements != 5 || counts.UsableObservations != 3 ||
+		counts.UnusableObservations != 2 || counts.InvalidObservations != 2 || counts.RetainedRecords != 3 ||
+		counts.DecodedPages != 1 || !collectionHasIssue(collection, ReviewCommentIssueInvalidObservation) {
+		t.Fatalf("malformed object keys coverage=%q requests=%d observations=%d counts=%+v issues=%v err=%v",
+			collection.Coverage(), requested, collection.ObservationCount(), counts, collection.Issues(), err)
+	}
+	wantIDs := []string{"9007199254740993", "19", "20"}
+	for index, wantID := range wantIDs {
+		comment := mustCommentObservation(t, collection, index)
+		if got, ok := comment.RESTID().Value(); !ok || got != wantID {
+			t.Fatalf("retained neighbor %d id=%q valid=%t, want exact id %q", index, got, ok, wantID)
+		}
+	}
+	first := mustCommentObservation(t, collection, 0)
+	if node, ok := first.NodeID().Value(); !ok || node != "node-�" {
+		t.Fatalf("literal replacement-character identity=%q valid=%t", node, ok)
+	}
+	if path, ok := first.Anchor().Path().Value(); !ok || path.String() != "src/�.go" {
+		t.Fatalf("literal replacement-character path=%q valid=%t", path.String(), ok)
+	}
+	if strings.Contains(fmt.Sprint(collection.Issues()), canary) || err != nil && strings.Contains(err.Error(), canary) {
+		t.Fatal("malformed-key diagnostics disclosed upstream canary text")
+	}
+	if budget.RetainedPayloads().Used() != collection.state.lease.Size() {
+		t.Fatalf("page payload remained leased: used=%d collection=%d", budget.RetainedPayloads().Used(), collection.state.lease.Size())
+	}
+}
+
+func TestCollectReviewCommentsCountsWholeObjectTokenBudgetRejection(t *testing.T) {
+	const canary = "token-budget-canary-should-not-escape"
+	var body strings.Builder
+	body.WriteString(`[{"id":9007199254740993,"node_id":"before-token-budget"},{"id":21,"node_id":"` + canary + `"`)
+	for index := 0; index < 50_200; index++ {
+		body.WriteString(`,"f`)
+		body.WriteString(strconv.Itoa(index))
+		body.WriteString(`":0`)
+	}
+	body.WriteString(`}]`)
+	if body.Len() >= 8<<20 {
+		t.Fatalf("synthetic token-budget fixture unexpectedly exceeds the C06 response cap: %d bytes", body.Len())
+	}
+	budget := testBudget(t)
+	var requested int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requested++
+		return successResponse(request, []byte(body.String())), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewComments(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer func() {
+		collection.Release()
+		if used := budget.RetainedPayloads().Used(); used != 0 {
+			t.Errorf("collection release left %d retained payload bytes", used)
+		}
+	}()
+	counts := collection.Counts()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || requested != 1 || budget.RequestCount() != 1 ||
+		collection.ObservationCount() != 1 || counts.RawCommentElements != 2 || counts.UsableObservations != 1 ||
+		counts.UnusableObservations != 1 || counts.InvalidObservations != 1 || counts.RetainedRecords != 1 ||
+		counts.DecodedPages != 1 || !collectionHasIssue(collection, ReviewCommentIssueInvalidObservation) {
+		t.Fatalf("token-budget object rejection coverage=%q requests=%d observations=%d counts=%+v issues=%v err=%v",
+			collection.Coverage(), requested, collection.ObservationCount(), counts, collection.Issues(), err)
+	}
+	if got, ok := mustCommentObservation(t, collection, 0).RESTID().Value(); !ok || got != "9007199254740993" {
+		t.Fatalf("valid record before rejected object id=%q valid=%t", got, ok)
+	}
+	if err != nil && strings.Contains(err.Error(), canary) || strings.Contains(fmt.Sprint(collection.Issues()), canary) {
+		t.Fatal("token-budget rejection diagnostics disclosed upstream canary text")
+	}
+	if budget.RetainedPayloads().Used() != collection.state.lease.Size() {
+		t.Fatalf("page payload remained leased: used=%d collection=%d", budget.RetainedPayloads().Used(), collection.state.lease.Size())
 	}
 }
 

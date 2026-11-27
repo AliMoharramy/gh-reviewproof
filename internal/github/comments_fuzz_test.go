@@ -70,15 +70,15 @@ func FuzzParseCommentsLinkValues(f *testing.F) {
 				}
 			}
 		}
-		nextURL, hasNext, paginationIssue := validateCommentsPagination(target, 1, links)
-		if paginationIssue == "" {
-			if hasNext != (nextURL != "") {
+		decision := validateCommentsPagination(target, 1, links, commentsPaginationState{})
+		if decision.issue == "" {
+			if decision.hasNext != (decision.nextURL != "") {
 				t.Fatal("pagination decision lost next-relation semantics")
 			}
-			if hasNext {
+			if decision.hasNext {
 				found := false
 				for _, link := range links {
-					found = found || link.has(commentsRelationNext) && link.target == nextURL
+					found = found || link.has(commentsRelationNext) && link.target == decision.nextURL
 				}
 				if !found {
 					t.Fatal("pagination decision returned a destination without a next relation")
@@ -115,6 +115,10 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 	f.Add([]byte(`[{"id":17,"id":18,"node_id":"duplicate"}]`))
 	f.Add([]byte(`[{"id":17,"ID":18,"node_id":"alias"}]`))
 	f.Add([]byte(`[{"id":17,"node_id":"opaque","original_commit_id":"` + testOwnerSHA + `","path":"src/main.go","in_reply_to_id":0}]`))
+	f.Add([]byte(`[{"id":17,"node_id":"valid","\ud800":0}]`))
+	f.Add([]byte(`[{"id":18,"node_id":"valid","\uD800\u0041":0}]`))
+	f.Add([]byte(`[{"id":19,"node_id":"valid","雪":0}]`))
+	f.Add([]byte(`[{"id":18446744073709551615,"node_id":"opaque-�","path":"src/�.go"}]`))
 	f.Fuzz(func(t *testing.T, page []byte) {
 		if len(page) > 1<<20 {
 			return
@@ -124,8 +128,20 @@ func FuzzDecodeReviewCommentPage(f *testing.F) {
 			func(raw []byte, tokens *int) error {
 				observations++
 				result := decodeReviewCommentElement(raw, tokens, 2)
-				if fields, isObject := reviewCommentFuzzFields(raw); isObject {
-					assertReviewCommentFuzzSourceFidelity(t, fields, result)
+				if fields, isObject, validKeys := reviewCommentFuzzFields(raw); isObject {
+					// The page scanner, selected-field decoder, and nested author decoder
+					// can each charge tokens. Small objects leave a conservative margin
+					// for strong positive fidelity assertions; larger ones still receive
+					// negative no-fabrication checks when production rejects them.
+					admissible := validKeys && len(raw) <= maxReviewCommentJSONTokens/8
+					if !validKeys || result.wholeObjectRejected {
+						assertReviewCommentFuzzWholeObjectRejected(t, result)
+						if admissible {
+							t.Fatal("independently admissible structured object was rejected as a whole")
+						}
+					} else if admissible {
+						assertReviewCommentFuzzSourceFidelity(t, fields, result)
+					}
 				}
 				restID, restOK := result.observation.RESTID().Value()
 				nodeID, nodeOK := result.observation.NodeID().Value()
@@ -166,30 +182,134 @@ type reviewCommentFuzzField struct {
 	value json.RawMessage
 }
 
-func reviewCommentFuzzFields(raw []byte) ([]reviewCommentFuzzField, bool) {
+func reviewCommentFuzzFields(raw []byte) ([]reviewCommentFuzzField, bool, bool) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	opening, err := decoder.Token()
 	if err != nil || opening != json.Delim('{') {
-		return nil, false
+		return nil, false, false
 	}
 	fields := make([]reviewCommentFuzzField, 0, 8)
 	for decoder.More() {
 		key, err := decoder.Token()
 		if err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		name, ok := key.(string)
 		if !ok {
-			return nil, false
+			return nil, false, false
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			return nil, false
+			return nil, false, false
 		}
 		fields = append(fields, reviewCommentFuzzField{name: name, value: value})
 	}
 	closing, err := decoder.Token()
-	return fields, err == nil && closing == json.Delim('}')
+	return fields, err == nil && closing == json.Delim('}'), reviewCommentFuzzObjectKeysHaveValidEscapes(raw)
+}
+
+func reviewCommentFuzzObjectKeysHaveValidEscapes(raw []byte) bool {
+	if !json.Valid(raw) {
+		return false
+	}
+	position := fuzzSkipJSONWhitespace(raw, 0)
+	if position >= len(raw) || raw[position] != '{' {
+		return false
+	}
+	position++
+	for {
+		position = fuzzSkipJSONWhitespace(raw, position)
+		if position >= len(raw) {
+			return false
+		}
+		if raw[position] == '}' {
+			position = fuzzSkipJSONWhitespace(raw, position+1)
+			return position == len(raw)
+		}
+		keyStart := position
+		keyEnd, ok := fuzzJSONStringEnd(raw, position)
+		if !ok || !fuzzJSONStringHasValidSurrogatePairs(raw[keyStart:keyEnd]) {
+			return false
+		}
+		position = fuzzSkipJSONWhitespace(raw, keyEnd)
+		if position >= len(raw) || raw[position] != ':' {
+			return false
+		}
+		position = fuzzSkipJSONWhitespace(raw, position+1)
+		var value json.RawMessage
+		if err := json.NewDecoder(bytes.NewReader(raw[position:])).Decode(&value); err != nil || len(value) == 0 {
+			return false
+		}
+		position += len(value)
+		position = fuzzSkipJSONWhitespace(raw, position)
+		if position >= len(raw) {
+			return false
+		}
+		switch raw[position] {
+		case ',':
+			position++
+		case '}':
+			position = fuzzSkipJSONWhitespace(raw, position+1)
+			return position == len(raw)
+		default:
+			return false
+		}
+	}
+}
+
+func fuzzSkipJSONWhitespace(raw []byte, position int) int {
+	for position < len(raw) {
+		switch raw[position] {
+		case ' ', '\t', '\r', '\n':
+			position++
+		default:
+			return position
+		}
+	}
+	return position
+}
+
+func fuzzJSONStringEnd(raw []byte, position int) (int, bool) {
+	if position >= len(raw) || raw[position] != '"' {
+		return 0, false
+	}
+	for position++; position < len(raw); {
+		switch raw[position] {
+		case '\\':
+			position += 2
+		case '"':
+			return position + 1, true
+		default:
+			position++
+		}
+	}
+	return 0, false
+}
+
+func assertReviewCommentFuzzWholeObjectRejected(t *testing.T, result decodedReviewComment) {
+	t.Helper()
+	if !result.wholeObjectRejected || !result.invalid || result.usable {
+		t.Fatal("whole-object rejection did not remain an explicit unusable outcome")
+	}
+	comment := result.observation
+	if _, ok := comment.RESTID().Value(); ok {
+		t.Fatal("whole-object rejection fabricated a valid REST identity")
+	}
+	if _, ok := comment.NodeID().Value(); ok {
+		t.Fatal("whole-object rejection fabricated a valid node identity")
+	}
+	if _, ok := comment.Anchor().OriginalCommitID().Value(); ok {
+		t.Fatal("whole-object rejection fabricated a valid original SHA")
+	}
+	if _, ok := comment.Anchor().Path().Value(); ok {
+		t.Fatal("whole-object rejection fabricated a valid repository path")
+	}
+	if comment.Relation() == ReviewCommentRoot || comment.Relation() == ReviewCommentReply {
+		t.Fatal("whole-object rejection fabricated a parent relationship")
+	}
+	if domain.EvaluateAnchorEligibility(comment.Anchor().NormalizedDomainAnchor()).Eligible {
+		t.Fatal("whole-object rejection fabricated an eligible anchor")
+	}
 }
 
 func reviewCommentFuzzFieldValue(fields []reviewCommentFuzzField, canonical string) ([]byte, int, bool) {
