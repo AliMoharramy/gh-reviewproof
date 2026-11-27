@@ -1,6 +1,6 @@
 requirement,priority,backlog,test_suites,status,codex_tasks
 FR-01,P0,"B01,B11","AT-01,AT-07",partial_C01_evidence,"C01,C02,C20"
-FR-02,P0,"B03,B11,B13","AT-01,AT-07",planned,"C05,C06,C20,C22"
+FR-02,P0,"B03,B11,B13","AT-01,AT-07,AT-09",planned,"C05,C06,C20,C22"
 FR-03,P0,"B04,B09,B12","AT-01,AT-02,AT-10",planned,"C07,C17,C21"
 FR-04,P0,"B04,B12","AT-02,AT-10",planned,"C08,C21"
 FR-05,P0,"B05,B12","AT-02,AT-10",planned,"C09,C21"
