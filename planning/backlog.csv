@@ -1,7 +1,7 @@
 id,milestone,task,depends_on,requirements,acceptance_suites,estimate_low_hours,estimate_high_hours,status
 B01,M1,Bootstrap repository / command parsing / version,,"FR-01,FR-18,FR-23,NFR-02,NFR-04,NFR-07","AT-01,AT-04,AT-05,AT-06,AT-07,AT-09,AT-10",3,5,partial_C01_accepted_C02_pending_ratification
 B02,M1,Domain model and invariants / report DTO,B01,"FR-08,FR-14,FR-15,FR-18,FR-19,FR-20,NFR-04,NFR-08","AT-01,AT-02,AT-03,AT-04,AT-05,AT-06,AT-07,AT-09,AT-10",4,6,planned
-B03,M1,"Auth, fixed transport, limits/retry and errors",B01,"FR-02,FR-21,FR-22,NFR-01,NFR-03,NFR-10","AT-01,AT-06,AT-07,AT-08,AT-10",5,8,planned
+B03,M1,"Non-refreshing auth (ADR-020/021), fixed transport, limits/retry and errors",B01,"FR-02,FR-21,FR-22,NFR-01,NFR-03,NFR-10","AT-01,AT-06,AT-07,AT-08,AT-09,AT-10",5,8,planned
 B04,M1,Public check and PR identity / REST pagination,B02;B03,"FR-03,FR-04,NFR-02,NFR-08","AT-01,AT-02,AT-06,AT-07,AT-09,AT-10",4,7,planned
 B05,M1,GraphQL nested pagination / join and recheck,B04,"FR-05,FR-06,FR-07,FR-08","AT-02,AT-05,AT-10",6,10,planned
 B06,M1,Compare and immutable tree/blob acquisition,B03;B04,"FR-09,FR-10,FR-13,FR-19,NFR-05","AT-02,AT-03,AT-04,AT-05,AT-06,AT-10",6,10,planned

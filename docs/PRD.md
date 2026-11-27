@@ -14,6 +14,8 @@ Alpha: explicit public GitHub.com PRs; RIGHT inline original anchor; immutable r
 
 User flow: validate CLI before network -> obtain existing credential without interaction -> verify public visibility and PR identity -> acquire comments/threads including partials -> join by stable identity -> acquire SHA-pinned file/patch evidence -> compute pure structural facts -> head and visibility recheck -> validate report -> render. No hidden fallback to mutable refs, unverified patch, guessed anchor or another repository. Unknown is an explicit outcome, not failure to conceal.
 
+Authentication: use existing trusted gh credentials via non-refreshing fixed command (ADR-020); no automatic login, refresh, persistence, telemetry or scope escalation. Unsupported gh fails closed; a stored token may be stale, so actual server authorization is not implied. Five-second authentication context under responsive-local-OS assumptions (ADR-021); no hard wall-clock guarantee for blocked system calls.
+
 Interface: gh reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved], --help, --version. Exact proposed grammar and C02 behavior: [C02 task](../planning/tasks/C02.md). Default terminal, filter off. Help/version work offline; malformed input exits 2 before auth/network. C02 valid input still exits 1 with inspect not implemented, until wired in later tasks. No PR safety verdict or automatic resolve.
 
 ## 3. Evidence and outputs

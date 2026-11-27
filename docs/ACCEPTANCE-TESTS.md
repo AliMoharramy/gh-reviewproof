@@ -5,7 +5,7 @@
 ## AT-01 — CLI, authentication and entry boundary
 - 01a: --help / --version offline => 0, stdout only, development label; empty/unknown => 2, empty stdout.
 - 01b: exhaustive C02 valid/invalid table; accepted target+options at C02 => inspect stub 1, empty stdout; malformed => 2 before any provider/subprocess. Fuzz target parsing.
-- 01c: fake gh records exactly fixed argv, no shell or stdin; timeout/missing binary/nonzero/empty/multiline/control/oversized output rejected with sanitized diagnostic and no report.
+- 01c: fake gh records exactly five args: auth token --hostname github.com --no-refresh; no shell or stdin; unsupported flag/nonzero/missing binary/timeout/empty/multiline/control/oversized output rejected with sanitized diagnostic and no report. No fallback or retry. Test earlier caller deadline and delayed resolver returning after expiry (no runner); context cancellation and controlled subprocess cleanup per ADR-021. Never use real credentials offline.
 - 01d: visibility private/unknown/denied/malformed => no comments or file requests, no report; valid public fixture proceeds.
 - 01e: failed stdout writer => 1; no panic, sanitized stderr; no claim that already-written bytes can be retracted.
 
@@ -48,9 +48,9 @@
 
 ## AT-07 — Security, transport and resource safety
 - 07a: request log asserts fixed HTTPS api.github.com, TLS, REST GET and fixed GraphQL POST query, version/header contract; reject redirects, arbitrary hosts/paths, invalid pagination/userinfo/encoded separators; no proxy by default or mutation.
-- 07b: canary token absent from stdout/stderr/logs/argv/files and raw errors; fake gh output bounded, reject script substitution (.bat/.cmd on Windows), no extra scopes.
+- 07b: canary token absent from stdout/stderr/logs/argv/files and raw errors; fake gh output bounded during capture (4096 raw bytes); reject script substitution (.bat/.cmd on Windows); no extra scopes, refresh, fallback or persistence; child GH_DEBUG and DEBUG removed, prompts/update notices/telemetry disabled (GH_TELEMETRY=false), conflicting Windows key variants neutralized, parent unchanged.
 - 07c: mock 401/403/404/410/429/5xx, malformed response, unsupported API version; retry only transient reads and explicit rate limits, at most two, respect deadline/reset; no raw errors.
-- 07d: every TDD cap exercised at boundary and over boundary with fake counters/time; oversized response rejected before decode, retained budget enforced, cancellation and overflow safe; no cursor loops/unbounded workers.
+- 07d: every TDD cap exercised at boundary and over boundary with fake counters/time; oversized response rejected before decode, retained budget enforced, cancellation and overflow safe; auth context and 100ms configured WaitDelay tested with controlled subprocess, including descendant-held pipes; no claim blocked OS lookup/start is cancellable; no cursor loops/unbounded workers.
 - 07e: malicious paths/comments/control/bidi/HTML/Markdown/prompt text rendered safely or excluded; JSON escaped, no untrusted execution, canonical links only; privacy change before output => fatal no report.
 - 07f: review STRIDE T01–T12, dependency/CI/fixture inspection; all release blockers remediated and retested; record residual risk and unavailable independent reviewers honestly.
 
@@ -63,7 +63,7 @@
 ## AT-09 — Distribution and maintainability
 - 09a: verified module identity, offline test/vet/race/build/format gates; dependency audit, SHA-pinned actions, read-only PR CI, no PR secrets or untrusted pull_request_target.
 - 09b: clean cross-build five target OS/arch pairs with CGO_ENABLED=0; native smoke where available, record unavailable platforms, no claim cross-build is native execution.
-- 09c: test proposed minimum and current gh versions with actual clean extension install/help/version/inspect, verify asset naming and checksums; no production tag until owner release approval.
+- 09c: verify supported patched gh minimum (feature floor v2.103.0 with --no-refresh) and current gh versions; inspect non-secret help/flag capability and separately authorized native/auth behavior, no refresh or token disclosure; test these versions with actual clean extension install/help/version/inspect, verify asset naming and checksums; no production tag until owner release approval.
 - 09d: docs show limitations, schema version policy, support/security contact, MIT for original material and reviewed upstream licenses; safe release job permissions, clean tag/draft prerelease verification.
 - 09e: publication by owner only; registration handoff separately requires actual product URL, support email and terms review; never imply membership from draft or submission.
 
