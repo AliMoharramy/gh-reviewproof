@@ -1,0 +1,1150 @@
+package github
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
+)
+
+const (
+	testCredentialValue = "synthetic-transport-token-canary"
+	testOwnerSHA        = "0123456789abcdef0123456789abcdef01234567"
+	testHeadSHA         = "89abcdef0123456789abcdef0123456789abcdef"
+)
+
+type transportRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (roundTrip transportRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return roundTrip(request)
+}
+
+type recordedRequest struct {
+	Method string
+	URL    string
+	Header http.Header
+	Body   []byte
+}
+
+func testBudget(t *testing.T) *InvocationBudget {
+	t.Helper()
+	budget, err := NewInvocationBudget(time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("NewInvocationBudget() error = %v", err)
+	}
+	return budget
+}
+
+func testClient(t *testing.T, budget *InvocationBudget, roundTrip transportRoundTripFunc) *Client {
+	t.Helper()
+	client, err := NewClient(Credential{value: testCredentialValue}, "0.1.0-alpha (development)", budget)
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	client.httpClient = &http.Client{
+		Transport: roundTrip,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	client.now = time.Now
+	client.sleep = sleepWithContext
+	client.jitter = func(time.Duration) time.Duration { return 0 }
+	return client
+}
+
+func testTarget(t *testing.T) domain.Target {
+	t.Helper()
+	target, err := domain.NewTarget("Owner", "Repo_Name", 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func successResponse(request *http.Request, body []byte) *http.Response {
+	header := make(http.Header)
+	header.Set("Content-Type", "application/json")
+	return &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        header,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+		Request:       request,
+	}
+}
+
+func recordRequest(request *http.Request) (recordedRequest, error) {
+	var body []byte
+	if request.Body != nil {
+		var err error
+		body, err = io.ReadAll(request.Body)
+		if err != nil {
+			return recordedRequest{}, err
+		}
+	}
+	return recordedRequest{Method: request.Method, URL: request.URL.String(), Header: request.Header.Clone(), Body: body}, nil
+}
+
+func TestApprovedOperationsConstructOnlyFixedReadRoutes(t *testing.T) {
+	target := testTarget(t)
+	path, err := domain.NewRepoPath("dir/has ?%#/雪.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	var got []recordedRequest
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		recorded, err := recordRequest(request)
+		if err != nil {
+			return nil, err
+		}
+		got = append(got, recorded)
+		return successResponse(request, []byte(`{"ok":true}`)), nil
+	})
+
+	operations := []struct {
+		name string
+		call func() (Response, error)
+		want string
+		post bool
+	}{
+		{name: "repository", call: func() (Response, error) { return client.GetRepository(context.Background(), target) }, want: "https://api.github.com/repos/Owner/Repo_Name"},
+		{name: "pull request", call: func() (Response, error) { return client.GetPullRequest(context.Background(), target) }, want: "https://api.github.com/repos/Owner/Repo_Name/pulls/42"},
+		{name: "comments first page", call: func() (Response, error) { return client.GetReviewCommentsPage(context.Background(), target, 1) }, want: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100"},
+		{name: "comments next page", call: func() (Response, error) { return client.GetReviewCommentsPage(context.Background(), target, 2) }, want: "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100"},
+		{name: "comparison", call: func() (Response, error) { return client.GetComparison(context.Background(), target, original, head) }, want: "https://api.github.com/repos/Owner/Repo_Name/compare/" + testOwnerSHA + "..." + testHeadSHA + "?page=1&per_page=1"},
+		{name: "contents", call: func() (Response, error) { return client.GetContents(context.Background(), target, path, original) }, want: "https://api.github.com/repos/Owner/Repo_Name/contents/dir/has%20%3F%25%23/%E9%9B%AA.txt?ref=" + testOwnerSHA},
+		{name: "commit", call: func() (Response, error) { return client.GetCommit(context.Background(), target, original) }, want: "https://api.github.com/repos/Owner/Repo_Name/git/commits/" + testOwnerSHA},
+		{name: "tree", call: func() (Response, error) { return client.GetTree(context.Background(), target, original) }, want: "https://api.github.com/repos/Owner/Repo_Name/git/trees/" + testOwnerSHA},
+		{name: "blob", call: func() (Response, error) { return client.GetBlob(context.Background(), target, original) }, want: "https://api.github.com/repos/Owner/Repo_Name/git/blobs/" + testOwnerSHA},
+		{name: "review threads", post: true, call: func() (Response, error) { return client.ReviewThreads(context.Background(), target, nil) }, want: "https://api.github.com/graphql"},
+		{name: "thread comments", post: true, call: func() (Response, error) {
+			return client.ThreadComments(context.Background(), "opaque-thread-node-id", nil)
+		}, want: "https://api.github.com/graphql"},
+	}
+
+	for index, operation := range operations {
+		t.Run(operation.name, func(t *testing.T) {
+			response, err := operation.call()
+			if err != nil {
+				t.Fatalf("operation error = %v", err)
+			}
+			defer response.Payload.Release()
+			request := got[index]
+			wantMethod := http.MethodGet
+			if operation.post {
+				wantMethod = http.MethodPost
+			}
+			if request.Method != wantMethod || request.URL != operation.want {
+				t.Fatalf("request = %s %s, want %s %s", request.Method, request.URL, wantMethod, operation.want)
+			}
+			if request.Header.Get("Authorization") != "Bearer "+testCredentialValue {
+				t.Fatalf("Authorization header = %q", request.Header.Get("Authorization"))
+			}
+			if request.Header.Get("User-Agent") != "ReviewProof/0.1.0-alpha (development)" {
+				t.Fatalf("User-Agent = %q", request.Header.Get("User-Agent"))
+			}
+			if request.Header.Get("Cookie") != "" {
+				t.Fatalf("unexpected Cookie header %q", request.Header.Get("Cookie"))
+			}
+			if !operation.post {
+				if request.Header.Get("Accept") != "application/vnd.github+json" || request.Header.Get("X-GitHub-Api-Version") != "2026-03-10" {
+					t.Fatalf("REST contract headers missing: %#v", request.Header)
+				}
+				if len(request.Body) != 0 {
+					t.Fatalf("GET body = %q", request.Body)
+				}
+			} else {
+				if request.Header.Get("Content-Type") != "application/json" || request.Header.Get("Accept") != "application/vnd.github+json" {
+					t.Fatalf("GraphQL headers missing: %#v", request.Header)
+				}
+				if request.Header.Get("X-GitHub-Api-Version") != "" {
+					t.Fatalf("GraphQL unexpectedly used the REST API version header")
+				}
+				if bytes.Contains(request.Body, []byte(testCredentialValue)) {
+					t.Fatalf("credential leaked into GraphQL body")
+				}
+				var body struct {
+					Query     string         `json:"query"`
+					Variables map[string]any `json:"variables"`
+				}
+				if err := json.Unmarshal(request.Body, &body); err != nil {
+					t.Fatalf("GraphQL body is not JSON: %v", err)
+				}
+				if !strings.Contains(body.Query, "query ") || strings.Contains(body.Query, "mutation") || !strings.Contains(body.Query, "first: 50") {
+					t.Fatalf("GraphQL query is not one of the bounded source-owned queries: %q", body.Query)
+				}
+			}
+		})
+	}
+	if len(got) != len(operations) {
+		t.Fatalf("requests = %d, want %d", len(got), len(operations))
+	}
+}
+
+func TestGraphQLVariablesRemainDataAndInputIsBounded(t *testing.T) {
+	target := testTarget(t)
+	cursor := "cursor-canary-01"
+	var body []byte
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		body, _ = io.ReadAll(request.Body)
+		return successResponse(request, []byte(`{"data":null,"errors":[{"message":"synthetic error"}]}`)), nil
+	})
+	response, err := client.ReviewThreads(context.Background(), target, &cursor)
+	if err != nil {
+		t.Fatalf("HTTP 200 GraphQL error envelope should be preserved: %v", err)
+	}
+	defer response.Payload.Release()
+	var envelope map[string]any
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	variables := envelope["variables"].(map[string]any)
+	if variables["cursor"] != cursor || variables["owner"] != "Owner" || variables["name"] != "Repo_Name" || variables["number"] != float64(42) {
+		t.Fatalf("typed variables = %#v", variables)
+	}
+	if strings.Contains(string(body), "cursor-canary-01\" )") || strings.Contains(string(body), "mutation") {
+		t.Fatalf("caller data changed the fixed GraphQL document: %s", body)
+	}
+
+	longCursor := strings.Repeat("x", 4097)
+	if _, err := client.ReviewThreads(context.Background(), target, &longCursor); err == nil {
+		t.Fatal("oversized cursor was accepted")
+	}
+	if _, err := client.ThreadComments(context.Background(), "", nil); err == nil {
+		t.Fatal("empty thread ID was accepted")
+	}
+}
+
+func TestInvalidInputsAndUnsafePaginationTargetsDoNotMakeRequests(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	validTarget := testTarget(t)
+	if _, err := client.GetRepository(context.Background(), domain.Target{}); err == nil {
+		t.Fatal("zero target was accepted")
+	}
+	if _, err := client.GetReviewCommentsPage(context.Background(), validTarget, 0); err == nil {
+		t.Fatal("zero comments page was accepted")
+	}
+	if _, err := client.GetComparison(context.Background(), validTarget, domain.SHA{}, domain.SHA{}); err == nil {
+		t.Fatal("zero SHAs were accepted")
+	}
+	if _, err := client.GetContents(context.Background(), validTarget, domain.RepoPath{}, domain.SHA{}); err == nil {
+		t.Fatal("zero path/ref was accepted")
+	}
+	longPath, err := domain.NewRepoPath(strings.Repeat("雪", 6000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetContents(context.Background(), validTarget, longPath, mustSHA(t, testOwnerSHA)); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("unbounded escaped request path error = %v", err)
+	}
+	invalidTargets := []string{
+		"http://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://evil.example/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://api.github.com.evil.example/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://user@api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://api.github.com:443/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2#fragment",
+		"//api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments/%2e%2e?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Other/pulls/42/comments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/43/comments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42%2Fcomments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2&page=3",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=10&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=0",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=1000001",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2&download_url=https://evil.example",
+	}
+	for _, raw := range invalidTargets {
+		if _, err := ValidateNextCommentsPage(validTarget, raw); err == nil {
+			t.Errorf("ValidateNextCommentsPage() accepted %q", raw)
+		}
+	}
+	if attempts != 0 || client.budget.RequestCount() != 0 {
+		t.Fatalf("invalid preflight made requests: attempts=%d budget=%d", attempts, client.budget.RequestCount())
+	}
+	valid, err := ValidateNextCommentsPage(validTarget, "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2")
+	if err != nil || valid.Page() != 2 {
+		t.Fatalf("valid next page = %d, %v", valid.Page(), err)
+	}
+}
+
+func TestCredentialVersionAndTransportErrorsAreSanitized(t *testing.T) {
+	budget := testBudget(t)
+	if _, err := NewClient(Credential{}, "0.1.0-alpha", budget); err == nil {
+		t.Fatal("missing credential was accepted")
+	}
+	if _, err := NewClient(Credential{value: testCredentialValue}, "bad\r\nX-Injected: yes", budget); err == nil {
+		t.Fatal("header-injecting version was accepted")
+	}
+	client := testClient(t, budget, func(*http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New(testCredentialValue + " synthetic network details")}
+	})
+	client.sleep = func(context.Context, time.Duration) error { return nil }
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if err == nil || strings.Contains(err.Error(), testCredentialValue) || strings.Contains(err.Error(), "synthetic network details") {
+		t.Fatalf("network error was not sanitized: %v", err)
+	}
+}
+
+func TestRedirectsAreRejectedWithoutASecondRequest(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		header := make(http.Header)
+		header.Set("Location", "https://api.github.com/repos/Owner/Repo_Name")
+		return &http.Response{StatusCode: http.StatusFound, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+	})
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorUnsafeRedirect) {
+		t.Fatalf("redirect error = %v, want unsafe redirect", err)
+	}
+	if attempts != 1 || client.budget.RequestCount() != 1 {
+		t.Fatalf("redirect generated follow-up traffic: attempts=%d requests=%d", attempts, client.budget.RequestCount())
+	}
+}
+
+func TestErrorResponseBodyIsCanceledBeforeClose(t *testing.T) {
+	var body *closeWaitBody
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		body = &closeWaitBody{ctx: request.Context()}
+		return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: body, Request: request}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := testTarget(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.GetRepository(ctx, target)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !HasErrorClass(err, ErrorPermissionDenied) || !body.closed {
+			t.Fatalf("error=%v body_closed=%t", err, body.closed)
+		}
+	case <-time.After(300 * time.Millisecond):
+		cancel()
+		<-done
+		t.Fatal("error response body Close ran before request cancellation")
+	}
+}
+
+type closeWaitBody struct {
+	ctx    context.Context
+	closed bool
+}
+
+func (*closeWaitBody) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (body *closeWaitBody) Close() error {
+	<-body.ctx.Done()
+	body.closed = true
+	return nil
+}
+
+func TestTransportDeadlineErrorsAreTypedAndNotRetried(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, context.DeadlineExceeded
+	})
+	client.sleep = func(context.Context, time.Duration) error {
+		t.Fatal("deadline failure must not sleep for a retry")
+		return nil
+	}
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorDeadline) || attempts != 1 {
+		t.Fatalf("error=%v attempts=%d", err, attempts)
+	}
+}
+
+func TestPermanentDNSFailureIsNotRetried(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, &net.OpError{
+			Op:  "dial",
+			Net: "tcp",
+			Err: &net.DNSError{Err: "no such host", Name: apiHost, IsNotFound: true},
+		}
+	})
+	client.sleep = func(context.Context, time.Duration) error {
+		t.Fatal("permanent DNS failure must not sleep for a retry")
+		return nil
+	}
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorInvalidResponse) || attempts != 1 {
+		t.Fatalf("error=%v attempts=%d, want a single non-retried permanent DNS failure", err, attempts)
+	}
+}
+
+func TestResponseBodyLimitAndClosure(t *testing.T) {
+	const responseLimit = int64(8 << 20)
+	target := testTarget(t)
+	for _, test := range []struct {
+		name      string
+		size      int
+		length    int64
+		wantError bool
+	}{
+		{name: "exact limit", size: int(responseLimit), length: responseLimit},
+		{name: "one byte over despite short content length", size: int(responseLimit + 1), length: 1, wantError: true},
+		{name: "one byte over chunked", size: int(responseLimit + 1), length: -1, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := &trackingBody{Reader: bytes.NewReader(bytes.Repeat([]byte{'x'}, test.size))}
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: test.length, Request: request}, nil
+			})
+			response, err := client.GetRepository(context.Background(), target)
+			if test.wantError {
+				if !HasErrorClass(err, ErrorResourceLimit) {
+					t.Fatalf("oversized body error = %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("exact limit error = %v", err)
+				}
+				if int64(len(response.Payload.Bytes())) != responseLimit {
+					t.Fatalf("payload length = %d, want %d", len(response.Payload.Bytes()), responseLimit)
+				}
+				response.Payload.Release()
+			}
+			if !body.closed {
+				t.Fatal("response body was not closed")
+			}
+			if test.wantError && client.budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("failed response retained %d bytes", client.budget.RetainedPayloads().Used())
+			}
+		})
+	}
+}
+
+type trackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (body *trackingBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestErrorStatusesAndRetryAccounting(t *testing.T) {
+	target := testTarget(t)
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			var attempts int
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts++
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(testCredentialValue)), Request: request}, nil
+			})
+			_, err := client.GetRepository(context.Background(), target)
+			if attempts != 1 || client.budget.RequestCount() != 1 {
+				t.Fatalf("status %d attempts=%d requests=%d", status, attempts, client.budget.RequestCount())
+			}
+			if strings.Contains(fmt.Sprint(err), testCredentialValue) {
+				t.Fatalf("error response body leaked: %v", err)
+			}
+			want := map[int]ErrorClass{401: ErrorAuthenticationRejected, 403: ErrorPermissionDenied, 404: ErrorNotFoundOrHidden, 410: ErrorNotFoundOrHidden}[status]
+			if !HasErrorClass(err, want) {
+				t.Fatalf("status %d error = %v, want %s", status, err, want)
+			}
+		})
+	}
+
+	var attempts int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts < 3 {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	client.sleep = func(context.Context, time.Duration) error { return nil }
+	response, err := client.GetRepository(context.Background(), target)
+	if err != nil {
+		t.Fatalf("transient 5xx did not recover: %v", err)
+	}
+	response.Payload.Release()
+	if attempts != 3 || client.budget.RequestCount() != 3 || response.Retries != 2 {
+		t.Fatalf("attempts=%d budget=%d retries=%d", attempts, client.budget.RequestCount(), response.Retries)
+	}
+}
+
+func TestFinalizationReservationProtectsCountAndTime(t *testing.T) {
+	target := testTarget(t)
+	var attempts int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	for range 148 {
+		response, err := client.GetRepository(context.Background(), target)
+		if err != nil {
+			t.Fatalf("ordinary request %d: %v", attempts, err)
+		}
+		response.Payload.Release()
+	}
+	if _, err := client.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("ordinary request consumed reserved slot: %v", err)
+	}
+	for _, call := range []func() (Response, error){
+		func() (Response, error) { return client.FinalRepository(context.Background(), target) },
+		func() (Response, error) { return client.FinalPullRequest(context.Background(), target) },
+	} {
+		response, err := call()
+		if err != nil {
+			t.Fatalf("reserved finalization request: %v", err)
+		}
+		response.Payload.Release()
+	}
+	if _, err := client.FinalRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("request 151 was admitted: %v", err)
+	}
+	if attempts != 150 || client.budget.RequestCount() != 150 {
+		t.Fatalf("attempts=%d budget=%d, want 150", attempts, client.budget.RequestCount())
+	}
+
+	clock := time.Now()
+	shortBudget, err := NewInvocationBudget(clock.Add(10 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortBudget.now = func() time.Time { return clock }
+	shortClient := testClient(t, shortBudget, func(request *http.Request) (*http.Response, error) {
+		attempts++
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	if _, err := shortClient.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("ordinary request entered the protected time window: %v", err)
+	}
+	if shortBudget.RequestCount() != 0 {
+		t.Fatalf("request admitted in finalization time window: %d", shortBudget.RequestCount())
+	}
+}
+
+func TestEarlierContextDeadlineAndRestartFitArePreserved(t *testing.T) {
+	start := time.Now()
+	budget, err := NewInvocationBudget(start.Add(50 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.deadline = start.Add(20 * time.Second)
+	budget.now = func() time.Time { return start }
+	if !budget.RestartFits(context.Background(), 10, time.Second) {
+		t.Fatal("restart with room for finalization should fit")
+	}
+	if budget.RestartFits(context.Background(), 149, time.Second) {
+		t.Fatal("restart without two finalization slots should not fit")
+	}
+	if budget.RestartFits(context.Background(), 1, 11*time.Second) {
+		t.Fatal("restart that consumes the time reserve should not fit")
+	}
+
+	var requestDeadline time.Time
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requestDeadline, _ = request.Context().Deadline()
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	callerDeadline := start.Add(12 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), callerDeadline)
+	defer cancel()
+	response, err := client.GetRepository(ctx, testTarget(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Payload.Release()
+	if requestDeadline.After(callerDeadline) {
+		t.Fatalf("request deadline %s extended caller deadline %s", requestDeadline, callerDeadline)
+	}
+}
+
+func TestRetainedPayloadBudgetIsSharedAndReleaseIsIdempotent(t *testing.T) {
+	const total = int64(32 << 20)
+	budget := NewPayloadBudget()
+	lease, err := budget.Reserve(total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if budget.Used() != total {
+		t.Fatalf("used=%d, want %d", budget.Used(), total)
+	}
+	if _, err := budget.Reserve(1); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("one byte over retained limit error = %v", err)
+	}
+	lease.Release()
+	lease.Release()
+	if budget.Used() != 0 {
+		t.Fatalf("double release created/retained capacity: %d", budget.Used())
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var leases []*PayloadLease
+	for range 64 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if next, err := budget.Reserve(1 << 20); err == nil {
+				mu.Lock()
+				leases = append(leases, next)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	mu.Lock()
+	if len(leases) != 32 || budget.Used() != total {
+		t.Fatalf("concurrent reservations=%d used=%d", len(leases), budget.Used())
+	}
+	for _, lease := range leases {
+		lease.Release()
+	}
+	mu.Unlock()
+	if budget.Used() != 0 {
+		t.Fatalf("release left %d bytes reserved", budget.Used())
+	}
+}
+
+func TestConcurrentRequestAdmissionNeverConsumesFinalizationReserve(t *testing.T) {
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	target := testTarget(t)
+	var wg sync.WaitGroup
+	var success int
+	var mu sync.Mutex
+	for range 300 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			response, err := client.GetRepository(context.Background(), target)
+			if err == nil {
+				response.Payload.Release()
+				mu.Lock()
+				success++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if success != 148 || budget.RequestCount() != 148 {
+		t.Fatalf("ordinary concurrent admissions success=%d request_count=%d", success, budget.RequestCount())
+	}
+}
+
+func TestHeaderEnvironmentAndTransportPolicyArePinned(t *testing.T) {
+	transport := newProductionHTTPTransport()
+	if transport.Proxy != nil {
+		t.Fatal("production transport must not use an environment proxy")
+	}
+	if transport.DisableKeepAlives != true || len(transport.TLSNextProto) != 0 {
+		t.Fatal("production transport must prevent connection reuse and automatic replay")
+	}
+	if transport.TLSClientConfig == nil || transport.TLSClientConfig.InsecureSkipVerify {
+		t.Fatal("TLS verification is disabled")
+	}
+	if transport.TLSClientConfig.RootCAs != nil {
+		t.Fatal("production TLS roots must come from the operating system trust store")
+	}
+	if transport.MaxResponseHeaderBytes <= 0 || transport.MaxResponseHeaderBytes > 64<<10 {
+		t.Fatalf("response header limit = %d", transport.MaxResponseHeaderBytes)
+	}
+}
+
+func TestTLSVerificationRejectsUntrustedAndWrongHostCertificates(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		dnsName  string
+		trusted  bool
+		wantPass bool
+	}{
+		{name: "untrusted certificate", dnsName: "api.github.com", trusted: false},
+		{name: "trusted matching test certificate", dnsName: "api.github.com", trusted: true, wantPass: true},
+		{name: "trusted hostname mismatch", dnsName: "wrong.example", trusted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			certificate, roots := selfSignedAPICertificate(t, test.dnsName)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.Host != "api.github.com" {
+					t.Errorf("TLS test request host = %q", request.Host)
+				}
+				writer.Header().Set("Content-Type", "application/json")
+				writer.WriteHeader(http.StatusOK)
+				_, _ = writer.Write([]byte(`{}`))
+			}))
+			server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+			server.StartTLS()
+			t.Cleanup(server.Close)
+
+			transport := newProductionHTTPTransport()
+			localAddress := server.Listener.Addr().String()
+			dialer := &net.Dialer{}
+			transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, localAddress)
+			}
+			if test.trusted {
+				transport.TLSClientConfig.RootCAs = roots
+			}
+			budget := testBudget(t)
+			client := testClient(t, budget, func(*http.Request) (*http.Response, error) {
+				return nil, errors.New("unexpected RoundTripper")
+			})
+			client.httpClient = &http.Client{
+				Transport: transport,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+
+			response, err := client.GetRepository(context.Background(), testTarget(t))
+			if test.wantPass {
+				if err != nil {
+					t.Fatalf("trusted test certificate rejected: %v", err)
+				}
+				response.Payload.Release()
+				return
+			}
+			if !HasErrorClass(err, ErrorTransportSecurity) {
+				t.Fatalf("TLS failure error = %v, want permanent transport security failure", err)
+			}
+			if budget.RequestCount() != 1 {
+				t.Fatalf("permanent TLS failure attempts = %d, want one", budget.RequestCount())
+			}
+		})
+	}
+}
+
+func selfSignedAPICertificate(t *testing.T, dnsName string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: dnsName},
+		DNSNames:              []string{dnsName},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(privateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(parsed)
+	return certificate, roots
+}
+
+func TestUnsupportedContentEncodingIsRejectedAndBodyClosed(t *testing.T) {
+	body := &trackingBody{Reader: strings.NewReader("compressed-canary")}
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("Content-Encoding", "gzip")
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: body, ContentLength: -1, Request: request}, nil
+	})
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorInvalidResponse) || !body.closed {
+		t.Fatalf("unsupported encoding error=%v body_closed=%t", err, body.closed)
+	}
+	if client.budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("unsupported body retained %d bytes", client.budget.RetainedPayloads().Used())
+	}
+}
+
+func TestCancellationDuringBodyReadClosesAndReleasesPayload(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	body := &cancelOnReadBody{cancel: cancel}
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: -1, Request: request}, nil
+	})
+	_, err := client.GetRepository(ctx, testTarget(t))
+	if !HasErrorClass(err, ErrorCanceled) {
+		t.Fatalf("body cancellation error = %v", err)
+	}
+	if !body.closed || client.budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("body_closed=%t retained=%d", body.closed, client.budget.RetainedPayloads().Used())
+	}
+}
+
+func TestErrorResponseCloseCancelsBeforeUnboundedDrain(t *testing.T) {
+	certificate, roots := selfSignedAPICertificate(t, "api.github.com")
+	var bytesWritten atomic.Int64
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusForbidden)
+		flusher, _ := writer.(http.Flusher)
+		chunk := bytes.Repeat([]byte{'x'}, 32<<10)
+		for {
+			if _, err := writer.Write(chunk); err != nil {
+				return
+			}
+			bytesWritten.Add(int64(len(chunk)))
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	transport := newProductionHTTPTransport()
+	transport.TLSClientConfig.RootCAs = roots
+	localAddress := server.Listener.Addr().String()
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, localAddress)
+	}
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("unexpected RoundTripper")
+	})
+	client.httpClient = &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	target := testTarget(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.GetRepository(ctx, target)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !HasErrorClass(err, ErrorPermissionDenied) {
+			t.Fatalf("streaming 403 error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceling the request did not stop response cleanup")
+		}
+		t.Fatalf("error response cleanup waited while draining the upstream body (%d bytes)", bytesWritten.Load())
+	}
+}
+
+type cancelOnReadBody struct {
+	cancel context.CancelFunc
+	closed bool
+}
+
+func (body *cancelOnReadBody) Read([]byte) (int, error) {
+	body.cancel()
+	return 0, context.Canceled
+}
+
+func (body *cancelOnReadBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+func TestHTTPDateRateLimitAndCombinedWaitConstraints(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second)
+	budget, err := NewInvocationBudget(start.Add(55 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.deadline = start.Add(55 * time.Second)
+	budget.now = func() time.Time { return start }
+	var attempts int
+	var slept time.Duration
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			header := make(http.Header)
+			header.Set("Retry-After", start.Add(3*time.Second).Format(http.TimeFormat))
+			header.Set("X-RateLimit-Remaining", "0")
+			header.Set("X-RateLimit-Reset", fmt.Sprint(start.Add(5*time.Second).Unix()))
+			return &http.Response{StatusCode: http.StatusForbidden, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	client.now = func() time.Time { return start }
+	client.sleep = func(_ context.Context, delay time.Duration) error {
+		slept = delay
+		start = start.Add(delay)
+		return nil
+	}
+	response, err := client.GetRepository(context.Background(), testTarget(t))
+	if err != nil {
+		t.Fatalf("explicit rate-limited 403 did not recover: %v", err)
+	}
+	response.Payload.Release()
+	if attempts != 2 || slept < 5*time.Second {
+		t.Fatalf("attempts=%d slept=%s, want two attempts and both server waits", attempts, slept)
+	}
+}
+
+func TestMalformedAndDistantRateHeadersDoNotSleepOrRetry(t *testing.T) {
+	start := time.Now().UTC()
+	for _, test := range []struct {
+		name       string
+		retryAfter string
+		reset      string
+		remaining  string
+	}{
+		{name: "negative delta", retryAfter: "-1"},
+		{name: "overflowing delta", retryAfter: "999999999999999999999999999999"},
+		{name: "malformed date", retryAfter: "tomorrow"},
+		{name: "distant date", retryAfter: start.Add(25 * time.Hour).Format(time.RFC1123)},
+		{name: "overflowing reset", remaining: "0", reset: "999999999999999999999999999999"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts, sleeps int
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts++
+				header := make(http.Header)
+				if test.retryAfter != "" {
+					header.Set("Retry-After", test.retryAfter)
+				}
+				if test.remaining != "" {
+					header.Set("X-RateLimit-Remaining", test.remaining)
+					header.Set("X-RateLimit-Reset", test.reset)
+				}
+				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+			})
+			client.sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+			_, err := client.GetRepository(context.Background(), testTarget(t))
+			if !HasErrorClass(err, ErrorRateLimited) || attempts != 1 || sleeps != 0 {
+				t.Fatalf("error=%v attempts=%d sleeps=%d", err, attempts, sleeps)
+			}
+		})
+	}
+}
+
+func TestSetCookieIsNotPersistedAcrossRequests(t *testing.T) {
+	var requests []recordedRequest
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		recorded, err := recordRequest(request)
+		if err != nil {
+			return nil, err
+		}
+		requests = append(requests, recorded)
+		response := successResponse(request, []byte(`{}`))
+		response.Header.Set("Set-Cookie", "session=synthetic-cookie-canary; Path=/")
+		return response, nil
+	})
+	for range 2 {
+		response, err := client.GetRepository(context.Background(), testTarget(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Payload.Release()
+	}
+	if len(requests) != 2 || requests[0].Header.Get("Cookie") != "" || requests[1].Header.Get("Cookie") != "" {
+		t.Fatalf("cookie state crossed requests: %#v", requests)
+	}
+}
+
+func TestRedactedTransportErrorHasOnlyFixedMetadata(t *testing.T) {
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("token=" + testCredentialValue + " url=https://api.github.com/private?secret=canary")}
+	})
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	var safe *TransportError
+	if !errors.As(err, &safe) {
+		t.Fatalf("error type = %T, want *TransportError", err)
+	}
+	formatted := fmt.Sprintf("%+v %#v", err, client)
+	for _, canary := range []string{testCredentialValue, "private", "secret=canary", "api.github.com"} {
+		if strings.Contains(formatted, canary) {
+			t.Fatalf("sanitized formatting leaked %q: %s", canary, formatted)
+		}
+	}
+	if safe.Operation() != OperationRepository || safe.Class() != ErrorTransientTransport || safe.RetryCount() != 2 {
+		t.Fatalf("safe error metadata = operation %q class %q retries %d", safe.Operation(), safe.Class(), safe.RetryCount())
+	}
+}
+
+func TestPaginationValidatorRejectsAmbiguousEscapedPathsAndQueries(t *testing.T) {
+	target := testTarget(t)
+	bad := []string{
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100", // required value is present but query ordering is harmless
+	}
+	for _, raw := range bad {
+		if _, err := ValidateNextCommentsPage(target, raw); err != nil {
+			t.Fatalf("query ordering should not affect validation: %v", err)
+		}
+	}
+	for _, raw := range []string{
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments/%2fextra?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments/../comments?per_page=100&page=2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2&x=1",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=%2B2",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=999999999999999999999999999999",
+		"https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=" + strings.Repeat("0", 5000) + "2",
+	} {
+		if _, err := ValidateNextCommentsPage(target, raw); err == nil {
+			t.Errorf("accepted ambiguous pagination URL %q", raw)
+		}
+	}
+}
+
+func mustSHA(t *testing.T, value string) domain.SHA {
+	t.Helper()
+	sha, err := domain.ParseSHA(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha
+}
+
+func TestAPIResponseVersionMismatchRequiresExplicitHeader(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		header string
+		want   ErrorClass
+	}{
+		{name: "explicit selected version", header: "2022-11-28", want: ErrorUnsupportedAPIVersion},
+		{name: "missing evidence", header: "", want: ErrorInvalidResponse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				header := make(http.Header)
+				if test.header != "" {
+					header.Set("X-GitHub-Api-Version-Selected", test.header)
+				}
+				return &http.Response{StatusCode: http.StatusBadRequest, Header: header, Body: io.NopCloser(strings.NewReader("unsupported API version token=" + testCredentialValue)), Request: request}, nil
+			})
+			_, err := client.GetRepository(context.Background(), testTarget(t))
+			if !HasErrorClass(err, test.want) {
+				t.Fatalf("error = %v, want class %s", err, test.want)
+			}
+			if strings.Contains(fmt.Sprint(err), testCredentialValue) {
+				t.Fatalf("error leaked response body: %v", err)
+			}
+		})
+	}
+}
+
+func TestRateLimitRetryAfterAndHTTPDateAreHonored(t *testing.T) {
+	start := time.Now()
+	budget := testBudget(t)
+	budget.deadline = start.Add(55 * time.Second)
+	budget.now = func() time.Time { return start }
+	var sleeps []time.Duration
+	var attempts int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			header := make(http.Header)
+			header.Set("Retry-After", "2")
+			header.Set("X-RateLimit-Remaining", "0")
+			header.Set("X-RateLimit-Reset", fmt.Sprint(start.Add(time.Second).Unix()))
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader("private message")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	client.sleep = func(ctx context.Context, delay time.Duration) error {
+		sleeps = append(sleeps, delay)
+		start = start.Add(delay)
+		return ctx.Err()
+	}
+	client.now = func() time.Time { return start }
+	response, err := client.GetRepository(context.Background(), testTarget(t))
+	if err != nil {
+		t.Fatalf("rate limit did not recover: %v", err)
+	}
+	response.Payload.Release()
+	if attempts != 2 || len(sleeps) != 1 || sleeps[0] < 2*time.Second {
+		t.Fatalf("attempts=%d sleeps=%v", attempts, sleeps)
+	}
+}
+
+func TestRetryStopsWhenDelayCannotFitOrContextCancels(t *testing.T) {
+	start := time.Now()
+	budget, err := NewInvocationBudget(start.Add(11 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.deadline = start.Add(11 * time.Second)
+	budget.now = func() time.Time { return start }
+	var attempts int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		attempts++
+		header := make(http.Header)
+		header.Set("Retry-After", "2")
+		return &http.Response{StatusCode: http.StatusTooManyRequests, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+	})
+	client.now = func() time.Time { return start }
+	_, err = client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorRateLimited) || attempts != 1 {
+		t.Fatalf("delay-fit result error=%v attempts=%d", err, attempts)
+	}
+
+	var cancelAttempts int
+	ctx, cancel := context.WithCancel(context.Background())
+	cancelClient := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		cancelAttempts++
+		return &http.Response{StatusCode: http.StatusInternalServerError, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+	})
+	cancelClient.sleep = func(ctx context.Context, _ time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	_, err = cancelClient.GetRepository(ctx, testTarget(t))
+	if !HasErrorClass(err, ErrorCanceled) || cancelAttempts != 1 {
+		t.Fatalf("cancellation result error=%v attempts=%d", err, cancelAttempts)
+	}
+}
