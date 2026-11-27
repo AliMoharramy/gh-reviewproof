@@ -555,6 +555,143 @@ func TestReplyObservationsRemainIndependentFromRangeEvidence(t *testing.T) {
 	}
 }
 
+func TestGlobalMissingAuthorRequiresUnknownAuthorReplyObservations(t *testing.T) {
+	valid := []struct {
+		name string
+		doc  func(*testing.T) map[string]any
+	}{
+		{name: "null reply preserves verified structural evidence", doc: func(t *testing.T) map[string]any {
+			doc := completeDocument(t)
+			global := globalCoverage(doc)
+			global["report_status"] = "partial"
+			appendReason(t, global, "missing_author")
+			recordObject(t, doc)["platform_state"].(map[string]any)["author_reply_observed"] = nil
+			return doc
+		}},
+		{name: "zero selected records", doc: func(t *testing.T) map[string]any {
+			doc := zeroSelectedDocument(t)
+			global := globalCoverage(doc)
+			global["report_status"] = "partial"
+			appendReason(t, global, "missing_author")
+			return doc
+		}},
+	}
+	for _, test := range valid {
+		t.Run(test.name, func(t *testing.T) {
+			assertValidReportDocument(t, test.doc(t))
+		})
+	}
+
+	invalid := []struct {
+		name string
+		doc  func(*testing.T) map[string]any
+	}{
+		{name: "global missing author with known false", doc: func(t *testing.T) map[string]any {
+			doc := completeDocument(t)
+			global := globalCoverage(doc)
+			global["report_status"] = "partial"
+			appendReason(t, global, "missing_author")
+			return doc
+		}},
+		{name: "global missing author with known true", doc: func(t *testing.T) map[string]any {
+			doc := completeDocument(t)
+			global := globalCoverage(doc)
+			global["report_status"] = "partial"
+			appendReason(t, global, "missing_author")
+			recordObject(t, doc)["platform_state"].(map[string]any)["author_reply_observed"] = true
+			return doc
+		}},
+		{name: "one known reply among multiple records", doc: func(t *testing.T) map[string]any {
+			doc := unresolvedDocument(t)
+			global := globalCoverage(doc)
+			appendReason(t, global, "missing_author")
+			recordObject(t, doc)["platform_state"].(map[string]any)["author_reply_observed"] = nil
+			return doc
+		}},
+	}
+	for _, test := range invalid {
+		t.Run(test.name, func(t *testing.T) {
+			assertInvalidReportDocument(t, test.doc(t), "author_reply_observed")
+		})
+	}
+}
+
+func TestFileIdentityPrerequisites(t *testing.T) {
+	valid := []struct {
+		name string
+		doc  func(*testing.T) map[string]any
+	}{
+		{name: "known file change has immutable endpoint identity", doc: knownFileChangedWithoutPatchDocument},
+		{name: "file rename keeps facts with unsupported line anchor", doc: func(t *testing.T) map[string]any {
+			doc := renameDocument(t)
+			anchor := recordObject(t, doc)["anchor"].(map[string]any)
+			anchor["side"] = "LEFT"
+			anchor["start_side"] = "LEFT"
+			anchor["subject"] = "FILE"
+			anchor["start"] = nil
+			anchor["end"] = nil
+			return doc
+		}},
+		{name: "fully unknown structural evidence with missing path", doc: func(t *testing.T) map[string]any {
+			return fullyUnknownEvidenceWithPath(t, nil)
+		}},
+		{name: "fully unknown structural evidence with invalid path", doc: func(t *testing.T) map[string]any {
+			return fullyUnknownEvidenceWithPath(t, "../escape.go")
+		}},
+		{name: "head invalidation retains historical provenance", doc: headInvalidatedDocument},
+	}
+	for _, test := range valid {
+		t.Run(test.name, func(t *testing.T) {
+			assertValidReportDocument(t, test.doc(t))
+		})
+	}
+
+	invalid := []struct {
+		name string
+		doc  func(*testing.T) map[string]any
+		want string
+	}{
+		{name: "rename with missing path", doc: func(t *testing.T) map[string]any {
+			doc := renameDocument(t)
+			recordObject(t, doc)["anchor"].(map[string]any)["path"] = nil
+			return doc
+		}, want: "anchor.path"},
+		{name: "rename with invalid path", doc: func(t *testing.T) map[string]any {
+			doc := renameDocument(t)
+			recordObject(t, doc)["anchor"].(map[string]any)["path"] = "../escape.go"
+			return doc
+		}, want: "anchor.path"},
+		{name: "removal with missing path", doc: func(t *testing.T) map[string]any {
+			doc := removalDocument(t)
+			recordObject(t, doc)["anchor"].(map[string]any)["path"] = nil
+			return doc
+		}, want: "anchor.path"},
+		{name: "removal with invalid path", doc: func(t *testing.T) map[string]any {
+			doc := removalDocument(t)
+			recordObject(t, doc)["anchor"].(map[string]any)["path"] = "../escape.go"
+			return doc
+		}, want: "anchor.path"},
+		{name: "known file change with missing path", doc: func(t *testing.T) map[string]any {
+			return knownFileChangedWithInvalidPath(t, nil)
+		}, want: "anchor.path"},
+		{name: "known file change with invalid path", doc: func(t *testing.T) map[string]any {
+			return knownFileChangedWithInvalidPath(t, "../escape.go")
+		}, want: "anchor.path"},
+		{name: "verified patch with unknown relation and null file change", doc: func(t *testing.T) map[string]any {
+			doc := knownFileChangedWithoutPatchDocument(t)
+			evidence(doc)["file_changed"] = nil
+			evidence(doc)["patch_verification"] = "line_reconstruction_verified"
+			provenance(doc)["relation"] = "unknown"
+			return doc
+		}, want: "provenance.relation"},
+	}
+	for _, test := range invalid {
+		t.Run(test.name, func(t *testing.T) {
+			assertInvalidReportDocument(t, test.doc(t), test.want)
+		})
+	}
+}
+
 func TestVerifiedEvidenceRequiresConsistentImmutableProvenance(t *testing.T) {
 	positive := []struct {
 		name string
@@ -700,6 +837,45 @@ func encodeDocument(t *testing.T, doc map[string]any) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func assertValidReportDocument(t *testing.T, doc map[string]any) {
+	t.Helper()
+	data := encodeDocument(t, doc)
+	if _, err := report.Decode(data); err != nil {
+		t.Fatalf("Decode() rejected valid report: %v", err)
+	}
+	dto := decodeDTOWithoutValidation(t, data)
+	if err := dto.Validate(); err != nil {
+		t.Fatalf("Validate() rejected valid report: %v", err)
+	}
+	if _, err := report.Marshal(dto); err != nil {
+		t.Fatalf("Marshal() rejected valid report: %v", err)
+	}
+}
+
+func assertInvalidReportDocument(t *testing.T, doc map[string]any, wantErrorPath string) {
+	t.Helper()
+	data := encodeDocument(t, doc)
+	if _, err := report.Decode(data); err == nil || !strings.Contains(err.Error(), wantErrorPath) {
+		t.Fatalf("Decode() error = %v, want error containing %q", err, wantErrorPath)
+	}
+	dto := decodeDTOWithoutValidation(t, data)
+	if err := dto.Validate(); err == nil || !strings.Contains(err.Error(), wantErrorPath) {
+		t.Fatalf("Validate() error = %v, want error containing %q", err, wantErrorPath)
+	}
+	if _, err := report.Marshal(dto); err == nil || !strings.Contains(err.Error(), wantErrorPath) {
+		t.Fatalf("Marshal() error = %v, want error containing %q", err, wantErrorPath)
+	}
+}
+
+func decodeDTOWithoutValidation(t *testing.T, data []byte) report.Report {
+	t.Helper()
+	var dto report.Report
+	if err := json.Unmarshal(data, &dto); err != nil {
+		t.Fatalf("json.Unmarshal() failed to decode DTO: %v", err)
+	}
+	return dto
 }
 
 func completeDocument(t *testing.T) map[string]any {
@@ -999,6 +1175,34 @@ func knownFileChangedWithoutPatchDocument(t *testing.T) map[string]any {
 	coverage["reasons"] = []any{"patch_missing"}
 	e := evidence(doc)
 	e["classification"] = "unknown"
+	e["direct_overlap"] = nil
+	e["nearest_changed_old_line_distance"] = nil
+	e["nearest_changed_old_lines"] = nil
+	e["changed_old_ranges"] = nil
+	e["insertion_boundaries"] = nil
+	e["adjacent_insertion"] = nil
+	e["patch_verification"] = "unavailable"
+	return doc
+}
+
+func knownFileChangedWithInvalidPath(t *testing.T, path any) map[string]any {
+	t.Helper()
+	doc := knownFileChangedWithoutPatchDocument(t)
+	recordObject(t, doc)["anchor"].(map[string]any)["path"] = path
+	appendReason(t, recordCoverage(doc), "invalid_response")
+	return doc
+}
+
+func fullyUnknownEvidenceWithPath(t *testing.T, path any) map[string]any {
+	t.Helper()
+	doc := completeDocument(t)
+	globalCoverage(doc)["report_status"] = "partial"
+	recordObject(t, doc)["anchor"].(map[string]any)["path"] = path
+	recordCoverage(doc)["range_evidence"] = "unknown"
+	recordCoverage(doc)["reasons"] = []any{"invalid_response"}
+	e := evidence(doc)
+	e["classification"] = "unknown"
+	e["file_changed"] = nil
 	e["direct_overlap"] = nil
 	e["nearest_changed_old_line_distance"] = nil
 	e["nearest_changed_old_lines"] = nil

@@ -158,6 +158,9 @@ func (report Report) Validate() error {
 		if err := validateRecord(*record, path, report.Repository, report.PullRequest, report.HeadSHA, coverage.HeadConsistency, coverage.UnresolvedFilter); err != nil {
 			return err
 		}
+		if containsReason(coverage.Reasons, ReasonMissingAuthor) && record.PlatformState.AuthorReplyObserved.Known {
+			return invalid(path+".platform_state.author_reply_observed", "must be null when the report-level author is missing")
+		}
 		if record.Provenance.CompareFileListCoverage == ComparePotentiallyTruncated {
 			needsComparisonWarning = true
 		}
@@ -604,13 +607,27 @@ func validateEvidenceProvenance(record Record, path string, headConsistency Head
 		// have been cleared for an inconsistent head.
 		return nil
 	}
-	if record.Evidence.Classification == ClassificationFileRenamed || record.Evidence.Classification == ClassificationFileRemoved {
-		return nil
-	}
 
 	provenance := record.Provenance
 	evidence := record.Evidence
-	needsVerifiedEndpoints := patchVerificationIsVerified(evidence.PatchVerification) ||
+	fileLevelClassification := evidence.Classification == ClassificationFileRenamed || evidence.Classification == ClassificationFileRemoved
+	patchVerified := patchVerificationIsVerified(evidence.PatchVerification)
+	if fileLevelClassification || evidence.FileChanged.Known || patchVerified {
+		if !record.Anchor.Path.Known {
+			return invalid(path+".anchor.path", "verified file assertions require a known repository-relative path")
+		}
+		if _, err := domain.NewRepoPath(record.Anchor.Path.Value); err != nil {
+			return invalid(path+".anchor.path", "verified file assertions require a valid repository-relative path")
+		}
+	}
+	if patchVerified && !oneOf(provenance.Relation, RelationAncestor, RelationIdentical) {
+		return invalid(path+".provenance.relation", "verified patch evidence requires a known endpoint relation")
+	}
+	if fileLevelClassification {
+		return nil
+	}
+
+	needsVerifiedEndpoints := patchVerified ||
 		evidence.Classification == ClassificationUnknown && evidence.FileChanged.Known
 	if !needsVerifiedEndpoints {
 		return nil
