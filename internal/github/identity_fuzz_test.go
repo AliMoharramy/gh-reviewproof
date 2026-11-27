@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -14,6 +15,9 @@ func FuzzDecodeRepositoryMetadata(f *testing.F) {
 	for _, seed := range []string{
 		identityTestRepositoryBody,
 		`{"full_name":"Owner/Repo_Name","private":false}`,
+		`{"full_name":"Owner/Repo_Name","private":true}`,
+		`{"full_name":"Owner/Repo_Name","private":null}`,
+		`{"full_name":"Owner/Repo_Name"}`,
 		`{"full_name":"Owner/Repo_Name","visibility":"public"}`,
 		`{"full_name":"Owner/Repo_Name","private":false,"visibility":"private"}`,
 		`{"full_name":"Owner/Repo_Name","private":false,"private":true}`,
@@ -51,8 +55,11 @@ func FuzzDecodePRResponse(f *testing.F) {
 	for _, seed := range []string{
 		identityTestPRBody,
 		`{"number":42,"state":"open","merged":true}`,
+		`{"number":42,"state":"open"}`,
+		`{"number":42,"state":"open","merged":null}`,
 		`{"number":42,"state":"closed","merged":true,"base":{"repo":{"full_name":"Other/Repo_Name"}},"head":{"sha":"short"}}`,
 		`{"number":42,"state":"closed","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"closed","merged":true,"base":{"repo":{"full_name":"Owner/Repo_Name","private":false}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","ſtate":"closed","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"ſtate":"closed","state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef","\u017fha":"short"}}`,
@@ -60,6 +67,13 @@ func FuzzDecodePRResponse(f *testing.F) {
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":true}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","visibility":"internal"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":null}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":false,"private":false}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":false,"private":true}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","visibility":"public","visibility":"public"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","PRIVATE":false}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":false,"viſibility":"public"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":false,"visibility":"public","visi\u0062ility":"private"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
+		`{"number":42,"NUMBER":41,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","PRIVATE":false}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name","private":true,"visibility":"public"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef"}}`,
 		`{"number":42,"state":"open","merged":false,"base":{"repo":{"full_name":"Owner/Repo_Name"}},"head":{"sha":"89abcdef0123456789abcdef0123456789abcdef","repo":{"full_name":"Other/Fork"}},"html_url":"https://untrusted.example/path"}`,
 		`a`,
@@ -94,6 +108,30 @@ func TestIdentityDecoderShortMalformedInputUsesFixedClassification(t *testing.T)
 	kind, ok := ports.FailureKindOf(err)
 	if !ok || kind != ports.FailureInvalidResponse || err.Error() != "upstream response is invalid" {
 		t.Fatal("short malformed input did not produce the fixed invalid-response classification")
+	}
+}
+
+func TestStructuredJSONBoolOracleDistinguishesFalseFromNull(t *testing.T) {
+	tests := []struct {
+		name  string
+		raw   json.RawMessage
+		value bool
+		valid bool
+	}{
+		{name: "explicit false", raw: json.RawMessage(`false`), value: false, valid: true},
+		{name: "explicit true", raw: json.RawMessage(" \n true\t"), value: true, valid: true},
+		{name: "null", raw: json.RawMessage(`null`)},
+		{name: "missing", raw: nil},
+		{name: "string false", raw: json.RawMessage(`"false"`)},
+		{name: "non-JSON surrounding whitespace", raw: json.RawMessage("\u00a0false\u00a0")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			value, valid := explicitStructuredJSONBool(test.raw)
+			if value != test.value || valid != test.valid {
+				t.Fatal("independent boolean oracle did not match the explicit JSON token")
+			}
+		})
 	}
 }
 
@@ -148,8 +186,8 @@ func assertRepositoryOutputMatchesStructuredInput(t *testing.T, data []byte, req
 	t.Helper()
 	fields := decodeStructuredObject(t, data)
 	privateRaw, present := fields["private"]
-	var private bool
-	if !present || json.Unmarshal(privateRaw, &private) != nil || private {
+	private, valid := explicitStructuredJSONBool(privateRaw)
+	if !present || !valid || private {
 		t.Fatal("repository decoder succeeded without explicit private=false")
 	}
 	if visibilityRaw, present := fields["visibility"]; present {
@@ -179,8 +217,9 @@ func assertPRObservationMatchesStructuredInput(t *testing.T, data []byte, reques
 		t.Fatal("PR decoder succeeded with a number different from the requested PR")
 	}
 	var state string
-	var merged bool
-	if json.Unmarshal(fields["state"], &state) != nil || json.Unmarshal(fields["merged"], &merged) != nil {
+	mergedRaw, mergedPresent := fields["merged"]
+	merged, mergedValid := explicitStructuredJSONBool(mergedRaw)
+	if json.Unmarshal(fields["state"], &state) != nil || !mergedPresent || !mergedValid {
 		t.Fatal("PR decoder succeeded without explicit state and merged observations")
 	}
 	var expectedState ports.PRState
@@ -197,8 +236,8 @@ func assertPRObservationMatchesStructuredInput(t *testing.T, data []byte, reques
 	base := decodeStructuredObject(t, fields["base"])
 	repository := decodeStructuredObject(t, base["repo"])
 	if privateRaw, present := repository["private"]; present {
-		var private bool
-		if json.Unmarshal(privateRaw, &private) != nil || private {
+		private, valid := explicitStructuredJSONBool(privateRaw)
+		if !valid || private {
 			t.Fatal("PR decoder succeeded with a malformed or nonpublic base privacy observation")
 		}
 	}
@@ -229,6 +268,17 @@ func assertPRObservationMatchesStructuredInput(t *testing.T, data []byte, reques
 	}
 	if !observation.Valid() {
 		t.Fatal("PR decoder returned an invalid observation")
+	}
+}
+
+func explicitStructuredJSONBool(raw json.RawMessage) (bool, bool) {
+	switch string(bytes.Trim(raw, " \t\r\n")) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
 	}
 }
 

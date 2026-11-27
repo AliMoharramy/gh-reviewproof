@@ -26,7 +26,16 @@ const (
 	identityJSONObjectOwner
 	identityJSONObjectPullRequest
 	identityJSONObjectPullRequestBase
+	identityJSONObjectBaseRepository
 	identityJSONObjectPullRequestHead
+)
+
+type identityJSONIssue uint8
+
+const (
+	identityJSONValid identityJSONIssue = iota
+	identityJSONInvalid
+	identityJSONAmbiguousBasePrivacy
 )
 
 type identityJSONField struct {
@@ -46,7 +55,7 @@ var (
 		{name: "head", child: identityJSONObjectPullRequestHead},
 		{name: "user", child: identityJSONObjectOwner},
 	}
-	identityPullRequestBaseJSONFields = [...]identityJSONField{{name: "repo", child: identityJSONObjectRepository}}
+	identityPullRequestBaseJSONFields = [...]identityJSONField{{name: "repo", child: identityJSONObjectBaseRepository}}
 	identityPullRequestHeadJSONFields = [...]identityJSONField{{name: "sha"}}
 )
 
@@ -83,7 +92,7 @@ func decodeRepositoryMetadata(data []byte, requested domain.Target) (ports.Publi
 	if !requested.Valid() {
 		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
-	if !validIdentityJSON(data, identityJSONObjectRepository) {
+	if validIdentityJSON(data, identityJSONObjectRepository) != identityJSONValid {
 		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
 	}
 	var response repositoryResponse
@@ -196,16 +205,26 @@ func validateObservedRepositoryPrivacy(privateRaw, visibilityRaw json.RawMessage
 	}
 }
 
+// decodePRResponse gives structurally available base privacy observations
+// precedence over unrelated PR identity checks. Malformed JSON is not salvaged;
+// ambiguity in the consumed base privacy fields is classified as unknown.
 func decodePRResponse(data []byte, expected domain.Target, observe func() time.Time) (ports.PRObservation, error) {
 	if !expected.Valid() {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
-	if !validIdentityJSON(data, identityJSONObjectPullRequest) {
+	jsonIssue := validIdentityJSON(data, identityJSONObjectPullRequest)
+	if jsonIssue == identityJSONInvalid {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
 	}
 	var response pullRequestResponse
 	if json.Unmarshal(data, &response) != nil {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
+	}
+	if jsonIssue == identityJSONAmbiguousBasePrivacy {
+		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureUnknownVisibility)
+	}
+	if err := validatePRBasePrivacy(response.Base); err != nil {
+		return ports.PRObservation{}, err
 	}
 
 	number, present, valid := parseJSONPositiveInt32(response.Number)
@@ -245,6 +264,21 @@ func decodePRResponse(data []byte, expected domain.Target, observe func() time.T
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureSource)
 	}
 	return observation, nil
+}
+
+func validatePRBasePrivacy(raw json.RawMessage) error {
+	if !isJSONObject(raw) {
+		return nil
+	}
+	var base pullRequestBaseResponse
+	if json.Unmarshal(raw, &base) != nil || !isJSONObject(base.Repo) {
+		return nil
+	}
+	var repository repositoryResponse
+	if json.Unmarshal(base.Repo, &repository) != nil {
+		return nil
+	}
+	return validateObservedRepositoryPrivacy(repository.Private, repository.Visibility, false)
 }
 
 func decodePRBaseRepository(raw json.RawMessage, expected domain.Target) (domain.Target, error) {
@@ -375,27 +409,28 @@ func isJSONObject(data []byte) bool {
 // validIdentityJSON checks one bounded object, rejects ambiguous duplicates
 // of consumed fields after JSON escape decoding, and caps nesting and token
 // work before DTO decoding.
-func validIdentityJSON(data []byte, rootKind identityJSONObjectKind) bool {
+func validIdentityJSON(data []byte, rootKind identityJSONObjectKind) identityJSONIssue {
 	if len(data) == 0 || !utf8.Valid(data) || !isJSONObject(data) {
-		return false
+		return identityJSONInvalid
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	tokenCount := 0
 	token, err := nextJSONToken(decoder, &tokenCount)
 	if err != nil || token != json.Delim('{') {
-		return false
+		return identityJSONInvalid
 	}
-	if !scanIdentityObject(decoder, 1, &tokenCount, rootKind) {
-		return false
+	var issue identityJSONIssue
+	if !scanIdentityObject(decoder, 1, &tokenCount, rootKind, &issue) {
+		return identityJSONInvalid
 	}
 	if _, err := decoder.Token(); err != io.EOF {
-		return false
+		return identityJSONInvalid
 	}
-	return true
+	return issue
 }
 
-func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int, objectKind identityJSONObjectKind) bool {
+func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int, objectKind identityJSONObjectKind, issue *identityJSONIssue) bool {
 	if depth > maxIdentityJSONDepth {
 		return false
 	}
@@ -415,17 +450,18 @@ func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int, objec
 			// case folding. Require the exact canonical spelling in consumed
 			// objects so an alias cannot overwrite a DTO field. Unrelated objects
 			// remain forward-compatible and are still bounded while scanning.
-			if key != field.name {
-				return false
-			}
 			bit := uint64(1) << index
-			if seen&bit != 0 {
-				return false
+			if key != field.name || seen&bit != 0 {
+				detected := identityJSONInvalid
+				if objectKind == identityJSONObjectBaseRepository && (field.name == "private" || field.name == "visibility") {
+					detected = identityJSONAmbiguousBasePrivacy
+				}
+				recordIdentityJSONIssue(issue, detected)
 			}
 			seen |= bit
 			childKind = field.child
 		}
-		if !scanIdentityValue(decoder, depth, tokenCount, childKind) {
+		if !scanIdentityValue(decoder, depth, tokenCount, childKind, issue) {
 			return false
 		}
 	}
@@ -433,12 +469,12 @@ func scanIdentityObject(decoder *json.Decoder, depth int, tokenCount *int, objec
 	return err == nil && closing == json.Delim('}')
 }
 
-func scanIdentityArray(decoder *json.Decoder, depth int, tokenCount *int) bool {
+func scanIdentityArray(decoder *json.Decoder, depth int, tokenCount *int, issue *identityJSONIssue) bool {
 	if depth > maxIdentityJSONDepth {
 		return false
 	}
 	for decoder.More() {
-		if !scanIdentityValue(decoder, depth, tokenCount, identityJSONObjectUnknown) {
+		if !scanIdentityValue(decoder, depth, tokenCount, identityJSONObjectUnknown, issue) {
 			return false
 		}
 	}
@@ -446,7 +482,7 @@ func scanIdentityArray(decoder *json.Decoder, depth int, tokenCount *int) bool {
 	return err == nil && closing == json.Delim(']')
 }
 
-func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int, childKind identityJSONObjectKind) bool {
+func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int, childKind identityJSONObjectKind, issue *identityJSONIssue) bool {
 	token, err := nextJSONToken(decoder, tokenCount)
 	if err != nil {
 		return false
@@ -457,11 +493,21 @@ func scanIdentityValue(decoder *json.Decoder, parentDepth int, tokenCount *int, 
 	}
 	switch delimiter {
 	case '{':
-		return scanIdentityObject(decoder, parentDepth+1, tokenCount, childKind)
+		return scanIdentityObject(decoder, parentDepth+1, tokenCount, childKind, issue)
 	case '[':
-		return scanIdentityArray(decoder, parentDepth+1, tokenCount)
+		return scanIdentityArray(decoder, parentDepth+1, tokenCount, issue)
 	default:
 		return false
+	}
+}
+
+func recordIdentityJSONIssue(current *identityJSONIssue, detected identityJSONIssue) {
+	// Syntactically invalid or unbounded JSON is rejected by the scanner before
+	// this result is returned. Within a valid bounded document, an ambiguous
+	// privacy observation stays fatal even if another consumed identity key is
+	// also aliased or duplicated.
+	if detected == identityJSONAmbiguousBasePrivacy || *current == identityJSONValid {
+		*current = detected
 	}
 }
 
@@ -493,6 +539,8 @@ func identityJSONFields(objectKind identityJSONObjectKind) []identityJSONField {
 		return identityPullRequestJSONFields[:]
 	case identityJSONObjectPullRequestBase:
 		return identityPullRequestBaseJSONFields[:]
+	case identityJSONObjectBaseRepository:
+		return identityRepositoryJSONFields[:]
 	case identityJSONObjectPullRequestHead:
 		return identityPullRequestHeadJSONFields[:]
 	default:
