@@ -2,6 +2,8 @@ package github
 
 import (
 	"net/http"
+	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -25,8 +27,15 @@ func FuzzValidateNextCommentsPage(f *testing.F) {
 			t.Fatalf("accepted out-of-range page %d", page.Page())
 		}
 		route, err := commentsRoute(target, page.Page())
-		if err != nil || route.method != http.MethodGet || route.url.Scheme != "https" || route.url.Host != "api.github.com" {
+		if err != nil || route.operation != OperationReviewComments || route.graphql || route.method != http.MethodGet ||
+			route.body != nil || !validateRequestSpec(route) || route.url.Scheme != "https" || route.url.Host != "api.github.com" ||
+			route.url.Path != "/repos/Owner/Repo_Name/pulls/42/comments" {
 			t.Fatalf("accepted page reconstructed an unsafe route: route=%#v err=%v", route, err)
+		}
+		query, err := url.ParseQuery(route.url.RawQuery)
+		if err != nil || len(query) != 2 || len(query["per_page"]) != 1 || query.Get("per_page") != "100" ||
+			len(query["page"]) != 1 || query.Get("page") != strconv.Itoa(page.Page()) {
+			t.Fatalf("accepted page reconstructed unexpected query %q: %v", route.url.RawQuery, err)
 		}
 	})
 }

@@ -20,6 +20,7 @@ const (
 	OperationReviewThreads  Operation = "review_threads"
 	OperationThreadComments Operation = "thread_comments"
 	OperationBudget         Operation = "invocation_budget"
+	OperationUnknown        Operation = "unknown"
 )
 
 // ErrorClass is a stable, sanitized internal transport failure category.
@@ -100,6 +101,13 @@ func (err *TransportError) RetryCount() int {
 }
 
 func transportError(class ErrorClass, operation Operation, status, retries int) *TransportError {
+	if !validErrorClass(class) {
+		class = ErrorInvalidResponse
+	}
+	operation = safeOperation(operation)
+	if status < 100 || status > 599 {
+		status = 0
+	}
 	if retries < 0 {
 		retries = 0
 	}
@@ -107,6 +115,45 @@ func transportError(class ErrorClass, operation Operation, status, retries int) 
 		retries = 2
 	}
 	return &TransportError{class: class, operation: operation, status: status, retries: retries}
+}
+
+func safeOperation(operation Operation) Operation {
+	if operation == OperationBudget || validOperation(operation) {
+		return operation
+	}
+	return OperationUnknown
+}
+
+func validErrorClass(class ErrorClass) bool {
+	switch class {
+	case ErrorInvalidInput, ErrorAuthenticationMissing, ErrorAuthenticationRejected, ErrorPermissionDenied,
+		ErrorNotFoundOrHidden, ErrorRateLimited, ErrorTransientTransport, ErrorUnsupportedAPIVersion,
+		ErrorInvalidResponse, ErrorResourceLimit, ErrorCanceled, ErrorDeadline, ErrorUnsafeDestination,
+		ErrorUnsafeRedirect, ErrorTransportSecurity:
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeDiagnostic(diagnostic RequestDiagnostic) RequestDiagnostic {
+	diagnostic.Operation = safeOperation(diagnostic.Operation)
+	if diagnostic.ErrorClass != "" && !validErrorClass(diagnostic.ErrorClass) {
+		diagnostic.ErrorClass = ErrorInvalidResponse
+	}
+	if diagnostic.StatusCode < 100 || diagnostic.StatusCode > 599 {
+		diagnostic.StatusCode = 0
+	}
+	if diagnostic.Retries < 0 {
+		diagnostic.Retries = 0
+	}
+	if diagnostic.Retries > 2 {
+		diagnostic.Retries = 2
+	}
+	if diagnostic.Latency < 0 {
+		diagnostic.Latency = 0
+	}
+	return diagnostic
 }
 
 // HasErrorClass reports whether err is a sanitized transport error of class.

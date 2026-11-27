@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,8 @@ const (
 	maxResponseHeaderBytes  = int64(64 << 10)
 	maxCredentialBytes      = 4096
 	readChunkBytes          = 32 << 10
+	maxCommentsLinkValues   = 16
+	maxCommentsLinkBytes    = 4 << 10
 )
 
 // Client is a fixed-destination GitHub transport. Its public methods expose
@@ -78,12 +81,18 @@ type Response struct {
 	Payload    *Payload
 }
 
-// Payload owns a response byte slice and its retained-budget lease.
-type Payload struct {
-	mu       sync.RWMutex
-	data     []byte
-	lease    *PayloadLease
-	released bool
+// Payload is a copy-safe handle to one shared response ownership lifecycle.
+// Its owned body capacity and comments Link metadata are covered by its lease.
+type Payload struct{ state *payloadState }
+
+type payloadState struct {
+	mu        sync.RWMutex
+	data      []byte
+	linkData  []byte
+	linkCount int
+	linkState string
+	lease     *PayloadLease
+	released  bool
 }
 
 // Bytes returns the payload while the caller owns it. Do not use the returned
@@ -92,9 +101,12 @@ func (payload *Payload) Bytes() []byte {
 	if payload == nil {
 		return nil
 	}
-	payload.mu.RLock()
-	defer payload.mu.RUnlock()
-	return payload.data
+	if payload.state == nil {
+		return nil
+	}
+	payload.state.mu.RLock()
+	defer payload.state.mu.RUnlock()
+	return payload.state.data
 }
 
 // Release clears the owned response bytes and returns their shared budget.
@@ -102,19 +114,104 @@ func (payload *Payload) Release() {
 	if payload == nil {
 		return
 	}
-	payload.mu.Lock()
-	defer payload.mu.Unlock()
-	if payload.released {
+	if payload.state == nil {
 		return
 	}
-	for index := range payload.data {
-		payload.data[index] = 0
+	state := payload.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.released {
+		return
 	}
-	payload.data = nil
-	if payload.lease != nil {
-		payload.lease.Release()
+	for index := range state.data {
+		state.data[index] = 0
 	}
-	payload.released = true
+	for index := range state.linkData {
+		state.linkData[index] = 0
+	}
+	state.data = nil
+	state.linkData = nil
+	state.linkCount = 0
+	state.linkState = "released"
+	if state.lease != nil {
+		state.lease.Release()
+	}
+	state.released = true
+}
+
+// CommentsLinkMetadata returns the bounded Link observation retained for a
+// comments response. Values are borrowed until the payload is released.
+func (response Response) CommentsLinkMetadata() CommentsLinkMetadata {
+	if response.Operation != OperationReviewComments || response.Payload == nil || response.Payload.state == nil {
+		return CommentsLinkMetadata{state: nil}
+	}
+	return CommentsLinkMetadata{state: response.Payload.state}
+}
+
+// CommentsLinkMetadata exposes only bounded pagination metadata for C08. It
+// never follows links and its formatting never includes upstream values.
+type CommentsLinkMetadata struct{ state *payloadState }
+
+func (metadata CommentsLinkMetadata) State() string {
+	if metadata.state == nil {
+		return "not_applicable"
+	}
+	metadata.state.mu.RLock()
+	defer metadata.state.mu.RUnlock()
+	if metadata.state.released {
+		return "released"
+	}
+	return metadata.state.linkState
+}
+
+func (metadata CommentsLinkMetadata) Count() int {
+	if metadata.state == nil {
+		return 0
+	}
+	metadata.state.mu.RLock()
+	defer metadata.state.mu.RUnlock()
+	if metadata.state.released || metadata.state.linkState != "available" {
+		return 0
+	}
+	return metadata.state.linkCount
+}
+
+// Value returns a borrowed Link field value. The slice must not be used after
+// the associated payload is released, and release must not race with reads.
+func (metadata CommentsLinkMetadata) Value(index int) ([]byte, bool) {
+	if metadata.state == nil {
+		return nil, false
+	}
+	state := metadata.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.released || state.linkState != "available" || index < 0 || index >= state.linkCount {
+		return nil, false
+	}
+	offset := 0
+	for current := 0; current <= index; current++ {
+		if offset+4 > len(state.linkData) {
+			return nil, false
+		}
+		length := int(binary.BigEndian.Uint32(state.linkData[offset : offset+4]))
+		offset += 4
+		if length < 0 || length > len(state.linkData)-offset {
+			return nil, false
+		}
+		if current == index {
+			return state.linkData[offset : offset+length], true
+		}
+		offset += length
+	}
+	return nil, false
+}
+
+func (CommentsLinkMetadata) String() string { return "CommentsLinkMetadata(<bounded metadata>)" }
+
+func (metadata CommentsLinkMetadata) GoString() string { return metadata.String() }
+
+func (metadata CommentsLinkMetadata) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, metadata.String())
 }
 
 func (payload *Payload) String() string {
@@ -244,9 +341,7 @@ func (client *Client) ThreadComments(ctx context.Context, threadID string, curso
 }
 
 func (client *Client) execute(ctx context.Context, spec requestSpec, finalization bool) (Response, error) {
-	if client == nil || ctx == nil || client.budget == nil || client.httpClient == nil || !validOperation(spec.operation) ||
-		spec.url == nil || spec.url.Scheme != apiScheme || spec.url.Host != apiHost || (spec.method != http.MethodGet && !spec.graphql) ||
-		(spec.graphql && (spec.method != http.MethodPost || spec.url.Path != "/graphql" || len(spec.body) == 0 || len(spec.body) > maxGraphQLRequestBytes)) {
+	if client == nil || ctx == nil || client.budget == nil || client.httpClient == nil || !validateRequestSpec(spec) {
 		return Response{}, transportError(ErrorUnsafeDestination, spec.operation, 0, 0)
 	}
 	if class := contextErrorClass(ctx.Err()); class != "" {
@@ -256,13 +351,6 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 	if !validCredential(token) {
 		return Response{}, transportError(ErrorAuthenticationMissing, spec.operation, 0, 0)
 	}
-	if spec.graphql && spec.operation != OperationReviewThreads && spec.operation != OperationThreadComments {
-		return Response{}, transportError(ErrorUnsafeDestination, spec.operation, 0, 0)
-	}
-	if !spec.graphql && spec.method != http.MethodGet {
-		return Response{}, transportError(ErrorUnsafeDestination, spec.operation, 0, 0)
-	}
-
 	for retries := 0; retries <= 2; retries++ {
 		request, err := newRequest(ctx, spec, client.version, token)
 		if err != nil {
@@ -277,16 +365,16 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 		if class := contextErrorClass(admission.ctx.Err()); class != "" {
 			latency := elapsed(started, client.currentTime())
 			client.budget.record(RequestDiagnostic{Operation: spec.operation, Retries: retries, Latency: latency, ErrorClass: class})
-			admission.cancel()
+			admission.release()
 			return Response{}, transportError(class, spec.operation, 0, retries)
 		}
 		response, exchangeErr := client.httpClient.Do(request)
 		if exchangeErr != nil {
 			class := classifyNetworkError(exchangeErr, admission.ctx)
-			cancelAndCloseResponse(admission.cancel, response)
+			cancelAndCloseResponse(admission.release, response)
 			latency := elapsed(started, client.currentTime())
 			client.budget.record(RequestDiagnostic{Operation: spec.operation, Retries: retries, Latency: latency, ErrorClass: class})
-			if class == ErrorTransientTransport && retries < 2 {
+			if class == ErrorTransientTransport && retries < 2 && !finalization {
 				if shouldRetry, waitErr := client.waitBeforeRetry(ctx, spec, finalization, retries, nil, 0); shouldRetry {
 					continue
 				} else if waitErr != nil {
@@ -295,18 +383,28 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 			}
 			return Response{}, transportError(class, spec.operation, 0, retries)
 		}
+		if class := contextErrorClass(admission.ctx.Err()); class != "" {
+			status := 0
+			if response != nil {
+				status = response.StatusCode
+			}
+			cancelAndCloseResponse(admission.release, response)
+			latency := elapsed(started, client.currentTime())
+			client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, ErrorClass: class})
+			return Response{}, transportError(class, spec.operation, status, retries)
+		}
 
 		if response == nil {
 			latency := elapsed(started, client.currentTime())
 			client.budget.record(RequestDiagnostic{Operation: spec.operation, Retries: retries, Latency: latency, ErrorClass: ErrorInvalidResponse})
-			admission.cancel()
+			admission.release()
 			return Response{}, transportError(ErrorInvalidResponse, spec.operation, 0, retries)
 		}
 		status := response.StatusCode
 		if !spec.graphql {
 			selectedVersion := response.Header.Get("X-GitHub-Api-Version-Selected")
 			if selectedVersion != "" && selectedVersion != restAPIVersion {
-				cancelAndCloseResponse(admission.cancel, response)
+				cancelAndCloseResponse(admission.release, response)
 				latency := elapsed(started, client.currentTime())
 				client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, ErrorClass: ErrorUnsupportedAPIVersion})
 				return Response{}, transportError(ErrorUnsupportedAPIVersion, spec.operation, status, retries)
@@ -314,10 +412,10 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 		}
 		if status < http.StatusOK || status >= http.StatusMultipleChoices {
 			class, retryable, rateLimited := classifyStatus(response)
-			cancelAndCloseResponse(admission.cancel, response)
+			cancelAndCloseResponse(admission.release, response)
 			latency := elapsed(started, client.currentTime())
 			client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, ErrorClass: class})
-			if retryable && retries < 2 {
+			if retryable && retries < 2 && !finalization {
 				if shouldRetry, waitErr := client.waitBeforeRetry(ctx, spec, finalization, retries, response.Header, status); shouldRetry {
 					continue
 				} else if waitErr != nil {
@@ -330,12 +428,12 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 			return Response{}, transportError(class, spec.operation, status, retries)
 		}
 
-		payload, payloadClass := readBoundedPayload(response, client.budget.RetainedPayloads(), admission.ctx, admission.cancel)
+		payload, payloadClass := readBoundedPayload(response, client.budget.RetainedPayloads(), admission.ctx, admission.release)
 		latency := elapsed(started, client.currentTime())
 		if payloadClass != "" {
 			client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, ErrorClass: payloadClass})
-			admission.cancel()
-			if payloadClass == ErrorTransientTransport && retries < 2 {
+			admission.release()
+			if payloadClass == ErrorTransientTransport && retries < 2 && !finalization {
 				if shouldRetry, waitErr := client.waitBeforeRetry(ctx, spec, finalization, retries, nil, 0); shouldRetry {
 					continue
 				} else if waitErr != nil {
@@ -344,8 +442,14 @@ func (client *Client) execute(ctx context.Context, spec requestSpec, finalizatio
 			}
 			return Response{}, transportError(payloadClass, spec.operation, status, retries)
 		}
+		if class := retainCommentsLinkMetadata(spec.operation, response.Header, payload); class != "" {
+			payload.Release()
+			client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, ErrorClass: class})
+			admission.release()
+			return Response{}, transportError(class, spec.operation, status, retries)
+		}
 		client.budget.record(RequestDiagnostic{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency})
-		admission.cancel()
+		admission.release()
 		return Response{Operation: spec.operation, StatusCode: status, Retries: retries, Latency: latency, Payload: payload}, nil
 	}
 	return Response{}, transportError(ErrorTransientTransport, spec.operation, 0, 2)
@@ -400,7 +504,17 @@ func readBoundedPayload(response *http.Response, retained *PayloadBudget, ctx co
 	if err != nil {
 		return nil, ErrorResourceLimit
 	}
-	buffer := make([]byte, 0)
+	var buffer []byte
+	if response.ContentLength > 0 {
+		initialCapacity := int(response.ContentLength)
+		if err := lease.Grow(int64(initialCapacity)); err != nil {
+			lease.Release()
+			return nil, ErrorResourceLimit
+		}
+		buffer = make([]byte, 0, initialCapacity)
+	}
+	// The fixed 32 KiB scratch area is transient reader workspace. It is not
+	// retained payload ownership and this budget does not claim a process RSS cap.
 	scratch := make([]byte, readChunkBytes)
 	for {
 		if class := contextErrorClass(ctx.Err()); class != "" {
@@ -417,9 +531,26 @@ func readBoundedPayload(response *http.Response, retained *PayloadBudget, ctx co
 				lease.Release()
 				return nil, ErrorResourceLimit
 			}
-			if err := lease.Grow(int64(count)); err != nil {
-				lease.Release()
-				return nil, ErrorResourceLimit
+			needed := len(buffer) + count
+			if needed > cap(buffer) {
+				newCapacity := nextResponseCapacity(cap(buffer), needed)
+				oldCapacity := cap(buffer)
+				// Reserve the full replacement while the old allocation remains
+				// live, then release the old capacity only after the copy.
+				if err := lease.Grow(int64(newCapacity)); err != nil {
+					lease.Release()
+					return nil, ErrorResourceLimit
+				}
+				replacement := make([]byte, len(buffer), newCapacity)
+				copy(replacement, buffer)
+				buffer = nil
+				if oldCapacity != 0 {
+					if err := lease.shrink(int64(oldCapacity)); err != nil {
+						lease.Release()
+						return nil, ErrorResourceLimit
+					}
+				}
+				buffer = replacement
 			}
 			buffer = append(buffer, scratch[:count]...)
 		}
@@ -447,7 +578,73 @@ func readBoundedPayload(response *http.Response, retained *PayloadBudget, ctx co
 		return nil, class
 	}
 	fullyConsumed = true
-	return &Payload{data: buffer, lease: lease}, ""
+	return &Payload{state: &payloadState{data: buffer, lease: lease, linkState: "not_applicable"}}, ""
+}
+
+func nextResponseCapacity(current, needed int) int {
+	if current == 0 {
+		current = readChunkBytes
+	}
+	for current < needed && int64(current) < maxResponsePayloadBytes {
+		if int64(current) > maxResponsePayloadBytes/2 {
+			current = int(maxResponsePayloadBytes)
+			break
+		}
+		current *= 2
+	}
+	if current < needed {
+		return needed
+	}
+	return current
+}
+
+func retainCommentsLinkMetadata(operation Operation, header http.Header, payload *Payload) ErrorClass {
+	if payload == nil || payload.state == nil {
+		return ErrorInvalidResponse
+	}
+	state := payload.state
+	if operation != OperationReviewComments {
+		state.linkState = "not_applicable"
+		return ""
+	}
+	values := header.Values("Link")
+	if len(values) == 0 {
+		state.linkState = "absent"
+		return ""
+	}
+	if len(values) > maxCommentsLinkValues {
+		state.linkState = "invalid"
+		return ""
+	}
+	total := 0
+	for _, value := range values {
+		if value == "" || len(value) > maxCommentsLinkBytes-total-4 {
+			state.linkState = "invalid"
+			return ""
+		}
+		for index := 0; index < len(value); index++ {
+			if (value[index] < 0x20 && value[index] != '\t') || value[index] == 0x7f {
+				state.linkState = "invalid"
+				return ""
+			}
+		}
+		total += 4 + len(value)
+	}
+	if err := state.lease.Grow(int64(total)); err != nil {
+		return ErrorResourceLimit
+	}
+	block := make([]byte, total)
+	offset := 0
+	for _, value := range values {
+		binary.BigEndian.PutUint32(block[offset:offset+4], uint32(len(value)))
+		offset += 4
+		copy(block[offset:], value)
+		offset += len(value)
+	}
+	state.linkData = block
+	state.linkCount = len(values)
+	state.linkState = "available"
+	return ""
 }
 
 func identityEncoding(header http.Header) bool {
@@ -579,11 +776,7 @@ func classifyNetworkError(err error, ctx context.Context) ErrorClass {
 func isTransientNetworkError(err error) bool {
 	var dnsError *net.DNSError
 	if errors.As(err, &dnsError) {
-		return !dnsError.IsNotFound
-	}
-	var operationError *net.OpError
-	if errors.As(err, &operationError) {
-		return true
+		return !dnsError.IsNotFound && (dnsError.Timeout() || dnsError.Temporary())
 	}
 	var networkError net.Error
 	return errors.As(err, &networkError) && (networkError.Timeout() || networkError.Temporary())

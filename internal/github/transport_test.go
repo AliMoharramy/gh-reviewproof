@@ -18,6 +18,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +41,16 @@ type transportRoundTripFunc func(*http.Request) (*http.Response, error)
 func (roundTrip transportRoundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return roundTrip(request)
 }
+
+type syntheticNetworkError struct {
+	message   string
+	timeout   bool
+	temporary bool
+}
+
+func (err syntheticNetworkError) Error() string   { return err.message }
+func (err syntheticNetworkError) Timeout() bool   { return err.timeout }
+func (err syntheticNetworkError) Temporary() bool { return err.temporary }
 
 type recordedRequest struct {
 	Method string
@@ -201,6 +214,269 @@ func TestApprovedOperationsConstructOnlyFixedReadRoutes(t *testing.T) {
 	}
 	if len(got) != len(operations) {
 		t.Fatalf("requests = %d, want %d", len(got), len(operations))
+	}
+}
+
+func TestExecuteRejectsSpecsOutsideClosedOperationContract(t *testing.T) {
+	target := testTarget(t)
+	var attempts atomic.Int32
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	tests := []struct {
+		name string
+		make func() requestSpec
+	}{
+		{
+			name: "unrelated same-host route",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.url.Path = "/repos/Other/Repo_Name"
+				spec.url.RawPath = spec.url.Path
+				return spec
+			},
+		},
+		{
+			name: "userinfo",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.url.User = url.User("synthetic-dispatch-canary")
+				return spec
+			},
+		},
+		{
+			name: "explicit port",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.url.Host = apiHost + ":443"
+				return spec
+			},
+		},
+		{
+			name: "method mismatch",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.method = http.MethodPost
+				return spec
+			},
+		},
+		{
+			name: "GraphQL operation flag mismatch",
+			make: func() requestSpec {
+				spec, _ := reviewThreadsRoute(target, nil)
+				spec.operation = OperationRepository
+				return spec
+			},
+		},
+		{
+			name: "fragment",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.url.Fragment = "synthetic-dispatch-canary"
+				return spec
+			},
+		},
+		{
+			name: "unexpected query",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.url.RawQuery = "private=synthetic-dispatch-canary"
+				return spec
+			},
+		},
+		{
+			name: "GET body",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.body = []byte("synthetic-dispatch-canary")
+				return spec
+			},
+		},
+		{
+			name: "unapproved GraphQL query bytes",
+			make: func() requestSpec {
+				spec, _ := reviewThreadsRoute(target, nil)
+				spec.body = []byte(`{"query":"query { mutation }","variables":{}}`)
+				return spec
+			},
+		},
+		{
+			name: "approved GraphQL query with another valid target",
+			make: func() requestSpec {
+				spec, _ := reviewThreadsRoute(target, nil)
+				otherTarget, _ := domain.NewTarget("Other", "Repo_Name", 7)
+				otherSpec, _ := reviewThreadsRoute(otherTarget, nil)
+				spec.body = otherSpec.body
+				return spec
+			},
+		},
+		{
+			name: "invalid GraphQL variables",
+			make: func() requestSpec {
+				spec, _ := reviewThreadsRoute(target, nil)
+				spec.body, _ = json.Marshal(map[string]any{
+					"query": reviewThreadsQuery,
+					"variables": map[string]any{
+						"owner":  "../synthetic-dispatch-canary",
+						"name":   "Repo_Name",
+						"number": 42,
+						"cursor": nil,
+					},
+				})
+				return spec
+			},
+		},
+		{
+			name: "unknown operation canary",
+			make: func() requestSpec {
+				spec, _ := repositoryRoute(target)
+				spec.operation = Operation("synthetic-dispatch-canary")
+				return spec
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			before := attempts.Load()
+			_, err := client.execute(context.Background(), test.make(), false)
+			if err == nil {
+				t.Fatal("forged request specification was dispatched")
+			}
+			if attempts.Load() != before || client.budget.RequestCount() != int(before) {
+				t.Fatalf("rejected specification caused traffic: attempts=%d requests=%d", attempts.Load(), client.budget.RequestCount())
+			}
+			if strings.Contains(fmt.Sprint(err), "synthetic-dispatch-canary") {
+				t.Fatalf("rejected specification leaked its canary: %v", err)
+			}
+		})
+	}
+}
+
+func TestTransportErrorAndDiagnosticsNormalizeUntrustedMetadata(t *testing.T) {
+	canary := "synthetic-error-metadata-canary"
+	err := transportError(ErrorClass(canary), Operation(canary), 10_000, 99)
+	var safe *TransportError
+	if !errors.As(err, &safe) {
+		t.Fatalf("transport error type = %T", err)
+	}
+	if string(safe.Operation()) != "unknown" || safe.Class() != ErrorInvalidResponse || safe.StatusCode() != 0 || safe.RetryCount() != 2 {
+		t.Fatalf("untrusted error metadata was not normalized: op=%q class=%q status=%d retries=%d", safe.Operation(), safe.Class(), safe.StatusCode(), safe.RetryCount())
+	}
+	if strings.Contains(fmt.Sprintf("%+v %#v", err, safe), canary) {
+		t.Fatalf("error formatting leaked metadata canary: %v", err)
+	}
+
+	budget := testBudget(t)
+	budget.record(RequestDiagnostic{Operation: Operation(canary), StatusCode: 10_000, Retries: 99, ErrorClass: ErrorClass(canary)})
+	diagnostic := budget.Diagnostics()[0]
+	if string(diagnostic.Operation) != "unknown" || diagnostic.ErrorClass != ErrorInvalidResponse || diagnostic.StatusCode != 0 || diagnostic.Retries != 2 {
+		t.Fatalf("untrusted diagnostic metadata was not normalized: %+v", diagnostic)
+	}
+}
+
+func inspectCommentsLinkMetadata(t *testing.T, response Response) (string, [][]byte, string) {
+	t.Helper()
+	method := reflect.ValueOf(response).MethodByName("CommentsLinkMetadata")
+	if !method.IsValid() {
+		t.Fatal("Response does not expose the narrow comments-only Link metadata accessor")
+	}
+	result := method.Call(nil)
+	if len(result) != 1 {
+		t.Fatalf("CommentsLinkMetadata returned %d values, want one typed observation", len(result))
+	}
+	metadata := result[0]
+	stateMethod := metadata.MethodByName("State")
+	countMethod := metadata.MethodByName("Count")
+	valueMethod := metadata.MethodByName("Value")
+	if !stateMethod.IsValid() || !countMethod.IsValid() || !valueMethod.IsValid() {
+		t.Fatal("comments Link observation lacks State, Count or Value accessors")
+	}
+	stateResult := stateMethod.Call(nil)
+	countResult := countMethod.Call(nil)
+	if len(stateResult) != 1 || stateResult[0].Kind() != reflect.String || len(countResult) != 1 || countResult[0].Kind() != reflect.Int {
+		t.Fatal("comments Link observation accessors have unexpected types")
+	}
+	values := make([][]byte, countResult[0].Int())
+	for index := range values {
+		valueResult := valueMethod.Call([]reflect.Value{reflect.ValueOf(index)})
+		if len(valueResult) != 2 || valueResult[0].Kind() != reflect.Slice || valueResult[0].Type().Elem().Kind() != reflect.Uint8 || !valueResult[1].Bool() {
+			t.Fatalf("comments Link value %d was not available", index)
+		}
+		values[index] = append([]byte(nil), valueResult[0].Bytes()...)
+	}
+	metadataFormatting := fmt.Sprintf("%+v %#v %v", metadata.Interface(), metadata.Interface(), metadata.Interface())
+	return stateResult[0].String(), values, metadataFormatting
+}
+
+func TestCommentsLinkMetadataIsBoundedAndReleasedWithPayload(t *testing.T) {
+	target := testTarget(t)
+	link2 := "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2>; rel=\"next\""
+	link3 := "<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=3>; rel=\"next\""
+	canaryLink := "<https://evil.example/private?token=synthetic-link-canary>; rel=\"next\""
+	tests := []struct {
+		name       string
+		links      []string
+		wantState  string
+		wantValues []string
+	}{
+		{name: "absent", wantState: "absent"},
+		{name: "one valid next page", links: []string{link2}, wantState: "available", wantValues: []string{link2}},
+		{name: "multiple values preserved", links: []string{"<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=1>; rel=\"prev\"", link2}, wantState: "available", wantValues: []string{"<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=1>; rel=\"prev\"", link2}},
+		{name: "conflicting next pages preserved", links: []string{link2, link3}, wantState: "available", wantValues: []string{link2, link3}},
+		{name: "malformed destination preserved for C08 rejection", links: []string{canaryLink}, wantState: "available", wantValues: []string{canaryLink}},
+		{name: "oversized metadata is explicit", links: []string{strings.Repeat("x", (4<<10)+1)}, wantState: "invalid"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				response := successResponse(request, []byte(`[]`))
+				for _, link := range test.links {
+					response.Header.Add("Link", link)
+				}
+				return response, nil
+			})
+			response, err := client.GetReviewCommentsPage(context.Background(), target, 1)
+			if err != nil {
+				t.Fatalf("comments page: %v", err)
+			}
+			state, values, metadataFormatting := inspectCommentsLinkMetadata(t, response)
+			if state != test.wantState || len(values) != len(test.wantValues) {
+				t.Fatalf("metadata state=%q values=%d, want state=%q values=%d", state, len(values), test.wantState, len(test.wantValues))
+			}
+			for index, want := range test.wantValues {
+				if string(values[index]) != want {
+					t.Fatalf("Link value %d = %q, want %q", index, values[index], want)
+				}
+			}
+			if len(test.links) == 1 && test.links[0] == link2 {
+				linkTarget := strings.TrimSuffix(strings.TrimPrefix(string(values[0]), "<"), ">; rel=\"next\"")
+				page, err := ValidateNextCommentsPage(target, linkTarget)
+				if err != nil || page.Page() != 2 {
+					t.Fatalf("preserved valid next link page=%d err=%v", page.Page(), err)
+				}
+			}
+			if len(test.links) == 1 && test.links[0] == canaryLink {
+				linkTarget := strings.TrimSuffix(strings.TrimPrefix(string(values[0]), "<"), ">; rel=\"next\"")
+				if _, err := ValidateNextCommentsPage(target, linkTarget); err == nil || strings.Contains(fmt.Sprint(err), "synthetic-link-canary") {
+					t.Fatalf("malicious Link validator error = %v", err)
+				}
+			}
+			formatted := fmt.Sprintf("%+v %#v %v %s", response, response.Payload, response.Payload, metadataFormatting)
+			if strings.Contains(formatted, "synthetic-link-canary") {
+				t.Fatalf("response formatting leaked Link canary: %s", formatted)
+			}
+			if attempts.Load() != 1 || client.budget.RequestCount() != 1 {
+				t.Fatalf("Link metadata caused follow-up request: attempts=%d requests=%d", attempts.Load(), client.budget.RequestCount())
+			}
+			response.Payload.Release()
+			releasedState, releasedValues, _ := inspectCommentsLinkMetadata(t, response)
+			if releasedState != "released" || len(releasedValues) != 0 {
+				t.Fatalf("released metadata state=%q values=%d", releasedState, len(releasedValues))
+			}
+		})
 	}
 }
 
@@ -406,6 +682,193 @@ func TestPermanentDNSFailureIsNotRetried(t *testing.T) {
 	}
 }
 
+func TestUnclassifiedNetworkFailureIsNotRetried(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("unclassified network canary")}
+	})
+	client.sleep = func(context.Context, time.Duration) error {
+		t.Fatal("unclassified network failure must not be retried")
+		return nil
+	}
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorInvalidResponse) || attempts != 1 {
+		t.Fatalf("error=%v attempts=%d, want one non-retried unclassified failure", err, attempts)
+	}
+}
+
+func TestPermanentDNSFailureWrappedByNetOpErrorIsNotRetried(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(*http.Request) (*http.Response, error) {
+		attempts++
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: apiHost}}
+	})
+	client.sleep = func(context.Context, time.Duration) error {
+		t.Fatal("unclassified permanent DNS failure must not be retried")
+		return nil
+	}
+	_, err := client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorInvalidResponse) || attempts != 1 || client.budget.RequestCount() != 1 {
+		t.Fatalf("error=%v attempts=%d requests=%d", err, attempts, client.budget.RequestCount())
+	}
+}
+
+func TestExplicitTemporaryNetworkFailureCanRecover(t *testing.T) {
+	var attempts int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &net.OpError{Op: "read", Net: "tcp", Err: syntheticNetworkError{message: "temporary reset", temporary: true}}
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	client.sleep = func(context.Context, time.Duration) error { return nil }
+	response, err := client.GetRepository(context.Background(), testTarget(t))
+	if err != nil {
+		t.Fatalf("temporary network failure did not recover: %v", err)
+	}
+	response.Payload.Release()
+	if attempts != 2 || response.Retries != 1 || client.budget.RequestCount() != 2 {
+		t.Fatalf("attempts=%d retries=%d requests=%d", attempts, response.Retries, client.budget.RequestCount())
+	}
+}
+
+func TestPermanentServerStatusesAreNotRetried(t *testing.T) {
+	for _, status := range []int{http.StatusNotImplemented, http.StatusHTTPVersionNotSupported} {
+		t.Run(fmt.Sprintf("status_%d", status), func(t *testing.T) {
+			var attempts int
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts++
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+			})
+			client.sleep = func(context.Context, time.Duration) error {
+				t.Fatal("permanent server status must not be retried")
+				return nil
+			}
+			_, err := client.GetRepository(context.Background(), testTarget(t))
+			if !HasErrorClass(err, ErrorInvalidResponse) || attempts != 1 || client.budget.RequestCount() != 1 {
+				t.Fatalf("status=%d error=%v attempts=%d requests=%d", status, err, attempts, client.budget.RequestCount())
+			}
+		})
+	}
+}
+
+func TestRetryAfterConstrainsTransientServerErrors(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second)
+	for _, test := range []struct {
+		name       string
+		retryAfter string
+		minimum    time.Duration
+	}{
+		{name: "delta seconds", retryAfter: "5", minimum: 5 * time.Second},
+		{name: "HTTP date", retryAfter: start.Add(7 * time.Second).Format(http.TimeFormat), minimum: 7 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			budget, err := NewInvocationBudget(start.Add(55 * time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			budget.deadline = start.Add(55 * time.Second)
+			budget.now = func() time.Time { return start }
+			var attempts int
+			var waited time.Duration
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				attempts++
+				if attempts == 1 {
+					header := make(http.Header)
+					header.Set("Retry-After", test.retryAfter)
+					return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+				}
+				return successResponse(request, []byte(`{}`)), nil
+			})
+			client.now = func() time.Time { return start }
+			client.sleep = func(_ context.Context, delay time.Duration) error { waited = delay; return nil }
+			response, err := client.GetRepository(context.Background(), testTarget(t))
+			if err != nil {
+				t.Fatalf("503 did not recover: %v", err)
+			}
+			response.Payload.Release()
+			if attempts != 2 || waited < test.minimum {
+				t.Fatalf("attempts=%d waited=%s, require at least %s", attempts, waited, test.minimum)
+			}
+		})
+	}
+}
+
+func TestRetryAfterServerDelayMustFitSharedRequestWindow(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second)
+	budget, err := NewInvocationBudget(start.Add(22 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget.deadline = start.Add(22 * time.Second)
+	budget.now = func() time.Time { return start }
+	var attempts, sleeps int
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		attempts++
+		header := make(http.Header)
+		header.Set("Retry-After", "3")
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+	})
+	client.now = func() time.Time { return start }
+	client.sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+	_, err = client.GetRepository(context.Background(), testTarget(t))
+	if !HasErrorClass(err, ErrorResourceLimit) || attempts != 1 || sleeps != 0 || budget.RequestCount() != 1 {
+		t.Fatalf("error=%v attempts=%d sleeps=%d requests=%d", err, attempts, sleeps, budget.RequestCount())
+	}
+}
+
+func TestMalformedOrDuplicateRetryAfterOnServerErrorStopsRetry(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values []string
+	}{
+		{name: "malformed", values: []string{"tomorrow"}},
+		{name: "negative", values: []string{"-1"}},
+		{name: "overflow", values: []string{"999999999999999999999999999999"}},
+		{name: "duplicate", values: []string{"5", "6"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts, sleeps int
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts++
+				header := make(http.Header)
+				for _, value := range test.values {
+					header.Add("Retry-After", value)
+				}
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: header, Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+			})
+			client.sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+			_, err := client.GetRepository(context.Background(), testTarget(t))
+			if !HasErrorClass(err, ErrorTransientTransport) || attempts != 1 || sleeps != 0 {
+				t.Fatalf("error=%v attempts=%d sleeps=%d", err, attempts, sleeps)
+			}
+		})
+	}
+}
+
+func TestCancellationAfterDoPrecedesResponseStatusHandling(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var attempts int
+	body := &trackingBody{Reader: strings.NewReader("redirect body")}
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		header := make(http.Header)
+		header.Set("Location", "https://api.github.com/repos/Owner/Repo_Name")
+		return &http.Response{StatusCode: http.StatusFound, Header: header, Body: body, Request: request}, nil
+	})
+	client.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		cancel()
+		return http.ErrUseLastResponse
+	}
+	_, err := client.GetRepository(ctx, testTarget(t))
+	if !HasErrorClass(err, ErrorCanceled) || attempts != 1 || client.budget.RequestCount() != 1 || !body.closed {
+		t.Fatalf("error=%v attempts=%d requests=%d bodyClosed=%t", err, attempts, client.budget.RequestCount(), body.closed)
+	}
+}
+
 func TestResponseBodyLimitAndClosure(t *testing.T) {
 	const responseLimit = int64(8 << 20)
 	target := testTarget(t)
@@ -552,6 +1015,185 @@ func TestFinalizationReservationProtectsCountAndTime(t *testing.T) {
 	}
 }
 
+func TestFinalizationAdmissionRejectsDuplicateOperationsWithoutStealingSlot(t *testing.T) {
+	target := testTarget(t)
+	tests := []struct {
+		name      string
+		first     func(*Client) (Response, error)
+		duplicate func(*Client) (Response, error)
+		other     func(*Client) (Response, error)
+	}{
+		{
+			name: "duplicate final head",
+			first: func(client *Client) (Response, error) {
+				return client.FinalPullRequest(context.Background(), target)
+			},
+			duplicate: func(client *Client) (Response, error) {
+				return client.FinalPullRequest(context.Background(), target)
+			},
+			other: func(client *Client) (Response, error) {
+				return client.FinalRepository(context.Background(), target)
+			},
+		},
+		{
+			name: "duplicate final visibility",
+			first: func(client *Client) (Response, error) {
+				return client.FinalRepository(context.Background(), target)
+			},
+			duplicate: func(client *Client) (Response, error) {
+				return client.FinalRepository(context.Background(), target)
+			},
+			other: func(client *Client) (Response, error) {
+				return client.FinalPullRequest(context.Background(), target)
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts int
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				attempts++
+				return successResponse(request, []byte(`{}`)), nil
+			})
+			for range ordinaryRequestLimit {
+				response, err := client.GetRepository(context.Background(), target)
+				if err != nil {
+					t.Fatalf("ordinary request: %v", err)
+				}
+				response.Payload.Release()
+			}
+			response, err := test.first(client)
+			if err != nil {
+				t.Fatalf("first finalization: %v", err)
+			}
+			response.Payload.Release()
+			if _, err := test.duplicate(client); !HasErrorClass(err, ErrorResourceLimit) {
+				t.Fatalf("duplicate finalization error = %v, want resource limit", err)
+			}
+			response, err = test.other(client)
+			if err != nil {
+				t.Fatalf("other required finalization lost its slot: %v", err)
+			}
+			response.Payload.Release()
+			if client.budget.RequestCount() != requestCountLimit || attempts != requestCountLimit {
+				t.Fatalf("requests=%d attempts=%d, want %d", client.budget.RequestCount(), attempts, requestCountLimit)
+			}
+		})
+	}
+}
+
+func TestConcurrentDuplicateFinalizationCannotStealOtherSlot(t *testing.T) {
+	target := testTarget(t)
+	var attempts atomic.Int32
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts.Add(1)
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	for range ordinaryRequestLimit {
+		response, err := client.GetRepository(context.Background(), target)
+		if err != nil {
+			t.Fatalf("ordinary request: %v", err)
+		}
+		response.Payload.Release()
+	}
+
+	const callers = 12
+	start := make(chan struct{})
+	var successes atomic.Int32
+	var rejected atomic.Int32
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			response, err := client.FinalRepository(context.Background(), target)
+			if err == nil {
+				response.Payload.Release()
+				successes.Add(1)
+				return
+			}
+			if HasErrorClass(err, ErrorResourceLimit) {
+				rejected.Add(1)
+				return
+			}
+			t.Errorf("concurrent finalization error = %v", err)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if successes.Load() != 1 || rejected.Load() != callers-1 {
+		t.Fatalf("duplicate finalization results: success=%d rejected=%d", successes.Load(), rejected.Load())
+	}
+	response, err := client.FinalPullRequest(context.Background(), target)
+	if err != nil {
+		t.Fatalf("concurrent duplicate consumed final head slot: %v", err)
+	}
+	response.Payload.Release()
+	if attempts.Load() != requestCountLimit || client.budget.RequestCount() != requestCountLimit {
+		t.Fatalf("attempts=%d requests=%d, want %d", attempts.Load(), client.budget.RequestCount(), requestCountLimit)
+	}
+}
+
+func TestFinalizationRetriesAreDisabledToProtectRequiredReads(t *testing.T) {
+	target := testTarget(t)
+	var attempts, sleeps int
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if request.URL.Path == "/repos/Owner/Repo_Name" {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	client.sleep = func(context.Context, time.Duration) error { sleeps++; return nil }
+	if _, err := client.FinalRepository(context.Background(), target); !HasErrorClass(err, ErrorTransientTransport) {
+		t.Fatalf("final visibility error = %v, want one failed read", err)
+	}
+	response, err := client.FinalPullRequest(context.Background(), target)
+	if err != nil {
+		t.Fatalf("retry consumed the other required finalization slot: %v", err)
+	}
+	response.Payload.Release()
+	if attempts != 2 || sleeps != 0 || client.budget.RequestCount() != 2 {
+		t.Fatalf("attempts=%d sleeps=%d requests=%d, want two final reads and no retry", attempts, sleeps, client.budget.RequestCount())
+	}
+}
+
+func TestRetryAdmissionRechecksCapacityAfterInterveningRequest(t *testing.T) {
+	target := testTarget(t)
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	for range ordinaryRequestLimit - 2 {
+		response, err := client.GetRepository(context.Background(), target)
+		if err != nil {
+			t.Fatalf("ordinary request: %v", err)
+		}
+		response.Payload.Release()
+	}
+	var attempts int
+	client.httpClient.Transport = transportRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		attempts++
+		if attempts == 1 {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	var interleavingErr error
+	client.sleep = func(ctx context.Context, _ time.Duration) error {
+		response, err := client.GetRepository(ctx, target)
+		interleavingErr = err
+		if err == nil {
+			response.Payload.Release()
+		}
+		return nil
+	}
+	_, err := client.GetRepository(context.Background(), target)
+	if interleavingErr != nil || !HasErrorClass(err, ErrorResourceLimit) || attempts != 2 || client.budget.RequestCount() != ordinaryRequestLimit {
+		t.Fatalf("interleaving=%v error=%v attempts=%d requests=%d", interleavingErr, err, attempts, client.budget.RequestCount())
+	}
+}
+
 func TestEarlierContextDeadlineAndRestartFitArePreserved(t *testing.T) {
 	start := time.Now()
 	budget, err := NewInvocationBudget(start.Add(50 * time.Second))
@@ -586,6 +1228,165 @@ func TestEarlierContextDeadlineAndRestartFitArePreserved(t *testing.T) {
 	if requestDeadline.After(callerDeadline) {
 		t.Fatalf("request deadline %s extended caller deadline %s", requestDeadline, callerDeadline)
 	}
+}
+
+type invocationAttemptTransitioner interface {
+	BeginNextAttempt(context.Context, int, time.Duration) error
+}
+
+func beginNextAttempt(budget *InvocationBudget, ctx context.Context, ordinaryRequests int, estimatedDuration time.Duration) error {
+	transitioner, ok := any(budget).(invocationAttemptTransitioner)
+	if !ok {
+		return errors.New("InvocationBudget does not expose the narrow BeginNextAttempt transition")
+	}
+	return transitioner.BeginNextAttempt(ctx, ordinaryRequests, estimatedDuration)
+}
+
+func TestBeginNextAttemptRefreshesFinalizationWithoutResettingInvocationState(t *testing.T) {
+	target := testTarget(t)
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	for _, call := range []func() (Response, error){
+		func() (Response, error) { return client.FinalPullRequest(context.Background(), target) },
+		func() (Response, error) { return client.FinalRepository(context.Background(), target) },
+	} {
+		response, err := call()
+		if err != nil {
+			t.Fatalf("first attempt finalization: %v", err)
+		}
+		response.Payload.Release()
+	}
+	retained, err := budget.RetainedPayloads().Reserve(17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalDeadline := budget.Deadline()
+	originalRequests := budget.RequestCount()
+	if err := beginNextAttempt(budget, context.Background(), 4, time.Second); err != nil {
+		t.Fatalf("valid second attempt transition: %v", err)
+	}
+	if budget.Deadline() != originalDeadline || budget.RequestCount() != originalRequests || budget.RetainedPayloads().Used() != 17 {
+		t.Fatalf("transition reset shared state: deadline=%s requests=%d retained=%d", budget.Deadline(), budget.RequestCount(), budget.RetainedPayloads().Used())
+	}
+	for _, call := range []func() (Response, error){
+		func() (Response, error) { return client.FinalPullRequest(context.Background(), target) },
+		func() (Response, error) { return client.FinalRepository(context.Background(), target) },
+	} {
+		response, err := call()
+		if err != nil {
+			t.Fatalf("fresh second-attempt finalization reservation: %v", err)
+		}
+		response.Payload.Release()
+	}
+	if _, err := client.FinalRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("duplicate second-attempt finalization error = %v", err)
+	}
+	if err := beginNextAttempt(budget, context.Background(), 0, 0); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("second restart transition error = %v, want bounded rejection", err)
+	}
+	retained.Release()
+}
+
+func TestBeginNextAttemptHonorsCallerCancellationAndDeadline(t *testing.T) {
+	budget := testBudget(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := beginNextAttempt(budget, ctx, 1, time.Second); !HasErrorClass(err, ErrorCanceled) {
+		t.Fatalf("canceled transition error = %v", err)
+	}
+	deadlineCtx, deadlineCancel := context.WithDeadline(context.Background(), time.Now().Add(time.Second))
+	defer deadlineCancel()
+	if err := beginNextAttempt(budget, deadlineCtx, 1, time.Second); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("transition that exceeds caller deadline error = %v", err)
+	}
+	if err := beginNextAttempt(budget, context.Background(), 1, 0); err != nil {
+		t.Fatalf("failed transitions consumed the one restart: %v", err)
+	}
+}
+
+func TestBeginNextAttemptRejectsInsufficientCapacityTimeAndInflightWork(t *testing.T) {
+	t.Run("request capacity", func(t *testing.T) {
+		budget := testBudget(t)
+		budget.mu.Lock()
+		budget.requests = requestCountLimit - 1
+		budget.mu.Unlock()
+		if err := beginNextAttempt(budget, context.Background(), 0, 0); !HasErrorClass(err, ErrorResourceLimit) {
+			t.Fatalf("insufficient request capacity error = %v", err)
+		}
+	})
+
+	t.Run("time reserve", func(t *testing.T) {
+		start := time.Now()
+		budget, err := NewInvocationBudget(start.Add(30 * time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget.now = func() time.Time { return start.Add(21 * time.Second) }
+		if err := beginNextAttempt(budget, context.Background(), 0, 0); !HasErrorClass(err, ErrorResourceLimit) {
+			t.Fatalf("insufficient time reserve error = %v", err)
+		}
+	})
+
+	t.Run("in-flight request and overlapping transitions", func(t *testing.T) {
+		budget := testBudget(t)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			close(entered)
+			<-release
+			return successResponse(request, []byte(`{}`)), nil
+		})
+		requestDone := make(chan error, 1)
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		go func() {
+			response, err := client.GetRepository(context.Background(), testTarget(t))
+			if err == nil {
+				response.Payload.Release()
+			}
+			requestDone <- err
+		}()
+		<-entered
+		if err := beginNextAttempt(budget, context.Background(), 0, 0); !HasErrorClass(err, ErrorResourceLimit) {
+			t.Fatalf("transition with in-flight request error = %v", err)
+		}
+		close(release)
+		if err := <-requestDone; err != nil {
+			t.Fatal(err)
+		}
+
+		const callers = 8
+		var successes, rejected atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				err := beginNextAttempt(budget, context.Background(), 0, 0)
+				if err == nil {
+					successes.Add(1)
+				} else if HasErrorClass(err, ErrorResourceLimit) {
+					rejected.Add(1)
+				} else {
+					t.Errorf("overlapping transition error = %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if successes.Load() != 1 || rejected.Load() != callers-1 {
+			t.Fatalf("transition results: success=%d rejected=%d", successes.Load(), rejected.Load())
+		}
+	})
 }
 
 func TestRetainedPayloadBudgetIsSharedAndReleaseIsIdempotent(t *testing.T) {
@@ -632,6 +1433,188 @@ func TestRetainedPayloadBudgetIsSharedAndReleaseIsIdempotent(t *testing.T) {
 	mu.Unlock()
 	if budget.Used() != 0 {
 		t.Fatalf("release left %d bytes reserved", budget.Used())
+	}
+}
+
+func TestPayloadLeaseValueCopiesCannotReleaseAnotherOwnersReservation(t *testing.T) {
+	const leaseSize = int64(16 << 20)
+	budget := NewPayloadBudget()
+	first, err := budget.Reserve(leaseSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := budget.Reserve(leaseSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstAlias := *first
+	first.Release()
+	firstAlias.Release()
+	if budget.Used() != leaseSize || second.Size() != leaseSize {
+		t.Fatalf("copy release freed the other live lease: used=%d other=%d", budget.Used(), second.Size())
+	}
+	second.Release()
+	if budget.Used() != 0 {
+		t.Fatalf("remaining lease release left %d bytes", budget.Used())
+	}
+}
+
+func TestConcurrentPayloadLeaseAliasGrowAndReleaseIsSafe(t *testing.T) {
+	budget := NewPayloadBudget()
+	lease, err := budget.Reserve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := *lease
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var growErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		growErr = lease.Grow(1024)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		alias.Release()
+	}()
+	close(start)
+	wg.Wait()
+	if budget.Used() != 0 {
+		t.Fatalf("concurrent alias release left %d bytes reserved (grow error=%v)", budget.Used(), growErr)
+	}
+}
+
+func TestPayloadValueCopiesShareReleaseLifecycle(t *testing.T) {
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte("payload-copy-canary")), nil
+	})
+	response, err := client.GetRepository(context.Background(), testTarget(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias := *response.Payload
+	otherLease, err := budget.RetainedPayloads().Reserve(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Payload.Release()
+	if alias.Bytes() != nil || budget.RetainedPayloads().Used() != otherLease.Size() {
+		t.Fatalf("payload copy stayed live after shared release: bytes=%d used=%d other=%d", len(alias.Bytes()), budget.RetainedPayloads().Used(), otherLease.Size())
+	}
+	alias.Release()
+	if alias.Bytes() != nil || budget.RetainedPayloads().Used() != otherLease.Size() {
+		t.Fatalf("payload alias retained data or freed another lease: bytes=%d used=%d other=%d", len(alias.Bytes()), budget.RetainedPayloads().Used(), otherLease.Size())
+	}
+	otherLease.Release()
+}
+
+func TestContentsRouteRejectsHugeRawPathBeforeEscaping(t *testing.T) {
+	path, err := domain.NewRepoPath(strings.Repeat("?", 2<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err = contentsRoute(testTarget(t), path, mustSHA(t, testOwnerSHA))
+	runtime.ReadMemStats(&after)
+	if !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("oversized raw path error = %v", err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 1<<20 {
+		t.Fatalf("oversized raw path allocated %d bytes before rejection", allocated)
+	}
+}
+
+func TestFailedPayloadLeaseGrowthPreservesExistingAndOtherOwnership(t *testing.T) {
+	budget := NewPayloadBudget()
+	first, err := budget.Reserve(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := budget.Reserve(retainedPayloadLimit - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Grow(1); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("over-budget grow error = %v", err)
+	}
+	if first.Size() != 1 || other.Size() != retainedPayloadLimit-1 || budget.Used() != retainedPayloadLimit {
+		t.Fatalf("failed growth changed ownership: first=%d other=%d used=%d", first.Size(), other.Size(), budget.Used())
+	}
+	first.Release()
+	if budget.Used() != retainedPayloadLimit-1 {
+		t.Fatalf("first release changed the other lease: %d", budget.Used())
+	}
+	other.Release()
+}
+
+type repeatedByteReader struct{ remaining int }
+
+func (reader *repeatedByteReader) Read(destination []byte) (int, error) {
+	if reader.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := len(destination)
+	if count > reader.remaining {
+		count = reader.remaining
+	}
+	for index := 0; index < count; index++ {
+		destination[index] = 'x'
+	}
+	reader.remaining -= count
+	return count, nil
+}
+
+func (*repeatedByteReader) Close() error { return nil }
+
+func TestResponseRetainsAccountForBackingCapacityAndSharedPayloadLimit(t *testing.T) {
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: &repeatedByteReader{remaining: 17}, ContentLength: 17, Request: request}, nil
+	})
+	response, err := client.GetRepository(context.Background(), testTarget(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backingCapacity := int64(cap(response.Payload.Bytes()))
+	if budget.RetainedPayloads().Used() != backingCapacity || backingCapacity < int64(len(response.Payload.Bytes())) {
+		t.Fatalf("retained=%d backing capacity=%d length=%d", budget.RetainedPayloads().Used(), backingCapacity, len(response.Payload.Bytes()))
+	}
+	response.Payload.Release()
+	if budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("release left backing reservation %d", budget.RetainedPayloads().Used())
+	}
+
+	const responseLimit = 8 << 20
+	sharedBudget := testBudget(t)
+	sharedClient := testClient(t, sharedBudget, func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: &repeatedByteReader{remaining: responseLimit}, ContentLength: responseLimit, Request: request}, nil
+	})
+	responses := make([]Response, 0, 4)
+	for range 4 {
+		response, err := sharedClient.GetRepository(context.Background(), testTarget(t))
+		if err != nil {
+			t.Fatalf("retained response: %v", err)
+		}
+		responses = append(responses, response)
+	}
+	if sharedBudget.RetainedPayloads().Used() != retainedPayloadLimit {
+		t.Fatalf("four maximum payloads retained %d bytes, want %d", sharedBudget.RetainedPayloads().Used(), retainedPayloadLimit)
+	}
+	if _, err := sharedClient.GetRepository(context.Background(), testTarget(t)); !HasErrorClass(err, ErrorResourceLimit) {
+		t.Fatalf("payload over shared retained limit error = %v", err)
+	}
+	responses[0].Payload.Release()
+	if sharedBudget.RetainedPayloads().Used() != retainedPayloadLimit-(8<<20) {
+		t.Fatalf("releasing one response left %d bytes", sharedBudget.RetainedPayloads().Used())
+	}
+	for index := 1; index < len(responses); index++ {
+		responses[index].Payload.Release()
 	}
 }
 
@@ -1012,7 +1995,7 @@ func TestRedactedTransportErrorHasOnlyFixedMetadata(t *testing.T) {
 			t.Fatalf("sanitized formatting leaked %q: %s", canary, formatted)
 		}
 	}
-	if safe.Operation() != OperationRepository || safe.Class() != ErrorTransientTransport || safe.RetryCount() != 2 {
+	if safe.Operation() != OperationRepository || safe.Class() != ErrorInvalidResponse || safe.RetryCount() != 0 {
 		t.Fatalf("safe error metadata = operation %q class %q retries %d", safe.Operation(), safe.Class(), safe.RetryCount())
 	}
 }

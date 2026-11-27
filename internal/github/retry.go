@@ -36,7 +36,8 @@ func classifyStatus(response *http.Response) (ErrorClass, bool, bool) {
 		return ErrorNotFoundOrHidden, false, false
 	case status == http.StatusTooManyRequests:
 		return ErrorRateLimited, true, true
-	case status >= 500 && status <= 599:
+	case status == http.StatusInternalServerError || status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
 		return ErrorTransientTransport, true, false
 	case status >= 200 && status < 300:
 		return "", false, false
@@ -65,6 +66,20 @@ func (client *Client) waitBeforeRetry(ctx context.Context, spec requestSpec, fin
 		}
 		if serverDelay > delay {
 			delay = serverDelay
+		}
+	} else if status >= 500 && status <= 599 {
+		values := header.Values("Retry-After")
+		if len(values) > 1 {
+			return false, transportError(ErrorTransientTransport, spec.operation, status, retries)
+		}
+		if len(values) == 1 {
+			serverDelay, valid := parseRetryAfter(values[0], client.currentTime())
+			if !valid {
+				return false, transportError(ErrorTransientTransport, spec.operation, status, retries)
+			}
+			if serverDelay > delay {
+				delay = serverDelay
+			}
 		}
 	}
 	window, fits, reason := client.budget.retryWindow(ctx, spec.operation, finalization, delay)

@@ -33,6 +33,8 @@ type InvocationBudget struct {
 	mu                   sync.Mutex
 	deadline             time.Time
 	requests             int
+	inFlight             int
+	restarted            bool
 	finalizationRequests map[Operation]bool
 	diagnostics          []RequestDiagnostic
 	retained             *PayloadBudget
@@ -106,7 +108,8 @@ func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequest
 	}
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
-	if ordinaryRequests > ordinaryRequestLimit || budget.requests > ordinaryRequestLimit-ordinaryRequests {
+	if budget.restarted || budget.inFlight != 0 || ordinaryRequests > ordinaryRequestLimit ||
+		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
 		return false
 	}
 	now := budget.currentTime()
@@ -118,9 +121,64 @@ func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequest
 	return estimatedDuration <= remaining-finalTimeReserve
 }
 
+// BeginNextAttempt atomically reserves room for a future attempt's ordinary
+// acquisition and its two required final reads. It preserves the invocation
+// deadline, total request count and retained-payload budget; only the per-
+// attempt final-read markers are refreshed. The transition is deliberately
+// narrow and does not implement restart orchestration.
+func (budget *InvocationBudget) BeginNextAttempt(ctx context.Context, ordinaryRequests int, estimatedDuration time.Duration) error {
+	if budget == nil || ctx == nil || ordinaryRequests < 0 || estimatedDuration < 0 {
+		return transportError(ErrorInvalidInput, OperationBudget, 0, 0)
+	}
+	if class := contextErrorClass(ctx.Err()); class != "" {
+		return transportError(class, OperationBudget, 0, 0)
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.restarted || budget.inFlight != 0 || ordinaryRequests > ordinaryRequestLimit ||
+		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	now := budget.currentTime()
+	deadline := earliestDeadline(budget.deadline, ctx)
+	remaining := deadline.Sub(now)
+	if remaining <= finalTimeReserve || estimatedDuration > remaining-finalTimeReserve {
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	if class := contextErrorClass(ctx.Err()); class != "" {
+		return transportError(class, OperationBudget, 0, 0)
+	}
+	budget.restarted = true
+	budget.finalizationRequests = make(map[Operation]bool, finalRequestReserve)
+	return nil
+}
+
 type requestAdmission struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx        context.Context
+	cancel     context.CancelFunc
+	budget     *InvocationBudget
+	releaseOne *sync.Once
+}
+
+func (admission requestAdmission) release() {
+	if admission.releaseOne == nil {
+		if admission.cancel != nil {
+			admission.cancel()
+		}
+		return
+	}
+	admission.releaseOne.Do(func() {
+		if admission.cancel != nil {
+			admission.cancel()
+		}
+		if admission.budget != nil {
+			admission.budget.mu.Lock()
+			if admission.budget.inFlight > 0 {
+				admission.budget.inFlight--
+			}
+			admission.budget.mu.Unlock()
+		}
+	})
 }
 
 func (budget *InvocationBudget) admit(ctx context.Context, operation Operation, finalization, retry bool) (requestAdmission, error) {
@@ -146,9 +204,13 @@ func (budget *InvocationBudget) admit(ctx context.Context, operation Operation, 
 		return requestAdmission{}, transportError(ErrorResourceLimit, operation, 0, 0)
 	}
 	if finalization {
-		if !retry {
-			budget.finalizationRequests[operation] = true
+		// Each required final read is one shot. Retrying one could consume the
+		// other operation's protected slot, so finalization retries are disabled.
+		if retry || budget.finalizationRequests[operation] {
+			budget.mu.Unlock()
+			return requestAdmission{}, transportError(ErrorResourceLimit, operation, 0, 0)
 		}
+		budget.finalizationRequests[operation] = true
 	} else if budget.requests >= ordinaryRequestLimit {
 		budget.mu.Unlock()
 		return requestAdmission{}, transportError(ErrorResourceLimit, operation, 0, 0)
@@ -163,14 +225,18 @@ func (budget *InvocationBudget) admit(ctx context.Context, operation Operation, 
 		deadline = minTime(deadline, ordinaryDeadline)
 	}
 	budget.requests++
+	budget.inFlight++
 	budget.mu.Unlock()
 
 	attemptCtx, cancel := context.WithDeadline(ctx, deadline)
 	if class := contextErrorClass(attemptCtx.Err()); class != "" {
 		cancel()
+		budget.mu.Lock()
+		budget.inFlight--
+		budget.mu.Unlock()
 		return requestAdmission{}, transportError(class, operation, 0, 0)
 	}
-	return requestAdmission{ctx: attemptCtx, cancel: cancel}, nil
+	return requestAdmission{ctx: attemptCtx, cancel: cancel, budget: budget, releaseOne: &sync.Once{}}, nil
 }
 
 func (budget *InvocationBudget) retryWindow(ctx context.Context, operation Operation, finalization bool, delay time.Duration) (time.Time, bool, ErrorClass) {
@@ -196,11 +262,7 @@ func (budget *InvocationBudget) retryWindow(ctx context.Context, operation Opera
 		if operation != OperationRepository && operation != OperationPullRequest {
 			return time.Time{}, false, ErrorUnsafeDestination
 		}
-		remainingFinalOperations := finalRequestReserve - len(budget.finalizationRequests)
-		needed := 1 + remainingFinalOperations
-		if needed < 1 || budget.requests > requestCountLimit-needed {
-			return time.Time{}, false, ErrorResourceLimit
-		}
+		return time.Time{}, false, ErrorResourceLimit
 	}
 	remaining := deadline.Sub(now)
 	if remaining <= 0 || delay >= remaining || requestLimit > remaining-delay {
@@ -216,12 +278,7 @@ func (budget *InvocationBudget) record(diagnostic RequestDiagnostic) {
 	if diagnostic.Latency < 0 {
 		diagnostic.Latency = 0
 	}
-	if diagnostic.Retries < 0 {
-		diagnostic.Retries = 0
-	}
-	if diagnostic.Retries > 2 {
-		diagnostic.Retries = 2
-	}
+	diagnostic = normalizeDiagnostic(diagnostic)
 	budget.mu.Lock()
 	if len(budget.diagnostics) < requestCountLimit {
 		budget.diagnostics = append(budget.diagnostics, diagnostic)
@@ -304,70 +361,104 @@ func (budget *PayloadBudget) Reserve(size int64) (*PayloadLease, error) {
 		return nil, transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
 	budget.used += size
-	return &PayloadLease{budget: budget, size: size}, nil
+	return &PayloadLease{state: &payloadLeaseState{budget: budget, size: size}}, nil
 }
 
 // PayloadLease is an ownership token for retained bytes. Grow reserves
 // additional capacity before retention; Release is safe to call more than once.
-type PayloadLease struct {
+type PayloadLease struct{ state *payloadLeaseState }
+
+type payloadLeaseState struct {
 	mu       sync.Mutex
 	budget   *PayloadBudget
 	size     int64
 	released bool
+	invalid  bool
 }
 
 // Grow atomically reserves more bytes for this owner before it retains them.
 func (lease *PayloadLease) Grow(size int64) error {
-	if lease == nil || size < 0 {
+	if lease == nil || lease.state == nil || size < 0 {
 		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	if lease.released || lease.budget == nil {
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.released || state.invalid || state.budget == nil {
 		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
 	if size == 0 {
 		return nil
 	}
-	lease.budget.mu.Lock()
-	defer lease.budget.mu.Unlock()
-	if size > retainedPayloadLimit-lease.budget.used || lease.size > math.MaxInt64-size {
+	state.budget.mu.Lock()
+	defer state.budget.mu.Unlock()
+	if state.size > state.budget.used {
+		state.invalid = true
 		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
-	lease.budget.used += size
-	lease.size += size
+	if size > retainedPayloadLimit-state.budget.used || size > math.MaxInt64-state.size {
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	state.budget.used += size
+	state.size += size
+	return nil
+}
+
+// shrink releases bytes after the owner has stopped retaining the corresponding
+// allocation. A mismatch invalidates the token and fails closed without
+// changing the shared counter.
+func (lease *PayloadLease) shrink(size int64) error {
+	if lease == nil || lease.state == nil || size < 0 {
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.released || state.invalid || state.budget == nil || size > state.size {
+		state.invalid = true
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	state.budget.mu.Lock()
+	defer state.budget.mu.Unlock()
+	if state.size > state.budget.used {
+		state.invalid = true
+		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	}
+	state.size -= size
+	state.budget.used -= size
 	return nil
 }
 
 // Release returns all bytes owned by this lease. A second call has no effect.
 func (lease *PayloadLease) Release() {
-	if lease == nil {
+	if lease == nil || lease.state == nil {
 		return
 	}
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	if lease.released || lease.budget == nil {
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.released || state.invalid || state.budget == nil {
 		return
 	}
-	lease.budget.mu.Lock()
-	if lease.size <= lease.budget.used {
-		lease.budget.used -= lease.size
-	} else {
-		// Private counters cannot normally reach this branch. Saturating at zero
-		// prevents corrupted ownership from creating capacity by underflow.
-		lease.budget.used = 0
+	state.budget.mu.Lock()
+	if state.size > state.budget.used {
+		state.invalid = true
+		state.budget.mu.Unlock()
+		return
 	}
-	lease.budget.mu.Unlock()
-	lease.size = 0
-	lease.released = true
+	state.budget.used -= state.size
+	state.budget.mu.Unlock()
+	state.size = 0
+	state.released = true
 }
 
 // Size returns this lease's currently owned byte count.
 func (lease *PayloadLease) Size() int64 {
-	if lease == nil {
+	if lease == nil || lease.state == nil {
 		return 0
 	}
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	return lease.size
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.size
 }
