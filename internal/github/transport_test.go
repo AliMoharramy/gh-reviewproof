@@ -1194,6 +1194,388 @@ func TestRetryAdmissionRechecksCapacityAfterInterveningRequest(t *testing.T) {
 	}
 }
 
+func TestLogicalOperationBlocksAttemptTransitionDuringRetryBackoff(t *testing.T) {
+	target := testTarget(t)
+	budget := testBudget(t)
+	var retryPhase atomic.Bool
+	var retryAttempts atomic.Int32
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		if !retryPhase.Load() {
+			return successResponse(request, []byte(`{}`)), nil
+		}
+		if retryAttempts.Add(1) == 1 {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	final, err := client.FinalRepository(context.Background(), target)
+	if err != nil {
+		t.Fatalf("seed finalization marker: %v", err)
+	}
+	final.Payload.Release()
+	retryPhase.Store(true)
+
+	sleepEntered := make(chan struct{})
+	releaseSleep := make(chan struct{})
+	client.sleep = func(ctx context.Context, _ time.Duration) error {
+		close(sleepEntered)
+		select {
+		case <-releaseSleep:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	type result struct {
+		response Response
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		response, callErr := client.GetRepository(context.Background(), target)
+		done <- result{response: response, err: callErr}
+	}()
+	<-sleepEntered
+
+	if budget.RestartFits(context.Background(), 0, 0) {
+		t.Error("RestartFits accepted a transition while the logical operation was in retry backoff")
+	}
+	budget.mu.Lock()
+	requestsBefore := budget.requests
+	markerBefore := budget.finalizationRequests[OperationRepository]
+	restartedBefore := budget.restarted
+	budget.mu.Unlock()
+	transitionErr := budget.BeginNextAttempt(context.Background(), 0, 0)
+	if !HasErrorClass(transitionErr, ErrorResourceLimit) {
+		t.Errorf("BeginNextAttempt during backoff error = %v, want resource limit", transitionErr)
+	}
+	budget.mu.Lock()
+	requestsAfter := budget.requests
+	markerAfter := budget.finalizationRequests[OperationRepository]
+	restartedAfter := budget.restarted
+	budget.mu.Unlock()
+	if requestsAfter != requestsBefore || markerAfter != markerBefore || restartedAfter != restartedBefore {
+		t.Errorf("rejected transition mutated state: requests %d->%d marker %t->%t restarted %t->%t", requestsBefore, requestsAfter, markerBefore, markerAfter, restartedBefore, restartedAfter)
+	}
+
+	close(releaseSleep)
+	completed := <-done
+	if completed.response.Payload != nil {
+		completed.response.Payload.Release()
+	}
+	if completed.err != nil || retryAttempts.Load() != 2 {
+		t.Errorf("original retry did not complete before transition: error=%v attempts=%d", completed.err, retryAttempts.Load())
+	}
+	if transitionErr != nil {
+		if err := budget.BeginNextAttempt(context.Background(), 0, 0); err != nil {
+			t.Errorf("transition after logical operation completed: %v", err)
+		}
+	}
+}
+
+type blockingReadFailureBody struct {
+	ctx                 context.Context
+	closeEntered        chan struct{}
+	releaseClose        chan struct{}
+	canceledBeforeClose atomic.Bool
+}
+
+func (*blockingReadFailureBody) Read([]byte) (int, error) {
+	return 0, errors.New("synthetic body read failure")
+}
+
+func (body *blockingReadFailureBody) Close() error {
+	body.canceledBeforeClose.Store(body.ctx.Err() != nil)
+	close(body.closeEntered)
+	<-body.releaseClose
+	return nil
+}
+
+func TestLogicalOperationBlocksAttemptTransitionDuringResponseCleanup(t *testing.T) {
+	budget := testBudget(t)
+	target := testTarget(t)
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	body := &blockingReadFailureBody{closeEntered: closeEntered, releaseClose: releaseClose}
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		body.ctx = request.Context()
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: -1, Request: request}, nil
+	})
+	budget.mu.Lock()
+	budget.finalizationRequests[OperationRepository] = true
+	budget.mu.Unlock()
+	type result struct{ err error }
+	done := make(chan result, 1)
+	go func() {
+		_, err := client.GetRepository(context.Background(), target)
+		done <- result{err: err}
+	}()
+	<-closeEntered
+	if !body.canceledBeforeClose.Load() {
+		t.Error("attempt context was not canceled before incomplete response Body.Close")
+	}
+	if budget.RestartFits(context.Background(), 0, 0) {
+		t.Error("RestartFits accepted a transition while response cleanup was blocked")
+	}
+	budget.mu.Lock()
+	requestsBefore := budget.requests
+	markerBefore := budget.finalizationRequests[OperationRepository]
+	restartedBefore := budget.restarted
+	budget.mu.Unlock()
+	transitionErr := budget.BeginNextAttempt(context.Background(), 0, 0)
+	if !HasErrorClass(transitionErr, ErrorResourceLimit) {
+		t.Errorf("BeginNextAttempt during response cleanup error = %v, want resource limit", transitionErr)
+	}
+	budget.mu.Lock()
+	requestsAfter := budget.requests
+	markerAfter := budget.finalizationRequests[OperationRepository]
+	restartedAfter := budget.restarted
+	budget.mu.Unlock()
+	if requestsAfter != requestsBefore || markerAfter != markerBefore || restartedAfter != restartedBefore {
+		t.Errorf("rejected cleanup transition mutated state: requests %d->%d marker %t->%t restarted %t->%t", requestsBefore, requestsAfter, markerBefore, markerAfter, restartedBefore, restartedAfter)
+	}
+	close(releaseClose)
+	completed := <-done
+	if !HasErrorClass(completed.err, ErrorInvalidResponse) {
+		t.Errorf("failed response cleanup result = %v, want invalid response", completed.err)
+	}
+	if transitionErr != nil {
+		if err := budget.BeginNextAttempt(context.Background(), 0, 0); err != nil {
+			t.Errorf("transition after response cleanup completed: %v", err)
+		}
+	}
+}
+
+func assertAttemptTransitionAfterCompletion(t *testing.T, budget *InvocationBudget) {
+	t.Helper()
+	if err := budget.BeginNextAttempt(context.Background(), 0, 0); err != nil {
+		t.Fatalf("attempt transition after completed operation: %v", err)
+	}
+}
+
+func TestLogicalOperationOwnershipIsReleasedOnAllExitPaths(t *testing.T) {
+	target := testTarget(t)
+	t.Run("success", func(t *testing.T) {
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return successResponse(request, []byte(`{}`)), nil
+		})
+		response, err := client.GetRepository(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Payload.Release()
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("admission rejection", func(t *testing.T) {
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return successResponse(request, []byte(`{}`)), nil
+		})
+		response, err := client.FinalRepository(context.Background(), target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Payload.Release()
+		if _, err := client.FinalRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+			t.Fatalf("duplicate final read error = %v", err)
+		}
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("non-retryable failure", func(t *testing.T) {
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		})
+		if _, err := client.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorNotFoundOrHidden) {
+			t.Fatalf("non-retryable result = %v", err)
+		}
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("retry exhaustion", func(t *testing.T) {
+		budget := testBudget(t)
+		var attempts int
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			attempts++
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		})
+		client.sleep = func(context.Context, time.Duration) error { return nil }
+		if _, err := client.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorTransientTransport) || attempts != 3 {
+			t.Fatalf("retry exhaustion: attempts=%d error=%v", attempts, err)
+		}
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("backoff cancellation", func(t *testing.T) {
+		budget := testBudget(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ignored")), Request: request}, nil
+		})
+		client.sleep = func(context.Context, time.Duration) error {
+			cancel()
+			return context.Canceled
+		}
+		if _, err := client.GetRepository(ctx, target); !HasErrorClass(err, ErrorCanceled) {
+			t.Fatalf("backoff cancellation result = %v", err)
+		}
+		cancel()
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("response-size rejection", func(t *testing.T) {
+		budget := testBudget(t)
+		body := &trackingBody{Reader: strings.NewReader("ignored")}
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: maxResponsePayloadBytes + 1, Request: request}, nil
+		})
+		if _, err := client.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) || !body.closed {
+			t.Fatalf("response-size rejection: closed=%t error=%v", body.closed, err)
+		}
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("retained-budget rejection", func(t *testing.T) {
+		budget := testBudget(t)
+		lease, err := budget.RetainedPayloads().Reserve(retainedPayloadLimit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return successResponse(request, []byte(`{}`)), nil
+		})
+		if _, err := client.GetRepository(context.Background(), target); !HasErrorClass(err, ErrorResourceLimit) {
+			t.Fatalf("retained-budget rejection = %v", err)
+		}
+		lease.Release()
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+	t.Run("caller deadline", func(t *testing.T) {
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			return successResponse(request, []byte(`{}`)), nil
+		})
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		if _, err := client.GetRepository(ctx, target); !HasErrorClass(err, ErrorDeadline) {
+			t.Fatalf("expired caller result = %v", err)
+		}
+		assertAttemptTransitionAfterCompletion(t, budget)
+	})
+}
+
+func TestConcurrentLogicalOperationsAndAttemptTransitionsDoNotOverlap(t *testing.T) {
+	budget := testBudget(t)
+	var exchanges atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		if exchanges.Add(1) == 1 {
+			close(firstEntered)
+			<-releaseFirst
+		}
+		return successResponse(request, []byte(`{}`)), nil
+	})
+	target := testTarget(t)
+	type responseResult struct {
+		response Response
+		err      error
+	}
+	firstDone := make(chan responseResult, 1)
+	go func() {
+		response, err := client.GetRepository(context.Background(), target)
+		firstDone <- responseResult{response: response, err: err}
+	}()
+	<-firstEntered
+	if budget.RestartFits(context.Background(), 0, 0) {
+		t.Fatal("RestartFits accepted active logical work")
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var transitionRejected atomic.Int32
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := budget.BeginNextAttempt(context.Background(), 0, 0)
+			if HasErrorClass(err, ErrorResourceLimit) {
+				transitionRejected.Add(1)
+			} else {
+				t.Errorf("transition during active work error = %v", err)
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			response, err := client.GetRepository(context.Background(), target)
+			if err != nil {
+				t.Errorf("concurrent operation error = %v", err)
+				return
+			}
+			response.Payload.Release()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if transitionRejected.Load() != workers {
+		t.Fatalf("transitions rejected=%d, want %d", transitionRejected.Load(), workers)
+	}
+	close(releaseFirst)
+	first := <-firstDone
+	if first.err != nil {
+		t.Fatalf("first operation error = %v", first.err)
+	}
+	first.response.Payload.Release()
+	requestsBeforeTransitions := budget.RequestCount()
+
+	start = make(chan struct{})
+	var transitionSucceeded atomic.Int32
+	var transitionRejectedAfterCompletion atomic.Int32
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			err := budget.BeginNextAttempt(context.Background(), 0, 0)
+			if err == nil {
+				transitionSucceeded.Add(1)
+			} else if HasErrorClass(err, ErrorResourceLimit) {
+				transitionRejectedAfterCompletion.Add(1)
+			} else {
+				t.Errorf("concurrent post-completion transition error = %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if transitionSucceeded.Load() != 1 || transitionRejectedAfterCompletion.Load() != workers-1 {
+		t.Fatalf("post-completion transitions: succeeded=%d rejected=%d", transitionSucceeded.Load(), transitionRejectedAfterCompletion.Load())
+	}
+	if budget.RequestCount() != requestsBeforeTransitions {
+		t.Fatalf("attempt transitions changed request count: %d -> %d", requestsBeforeTransitions, budget.RequestCount())
+	}
+}
+
+func TestValidateNextCommentsPagePageOneReconstructsCanonicalFirstPage(t *testing.T) {
+	target := testTarget(t)
+	page, err := ValidateNextCommentsPage(target, "https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=1")
+	if err != nil || page.Page() != 1 {
+		t.Fatalf("page-1 validation = %d, %v", page.Page(), err)
+	}
+	route, err := commentsRoute(target, page.Page())
+	if err != nil || !validateRequestSpec(route) {
+		t.Fatalf("canonical page-1 route = %#v, %v", route, err)
+	}
+	query, err := url.ParseQuery(route.url.RawQuery)
+	if err != nil || len(query) != 1 || query.Get("per_page") != "100" {
+		t.Fatalf("page-1 canonical query = %q, %v", route.url.RawQuery, err)
+	}
+	if _, exists := query["page"]; exists {
+		t.Fatalf("canonical page 1 contains explicit page parameter: %q", route.url.RawQuery)
+	}
+}
+
 func TestEarlierContextDeadlineAndRestartFitArePreserved(t *testing.T) {
 	start := time.Now()
 	budget, err := NewInvocationBudget(start.Add(50 * time.Second))

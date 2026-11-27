@@ -341,7 +341,15 @@ func (client *Client) ThreadComments(ctx context.Context, threadID string, curso
 }
 
 func (client *Client) execute(ctx context.Context, spec requestSpec, finalization bool) (Response, error) {
-	if client == nil || ctx == nil || client.budget == nil || client.httpClient == nil || !validateRequestSpec(spec) {
+	if client == nil || ctx == nil || client.budget == nil || client.httpClient == nil {
+		return Response{}, transportError(ErrorUnsafeDestination, spec.operation, 0, 0)
+	}
+	operation, err := client.budget.beginOperation(ctx, spec.operation)
+	if err != nil {
+		return Response{}, err
+	}
+	defer operation.release()
+	if !validateRequestSpec(spec) {
 		return Response{}, transportError(ErrorUnsafeDestination, spec.operation, 0, 0)
 	}
 	if class := contextErrorClass(ctx.Err()); class != "" {

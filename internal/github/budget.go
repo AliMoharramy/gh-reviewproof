@@ -34,6 +34,7 @@ type InvocationBudget struct {
 	deadline             time.Time
 	requests             int
 	inFlight             int
+	activeOperations     int
 	restarted            bool
 	finalizationRequests map[Operation]bool
 	diagnostics          []RequestDiagnostic
@@ -108,7 +109,7 @@ func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequest
 	}
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
-	if budget.restarted || budget.inFlight != 0 || ordinaryRequests > ordinaryRequestLimit ||
+	if budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
 		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
 		return false
 	}
@@ -126,6 +127,8 @@ func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequest
 // deadline, total request count and retained-payload budget; only the per-
 // attempt final-read markers are refreshed. The transition is deliberately
 // narrow and does not implement restart orchestration.
+// Future C17 orchestration must join all of its workers before calling this
+// method; the budget can only track logical operations that entered execute.
 func (budget *InvocationBudget) BeginNextAttempt(ctx context.Context, ordinaryRequests int, estimatedDuration time.Duration) error {
 	if budget == nil || ctx == nil || ordinaryRequests < 0 || estimatedDuration < 0 {
 		return transportError(ErrorInvalidInput, OperationBudget, 0, 0)
@@ -135,7 +138,7 @@ func (budget *InvocationBudget) BeginNextAttempt(ctx context.Context, ordinaryRe
 	}
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
-	if budget.restarted || budget.inFlight != 0 || ordinaryRequests > ordinaryRequestLimit ||
+	if budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
 		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
 		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
@@ -151,6 +154,46 @@ func (budget *InvocationBudget) BeginNextAttempt(ctx context.Context, ordinaryRe
 	budget.restarted = true
 	budget.finalizationRequests = make(map[Operation]bool, finalRequestReserve)
 	return nil
+}
+
+// logicalOperation keeps attempt-transition ownership from transport entry
+// through all exchanges, retry waits, response cleanup and the final return.
+type logicalOperation struct {
+	budget     *InvocationBudget
+	releaseOne *sync.Once
+}
+
+func (budget *InvocationBudget) beginOperation(ctx context.Context, operation Operation) (logicalOperation, error) {
+	if budget == nil || ctx == nil {
+		return logicalOperation{}, transportError(ErrorInvalidInput, operation, 0, 0)
+	}
+	if !validOperation(operation) {
+		return logicalOperation{}, transportError(ErrorUnsafeDestination, operation, 0, 0)
+	}
+	if class := contextErrorClass(ctx.Err()); class != "" {
+		return logicalOperation{}, transportError(class, operation, 0, 0)
+	}
+	budget.mu.Lock()
+	if class := contextErrorClass(ctx.Err()); class != "" {
+		budget.mu.Unlock()
+		return logicalOperation{}, transportError(class, operation, 0, 0)
+	}
+	budget.activeOperations++
+	budget.mu.Unlock()
+	return logicalOperation{budget: budget, releaseOne: &sync.Once{}}, nil
+}
+
+func (operation logicalOperation) release() {
+	if operation.budget == nil || operation.releaseOne == nil {
+		return
+	}
+	operation.releaseOne.Do(func() {
+		operation.budget.mu.Lock()
+		if operation.budget.activeOperations > 0 {
+			operation.budget.activeOperations--
+		}
+		operation.budget.mu.Unlock()
+	})
 }
 
 type requestAdmission struct {

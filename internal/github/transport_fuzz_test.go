@@ -12,6 +12,7 @@ import (
 
 func FuzzValidateNextCommentsPage(f *testing.F) {
 	f.Add("https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2")
+	f.Add("https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=1")
 	f.Add("https://api.github.com.evil.example/repos/Owner/Repo_Name/pulls/42/comments?per_page=100&page=2")
 	f.Add("https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments/%2f?per_page=100&page=2")
 	target, err := domain.NewTarget("Owner", "Repo_Name", 42)
@@ -33,9 +34,18 @@ func FuzzValidateNextCommentsPage(f *testing.F) {
 			t.Fatalf("accepted page reconstructed an unsafe route: route=%#v err=%v", route, err)
 		}
 		query, err := url.ParseQuery(route.url.RawQuery)
-		if err != nil || len(query) != 2 || len(query["per_page"]) != 1 || query.Get("per_page") != "100" ||
-			len(query["page"]) != 1 || query.Get("page") != strconv.Itoa(page.Page()) {
+		if err != nil || len(query["per_page"]) != 1 || query.Get("per_page") != "100" {
 			t.Fatalf("accepted page reconstructed unexpected query %q: %v", route.url.RawQuery, err)
+		}
+		if page.Page() == 1 {
+			if len(query) != 1 {
+				t.Fatalf("page 1 reconstructed unexpected query %q", route.url.RawQuery)
+			}
+			if _, exists := query["page"]; exists {
+				t.Fatalf("page 1 reconstructed an explicit page parameter: %q", route.url.RawQuery)
+			}
+		} else if len(query) != 2 || len(query["page"]) != 1 || query.Get("page") != strconv.Itoa(page.Page()) {
+			t.Fatalf("later page reconstructed unexpected query %q", route.url.RawQuery)
 		}
 	})
 }
