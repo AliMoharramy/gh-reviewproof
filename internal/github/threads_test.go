@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 )
 
 func TestCollectReviewThreadsPaginatesOuterAndNestedConnections(t *testing.T) {
@@ -282,6 +286,169 @@ func TestDecodeGraphQLEnvelopePresenceAndStrictShape(t *testing.T) {
 			}
 			if got.dataState != test.wantData || got.errorsState != test.wantErrors || got.accessClass != test.wantClass {
 				t.Fatalf("data=%q errors=%d access=%q", got.dataState, got.errorsState, got.accessClass)
+			}
+		})
+	}
+}
+
+func TestDecodeGraphQLEnvelopePreservesEarlierAccessErrorWhenLaterErrorIsMalformed(t *testing.T) {
+	body := []byte(`{"data":{"repository":{"pullRequest":123}},"errors":[{"path":["repository","pullRequest"],"extensions":{"code":"FORBIDDEN"}},null]}`)
+	envelope, err := decodeGraphQLEnvelope(body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envelope.errorsState != graphqlErrorsMalformed || envelope.errorCount != 1 ||
+		graphqlOperationAccessClass(envelope, "repository", "pullRequest") != ErrorPermissionDenied {
+		t.Fatalf("errors=%d state=%d access=%q", envelope.errorCount, envelope.errorsState,
+			graphqlOperationAccessClass(envelope, "repository", "pullRequest"))
+	}
+}
+
+func TestGraphQLConflictingStructuredAccessCodesAreNotOverwritten(t *testing.T) {
+	body := []byte(`{"data":null,"errors":[{"path":["repository","pullRequest"],"type":"FORBIDDEN","extensions":{"code":"NOT_FOUND"}}]}`)
+	envelope, err := decodeGraphQLEnvelope(body, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envelope.errorCount != 1 || !envelope.errors[0].codeConflict ||
+		graphqlOperationAccessClass(envelope, "repository", "pullRequest") != "" {
+		t.Fatalf("count=%d conflict=%t access=%q", envelope.errorCount, envelope.errors[0].codeConflict,
+			graphqlOperationAccessClass(envelope, "repository", "pullRequest"))
+	}
+}
+
+func TestCollectReviewThreadsTargetDenialPrecedesMalformedPageData(t *testing.T) {
+	tests := []struct {
+		name  string
+		outer bool
+	}{
+		{name: "outer target", outer: true},
+		{name: "nested node target", outer: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			budget := testBudget(t)
+			requests := 0
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				requests++
+				if test.outer {
+					return successResponse(request, []byte(`{"data":{"repository":{"pullRequest":123}},"errors":[{"path":["repository","pullRequest"],"extensions":{"code":"FORBIDDEN"}}]}`)), nil
+				}
+				if requests == 1 {
+					return successResponse(request, testOuterThreadPage([]string{
+						testThreadNode("thread-A", testCommentsConnection([]string{
+							testThreadComment("comment-root", "1", "null"),
+						}, true, `"nested"`)),
+					}, false, "null", "PR_node", testHeadSHA, "")), nil
+				}
+				return successResponse(request, []byte(`{"data":{"node":123},"errors":[{"path":["node"],"extensions":{"code":"FORBIDDEN"}}]}`)), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			wantRequests := 1
+			if !test.outer {
+				wantRequests = 2
+			}
+			if err == nil || requests != wantRequests || collection.Coverage() != ThreadCollectionFatal ||
+				!collectionHasThreadIssue(collection, ThreadIssuePermissionDenied) || collection.ThreadCount() != 0 ||
+				collection.CommentCount() != 0 || budget.RetainedPayloads().Used() != 0 {
+				t.Fatalf("requests=%d coverage=%q threads=%d comments=%d bytes=%d issues=%v err=%v", requests,
+					collection.Coverage(), collection.ThreadCount(), collection.CommentCount(), budget.RetainedPayloads().Used(), collection.Issues(), err)
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsLocalizedForbiddenFieldPreservesUnrelatedEvidence(t *testing.T) {
+	requests := 0
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-affected", testCommentsConnection(nil, false, "null")),
+		testThreadNode("thread-sibling", testCommentsConnection(nil, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA,
+		`,"errors":[{"path":["repository","pullRequest","reviewThreads","nodes",0,"isResolved"],"extensions":{"code":"FORBIDDEN"}}]`)
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial || collection.ThreadCount() != 2 ||
+		!collectionHasThreadIssue(collection, ThreadIssuePartialGraphQLErrors) {
+		t.Fatalf("requests=%d coverage=%q threads=%d issues=%v err=%v", requests,
+			collection.Coverage(), collection.ThreadCount(), collection.Issues(), err)
+	}
+	affected, _ := collection.ThreadAt(0)
+	sibling, _ := collection.ThreadAt(1)
+	if affected.IsResolved().State() != ThreadFieldError || sibling.IsResolved().State() != ThreadFieldValid {
+		t.Fatalf("localized error affected=%q sibling=%q", affected.IsResolved().State(), sibling.IsResolved().State())
+	}
+}
+
+func TestCollectReviewThreadsFatalAccessAnd401SurviveFullIssueBuffer(t *testing.T) {
+	for _, denial := range []bool{false, true} {
+		t.Run(map[bool]string{false: "transport 401", true: "GraphQL denial"}[denial], func(t *testing.T) {
+			budget := testBudget(t)
+			unrelated, err := budget.RetainedPayloads().Reserve(97)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unrelated.Release()
+			nodes := make([]string, 0, maxGraphQLPageNodes)
+			for index := 0; index < maxGraphQLPageNodes; index++ {
+				nodes = append(nodes, testThreadNode(fmt.Sprintf("thread-%d", index), testCommentsConnection([]string{
+					testThreadComment("", fmt.Sprint(index+1), "null"),
+				}, false, "null")))
+			}
+			requests := 0
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					return successResponse(request, testOuterThreadPage(nodes, true, `"outer-next"`, "PR_node", testHeadSHA, "")), nil
+				}
+				if !denial {
+					return &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header),
+						Body: io.NopCloser(strings.NewReader("synthetic auth failure")), Request: request}, nil
+				}
+				return successResponse(request, []byte(`{"data":{"repository":{"pullRequest":123}},"errors":[{"path":["repository","pullRequest"],"extensions":{"code":"FORBIDDEN"}},null]}`)), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			wantIssue := ThreadIssueAuthenticationRejected
+			if denial {
+				wantIssue = ThreadIssuePermissionDenied
+			}
+			if err == nil || requests != 2 || collection.Coverage() != ThreadCollectionFatal ||
+				collection.ThreadCount() != 0 || collection.CommentCount() != 0 || collection.PRObservationCount() != 0 ||
+				!collectionHasThreadIssue(collection, wantIssue) || collection.state.issueCount != maxThreadIssues ||
+				budget.RetainedPayloads().Used() != unrelated.Size() {
+				t.Fatalf("requests=%d coverage=%q threads=%d comments=%d PRs=%d issues=%v bytes=%d unrelated=%d err=%v", requests,
+					collection.Coverage(), collection.ThreadCount(), collection.CommentCount(), collection.PRObservationCount(),
+					collection.Issues(), budget.RetainedPayloads().Used(), unrelated.Size(), err)
+			}
+			reviewErr, ok := err.(*ReviewThreadsCollectionError)
+			if !ok || reviewErr.issue != wantIssue || !reviewErr.Fatal() {
+				t.Fatalf("fatal error classification=%#v, want %q", err, wantIssue)
 			}
 		})
 	}
@@ -613,6 +780,158 @@ func TestCollectReviewThreadsPreservesPRAndCommentIdentityConflicts(t *testing.T
 		if !observation.IdentityConflict() || !observation.HeadConflict() {
 			t.Fatalf("PR observation %d conflicts id=%t head=%t", index, observation.IdentityConflict(), observation.HeadConflict())
 		}
+	}
+}
+
+func TestCollectReviewThreadsRejectsUnadmittedPRNodeIdentity(t *testing.T) {
+	tests := []struct {
+		name      string
+		mutate    func([]byte) []byte
+		wantState ThreadFieldState
+		wantIssue ThreadIssueKind
+	}{
+		{
+			name: "missing id",
+			mutate: func(body []byte) []byte {
+				return []byte(strings.Replace(string(body), `"id":"PR_node",`, "", 1))
+			},
+			wantState: ThreadFieldMissing,
+			wantIssue: ThreadIssuePullRequestIDUnavailable,
+		},
+		{
+			name: "malformed id",
+			mutate: func(body []byte) []byte {
+				return []byte(strings.Replace(string(body), `"id":"PR_node"`, `"id":123`, 1))
+			},
+			wantState: ThreadFieldInvalid,
+			wantIssue: ThreadIssueInvalidPullRequestID,
+		},
+		{
+			name: "error affected id",
+			mutate: func(body []byte) []byte {
+				return append(body[:len(body)-1], []byte(`,"errors":[{"path":["repository","pullRequest","id"]}]}`)...)
+			},
+			wantState: ThreadFieldError,
+			wantIssue: ThreadIssuePullRequestIDUnavailable,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			body := testOuterThreadPage([]string{
+				testThreadNode("thread-unadmitted", testCommentsConnection([]string{
+					testThreadComment("comment-unadmitted", "1", "null"),
+				}, false, "null")),
+			}, true, `"outer-next"`, "PR_node", testHeadSHA, "")
+			body = test.mutate(body)
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				requests++
+				return successResponse(request, body), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			observation, ok := collection.PRObservationAt(0)
+			if err == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
+				collection.ThreadCount() != 0 || collection.CommentCount() != 0 || collection.OuterCoverage() != ThreadEnumerationPartial ||
+				!ok || observation.NodeID().State() != test.wantState || !collectionHasThreadIssue(collection, test.wantIssue) {
+				t.Fatalf("requests=%d coverage=%q outer=%q threads=%d comments=%d pr=%+v issues=%v err=%v", requests,
+					collection.Coverage(), collection.OuterCoverage(), collection.ThreadCount(), collection.CommentCount(), observation,
+					collection.Issues(), err)
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsPRNodeConflictQuarantinesCurrentPage(t *testing.T) {
+	requests := 0
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-first", testCommentsConnection([]string{
+					testThreadComment("comment-first", "1", "null"),
+				}, false, "null")),
+			}, true, `"outer-next"`, "PR_node", testHeadSHA, "")), nil
+		}
+		if requests == 2 {
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-untrusted", testCommentsConnection([]string{
+					testThreadComment("comment-untrusted", "2", "null"),
+				}, false, "null")),
+			}, true, `"must-not-request"`, "PR_other", testOwnerSHA, "")), nil
+		}
+		t.Fatalf("unexpected request %d", requests)
+		return nil, nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 2 || collection.Coverage() != ThreadCollectionPartial ||
+		collection.OuterCoverage() != ThreadEnumerationPartial || collection.ThreadCount() != 1 || collection.CommentCount() != 1 ||
+		collection.PRObservationCount() != 2 || !collectionHasThreadIssue(collection, ThreadIssuePullRequestIDConflict) {
+		t.Fatalf("requests=%d coverage=%q outer=%q threads=%d comments=%d PRs=%d issues=%v err=%v", requests,
+			collection.Coverage(), collection.OuterCoverage(), collection.ThreadCount(), collection.CommentCount(),
+			collection.PRObservationCount(), collection.Issues(), err)
+	}
+	thread, _ := collection.ThreadAt(0)
+	comment, _ := collection.CommentAt(0)
+	if id, ok := thread.NodeID().Value(); !ok || id != "thread-first" {
+		t.Fatalf("retained thread id=%q valid=%t", id, ok)
+	}
+	if id, ok := comment.NodeID().Value(); !ok || id != "comment-first" {
+		t.Fatalf("retained comment id=%q valid=%t", id, ok)
+	}
+	for index := 0; index < collection.PRObservationCount(); index++ {
+		observation, _ := collection.PRObservationAt(index)
+		if !observation.IdentityConflict() {
+			t.Fatalf("PR observation %d was not marked conflicted", index)
+		}
+	}
+}
+
+func TestCollectReviewThreadsHeadMismatchPreservesSourceObservations(t *testing.T) {
+	requests := 0
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, testOuterThreadPage([]string{
+			testThreadNode("thread-A", testCommentsConnection([]string{
+				testThreadComment("comment-A", "1", "null"),
+			}, false, "null")),
+		}, false, "null", "PR_node", testOwnerSHA, "")), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.ThreadCount() != 1 || collection.CommentCount() != 1 ||
+		collection.Coverage() != ThreadCollectionPartial || !collectionHasThreadIssue(collection, ThreadIssueHeadMismatch) {
+		t.Fatalf("requests=%d coverage=%q threads=%d comments=%d issues=%v err=%v", requests,
+			collection.Coverage(), collection.ThreadCount(), collection.CommentCount(), collection.Issues(), err)
+	}
+	prObservation, ok := collection.PRObservationAt(0)
+	if !ok || !prObservation.HeadConflict() {
+		t.Fatalf("head observation missing conflict: %+v", prObservation)
+	}
+	if head, valid := prObservation.HeadSHA().Value(); !valid || head.String() != testOwnerSHA {
+		t.Fatalf("GraphQL head=%q valid=%t", head.String(), valid)
 	}
 }
 
@@ -1064,6 +1383,783 @@ func TestCollectReviewThreadsRetainedBudgetFailurePreservesUnrelatedLease(t *tes
 	if err == nil || requests != 0 || collection.Coverage() != ThreadCollectionPartial ||
 		!collectionHasThreadIssue(collection, ThreadIssueResourceLimit) || budget.RetainedPayloads().Used() != retainedPayloadLimit {
 		t.Fatalf("requests=%d coverage=%q issues=%v bytes=%d err=%v", requests, collection.Coverage(), collection.Issues(), budget.RetainedPayloads().Used(), err)
+	}
+}
+
+func TestCollectReviewThreadsEmbeddedConnectionErrorsInvalidateAffectedState(t *testing.T) {
+	tests := []struct {
+		name           string
+		connectionPath string
+		wantComments   int
+	}{
+		{
+			name:           "hasNextPage",
+			connectionPath: `"repository","pullRequest","reviewThreads","nodes",0,"comments","pageInfo","hasNextPage"`,
+			wantComments:   1,
+		},
+		{
+			name:           "endCursor",
+			connectionPath: `"repository","pullRequest","reviewThreads","nodes",0,"comments","pageInfo","endCursor"`,
+			wantComments:   1,
+		},
+		{
+			name:           "comments ancestor",
+			connectionPath: `"repository","pullRequest","reviewThreads","nodes",0,"comments"`,
+			wantComments:   0,
+		},
+		{
+			name:           "nodes list",
+			connectionPath: `"repository","pullRequest","reviewThreads","nodes",0,"comments","nodes"`,
+			wantComments:   0,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			body := testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-A", "1", "null")}, true, `"nested-cursor"`)),
+			}, false, "null", "PR_node", testHeadSHA,
+				`,"errors":[{"path":[`+test.connectionPath+`]}]`)
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					return successResponse(request, body), nil
+				}
+				return successResponse(request, testNestedThreadPage("thread-A", nil, false, "null")), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			if err == nil || requests != 1 || collection.OuterCoverage() != ThreadEnumerationComplete ||
+				collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.CommentCount() != test.wantComments {
+				t.Fatalf("requests=%d outer=%q nested=%q comments=%d issues=%v err=%v", requests,
+					collection.OuterCoverage(), collection.NestedCoverage(0), collection.CommentCount(), collection.Issues(), err)
+			}
+			if test.wantComments == 1 {
+				comment, ok := collection.CommentAt(0)
+				if !ok || comment.NodeID().State() != ThreadFieldValid || comment.ReplyToNodeID().State() != ThreadFieldNull {
+					t.Fatalf("independent comment evidence lost: ok=%t id=%q reply=%q", ok, comment.NodeID().State(), comment.ReplyToNodeID().State())
+				}
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsNestedWholeCommentErrorsInvalidateOnlyThatComment(t *testing.T) {
+	tests := []struct {
+		name   string
+		errors string
+	}{
+		{
+			name:   "whole node before field",
+			errors: `[{"path":["node","comments","nodes",0]},{"path":["node","comments","nodes",0,"author","login"]}]`,
+		},
+		{
+			name:   "field before whole node",
+			errors: `[{"path":["node","comments","nodes",0,"author","login"]},{"path":["node","comments","nodes",0]}]`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				requests++
+				if requests == 1 {
+					body := testOuterThreadPage([]string{
+						testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-root", "1", "null")}, true, `"nested-cursor"`)),
+					}, false, "null", "PR_node", testHeadSHA, "")
+					return successResponse(request, body), nil
+				}
+				body := testNestedThreadPage("thread-A", []string{
+					testThreadComment("comment-affected", "2", "null"),
+					testThreadComment("comment-sibling", "3", `{"id":"comment-root"}`),
+				}, false, "null")
+				body = append(body[:len(body)-1], []byte(`,"errors":`+test.errors+`}`)...)
+				return successResponse(request, body), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			if err == nil || requests != 2 || collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.CommentCount() != 3 {
+				t.Fatalf("requests=%d nested=%q comments=%d issues=%v err=%v", requests, collection.NestedCoverage(0), collection.CommentCount(), collection.Issues(), err)
+			}
+			affected, _ := collection.CommentAt(1)
+			if affected.NodeID().State() != ThreadFieldError || affected.AuthorLogin().State() != ThreadFieldError ||
+				affected.CreatedAt().State() != ThreadFieldError || affected.ReplyToNodeID().State() != ThreadFieldError {
+				t.Fatalf("whole-comment error preserved evidence: id=%q author=%q created=%q reply=%q", affected.NodeID().State(), affected.AuthorLogin().State(), affected.CreatedAt().State(), affected.ReplyToNodeID().State())
+			}
+			sibling, _ := collection.CommentAt(2)
+			if id, ok := sibling.NodeID().Value(); !ok || id != "comment-sibling" || sibling.AuthorLogin().State() != ThreadFieldValid || sibling.ReplyToNodeID().State() != ThreadFieldValid {
+				t.Fatalf("unaffected sibling lost evidence: id=%q author=%q reply=%q", sibling.NodeID().State(), sibling.AuthorLogin().State(), sibling.ReplyToNodeID().State())
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsIndexedThreadErrorPreservesUnrelatedSibling(t *testing.T) {
+	requests := 0
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-affected", testCommentsConnection([]string{testThreadComment("comment-hidden", "1", "null")}, true, `"must-not-fetch"`)),
+		testThreadNode("thread-sibling", testCommentsConnection([]string{testThreadComment("comment-sibling", "2", "null")}, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA,
+		`,"errors":[{"path":["repository","pullRequest","reviewThreads","nodes",0]}]`)
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.OuterCoverage() != ThreadEnumerationPartial ||
+		collection.ThreadCount() != 2 || collection.CommentCount() != 1 ||
+		collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.NestedCoverage(1) != ThreadEnumerationComplete {
+		t.Fatalf("requests=%d outer=%q threads=%d comments=%d nested=[%q,%q] issues=%v err=%v", requests,
+			collection.OuterCoverage(), collection.ThreadCount(), collection.CommentCount(), collection.NestedCoverage(0),
+			collection.NestedCoverage(1), collection.Issues(), err)
+	}
+	affected, _ := collection.ThreadAt(0)
+	if affected.NodeID().State() != ThreadFieldError {
+		t.Fatalf("affected thread id state=%q", affected.NodeID().State())
+	}
+	sibling, _ := collection.ThreadAt(1)
+	if id, ok := sibling.NodeID().Value(); !ok || id != "thread-sibling" {
+		t.Fatalf("sibling thread id=%q state=%q", id, sibling.NodeID().State())
+	}
+	comment, _ := collection.CommentAt(0)
+	if id, ok := comment.NodeID().Value(); !ok || id != "comment-sibling" {
+		t.Fatalf("sibling comment id=%q state=%q", id, comment.NodeID().State())
+	}
+}
+
+func TestCollectReviewThreadsRepeatedLogicalThreadCannotUpgradePartialCoverage(t *testing.T) {
+	requests := 0
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		switch requests {
+		case 1:
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-root", "1", "null")}, true, `"thread-cursor"`)),
+			}, true, `"outer-next"`, "PR_node", testHeadSHA, "")), nil
+		case 2:
+			return successResponse(request, []byte(`[]`)), nil
+		case 3:
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-root", "1", "null")}, false, "null")),
+			}, false, "null", "PR_node", testHeadSHA, "")), nil
+		default:
+			t.Fatalf("unexpected request %d", requests)
+			return nil, nil
+		}
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 3 || collection.OuterCoverage() != ThreadEnumerationComplete ||
+		collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.ThreadCount() != 1 ||
+		collection.CommentCount() != 1 || collection.Counts().NestedPagesRequested != 1 {
+		t.Fatalf("requests=%d outer=%q nested=%q threads=%d comments=%d counts=%+v issues=%v err=%v", requests,
+			collection.OuterCoverage(), collection.NestedCoverage(0), collection.ThreadCount(), collection.CommentCount(),
+			collection.Counts(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewThreadsRepeatedEmbeddedConnectionMustBeConsistent(t *testing.T) {
+	t.Run("benign exact repeat stays complete", func(t *testing.T) {
+		requests := 0
+		client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+			requests++
+			page := testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-A", "1", "null")}, false, "null")),
+			}, requests == 1, `"outer-next"`, "PR_node", testHeadSHA, "")
+			return successResponse(request, page), nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		defer collection.Release()
+		counts := collection.Counts()
+		if err != nil || requests != 2 || collection.Coverage() != ThreadCollectionComplete ||
+			collection.NestedCoverage(0) != ThreadEnumerationComplete || collection.ThreadCount() != 1 ||
+			collection.CommentCount() != 1 || counts.ExactDuplicateThreads != 1 || counts.ExactDuplicateComments != 1 {
+			t.Fatalf("requests=%d coverage=%q nested=%q counts=%+v issues=%v err=%v", requests,
+				collection.Coverage(), collection.NestedCoverage(0), counts, collection.Issues(), err)
+		}
+	})
+
+	t.Run("different embedded comments leave nested coverage partial", func(t *testing.T) {
+		requests := 0
+		client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+			requests++
+			commentID := "comment-first"
+			if requests == 2 {
+				commentID = "comment-second"
+			}
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment(commentID, "1", "null")}, false, "null")),
+			}, requests == 1, `"outer-next"`, "PR_node", testHeadSHA, "")), nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		defer collection.Release()
+		if err == nil || requests != 2 || collection.OuterCoverage() != ThreadEnumerationComplete ||
+			collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.ThreadCount() != 1 || collection.CommentCount() != 2 {
+			t.Fatalf("requests=%d outer=%q nested=%q threads=%d comments=%d issues=%v err=%v", requests,
+				collection.OuterCoverage(), collection.NestedCoverage(0), collection.ThreadCount(), collection.CommentCount(),
+				collection.Issues(), err)
+		}
+	})
+}
+
+func TestCollectReviewThreadsConflictedThreadRepeatCannotAuthorizeNestedRequest(t *testing.T) {
+	requests := 0
+	var requestSequence []string
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		var envelope struct {
+			Query     string                     `json:"query"`
+			Variables map[string]json.RawMessage `json:"variables"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&envelope); err != nil {
+			t.Fatal(err)
+		}
+		cursor := "null"
+		if raw := envelope.Variables["cursor"]; string(raw) != "null" {
+			if err := json.Unmarshal(raw, &cursor); err != nil {
+				t.Fatal(err)
+			}
+		}
+		requestSequence = append(requestSequence, string(envelope.Query)+":"+cursor)
+		if envelope.Query == threadCommentsQuery {
+			return successResponse(request, testNestedThreadPage("thread-A", nil, false, "null")), nil
+		}
+		switch cursor {
+		case "null":
+			return successResponse(request, testOuterThreadPage([]string{
+				testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-v1", "1", "null")}, false, "null")),
+			}, true, `"outer-2"`, "PR_node", testHeadSHA, "")), nil
+		case "outer-2":
+			node := testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-v2", "2", "null")}, true, `"nested-cursor"`))
+			node = strings.Replace(node, `"isResolved":false`, `"isResolved":true`, 1)
+			return successResponse(request, testOuterThreadPage([]string{node}, true, `"outer-3"`, "PR_node", testHeadSHA, "")), nil
+		case "outer-3":
+			node := testThreadNode("thread-A", testCommentsConnection([]string{testThreadComment("comment-v2", "2", "null")}, true, `"nested-cursor"`))
+			node = strings.Replace(node, `"isResolved":false`, `"isResolved":true`, 1)
+			return successResponse(request, testOuterThreadPage([]string{node}, false, "null", "PR_node", testHeadSHA, "")), nil
+		default:
+			t.Fatalf("unexpected query/cursor %q/%q", envelope.Query, cursor)
+			return nil, nil
+		}
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 3 || len(requestSequence) != 3 || collection.ThreadCount() != 2 ||
+		collection.Counts().NestedPagesRequested != 0 || collection.NestedCoverage(0) != ThreadEnumerationPartial ||
+		collection.NestedCoverage(1) != ThreadEnumerationPartial {
+		t.Fatalf("requests=%d sequence=%v threads=%d counts=%+v nested=[%q,%q] issues=%v err=%v", requests,
+			requestSequence, collection.ThreadCount(), collection.Counts(), collection.NestedCoverage(0),
+			collection.NestedCoverage(1), collection.Issues(), err)
+	}
+	first, _ := collection.ThreadAt(0)
+	second, _ := collection.ThreadAt(1)
+	if !first.IdentityConflicted() || !second.IdentityConflicted() {
+		t.Fatalf("conflict flags first=%t second=%t", first.IdentityConflicted(), second.IdentityConflicted())
+	}
+}
+
+func TestCollectReviewThreadsIdentityUncertainCommentsMakeMembershipPartial(t *testing.T) {
+	tests := []struct {
+		name  string
+		nodes []string
+	}{
+		{
+			name:  "invalid identity on terminal connection",
+			nodes: []string{testThreadComment("", "1", "null")},
+		},
+		{
+			name:  "same comment id appears under two threads",
+			nodes: []string{testThreadComment("shared-comment", "2", "null")},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			threads := []string{testThreadNode("thread-A", testCommentsConnection(test.nodes, false, "null"))}
+			if test.name == "same comment id appears under two threads" {
+				threads = append(threads, testThreadNode("thread-B", testCommentsConnection(test.nodes, false, "null")))
+			}
+			client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				requests++
+				return successResponse(request, testOuterThreadPage(threads, false, "null", "PR_node", testHeadSHA, "")), nil
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			defer collection.Release()
+			if err == nil || requests != 1 || collection.CommentCount() != len(threads) {
+				t.Fatalf("requests=%d comments=%d threads=%d issues=%v err=%v", requests,
+					collection.CommentCount(), len(threads), collection.Issues(), err)
+			}
+			for index := range threads {
+				if collection.NestedCoverage(index) != ThreadEnumerationPartial {
+					t.Fatalf("thread %d nested coverage=%q", index, collection.NestedCoverage(index))
+				}
+			}
+			if test.name == "same comment id appears under two threads" {
+				for index := range threads {
+					comment, _ := collection.CommentAt(index)
+					if !comment.IdentityConflicted() {
+						t.Fatalf("membership %d was not marked conflicted", index)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsNestedFieldAdoptionIsBudgeted(t *testing.T) {
+	collect := func(t *testing.T, outerPath string, nestedPath string) int64 {
+		t.Helper()
+		budget := testBudget(t)
+		requests := 0
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			requests++
+			if requests == 1 {
+				node := testThreadNode("thread-A", testCommentsConnection([]string{
+					testThreadComment("comment-root", "1", "null"),
+				}, true, `"nested-cursor"`))
+				if outerPath == "missing" {
+					node = strings.Replace(node, `"path":"src/test.go",`, "", 1)
+				} else {
+					node = strings.Replace(node, `"path":"src/test.go"`, `"path":`+outerPath, 1)
+				}
+				node = strings.Replace(node, `"subjectType":"LINE",`, "", 1)
+				return successResponse(request, testOuterThreadPage([]string{node}, false, "null", "PR_node", testHeadSHA, "")), nil
+			}
+			page := string(testNestedThreadPage("thread-A", nil, false, "null"))
+			page = strings.Replace(page, `"path":"src/test.go"`, `"path":`+testJSONString(nestedPath), 1)
+			page = strings.Replace(page, `"subjectType":"LINE"`, `"subjectType":"FUTURE_KIND"`, 1)
+			return successResponse(request, []byte(page)), nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		defer collection.Release()
+		thread, ok := collection.ThreadAt(0)
+		if err == nil || requests != 2 || !ok || thread.Path().State() != ThreadFieldValid {
+			t.Fatalf("requests=%d thread=%#v issues=%v err=%v", requests, thread, collection.Issues(), err)
+		}
+		if subject, valid := thread.SubjectType().ObservedValue(); !valid || subject != "FUTURE_KIND" || thread.SubjectType().State() != ThreadFieldUnsupported {
+			t.Fatalf("unsupported subject type=%q state=%q valid=%t", subject, thread.SubjectType().State(), valid)
+		}
+		return collection.state.lease.Size()
+	}
+
+	longPath := strings.Repeat("p", 512)
+	for _, test := range []struct {
+		name      string
+		outerPath string
+	}{
+		{name: "missing path", outerPath: "missing"},
+		{name: "invalid path", outerPath: "123"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			shortSize := collect(t, test.outerPath, "src/a.go")
+			longSize := collect(t, test.outerPath, longPath)
+			if delta := longSize - shortSize; delta != int64(len(longPath)-len("src/a.go")) {
+				t.Fatalf("retained lease delta=%d, want path byte delta=%d (short=%d long=%d)", delta,
+					len(longPath)-len("src/a.go"), shortSize, longSize)
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsNestedFieldAdmissionFailurePreservesPriorValueAndLease(t *testing.T) {
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, testOuterThreadPage([]string{
+			testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+		}, false, "null", "PR_node", testHeadSHA, "")), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.threads[0].path = ThreadField[domain.RepoPath]{state: ThreadFieldInvalid}
+
+	longPath := strings.Repeat("p", 1024)
+	nestedBody := testNestedThreadPage("thread-A", nil, false, "null")
+	nestedBody = []byte(strings.Replace(string(nestedBody), `"path":"src/test.go"`, `"path":`+testJSONString(longPath), 1))
+	envelope, err := decodeGraphQLEnvelope(nestedBody, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := decodeNestedThreadPage(envelope, threadCommentAcquisitionLimit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usedBeforeBlocker := budget.RetainedPayloads().Used()
+	competitor, err := budget.RetainedPayloads().Reserve(retainedPayloadLimit - usedBeforeBlocker - 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usedWithBlocker := budget.RetainedPayloads().Used()
+	retained := mergeThreadObservation(collection.state, &threadRetention{}, 0,
+		ReviewThreadObservation{path: nested.thread.path}, 2)
+	if retained || collection.state.threads[0].path.state != ThreadFieldInvalid ||
+		budget.RetainedPayloads().Used() != usedWithBlocker {
+		t.Fatalf("merge retained=%t pathState=%q used=%d before=%d", retained,
+			collection.state.threads[0].path.state, budget.RetainedPayloads().Used(), usedWithBlocker)
+	}
+	collection.Release()
+	if budget.RetainedPayloads().Used() != competitor.Size() {
+		t.Fatalf("collection release disturbed competitor lease: used=%d competitor=%d", budget.RetainedPayloads().Used(), competitor.Size())
+	}
+	competitor.Release()
+	if budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("retained bytes after all releases=%d", budget.RetainedPayloads().Used())
+	}
+}
+
+func TestCollectReviewThreadsAccountsPendingOuterPageDuringNestedRequest(t *testing.T) {
+	budget := testBudget(t)
+	var usedDuringNested int64
+	outerBody := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection([]string{
+			testThreadComment("comment-root", "1", "null"),
+		}, true, `"nested-cursor"`)),
+	}, false, "null", "PR_node", testHeadSHA, "")
+	requests := 0
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests == 1 {
+			return successResponse(request, outerBody), nil
+		}
+		usedDuringNested = budget.RetainedPayloads().Used()
+		return successResponse(request, testNestedThreadPage("thread-A", nil, false, "null")), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	if requests != 2 || usedDuringNested == 0 {
+		t.Fatalf("requests=%d used during nested=%d", requests, usedDuringNested)
+	}
+	pageBytes, ok := threadPageEvidenceReservationSize(len(outerBody), true)
+	if !ok {
+		t.Fatal("outer pending reservation overflow")
+	}
+	usedAfterCollection := budget.RetainedPayloads().Used()
+	wantDelta := pageBytes + int64(len("nested-cursor")) + 4*threadIndexEntryBytes
+	if delta := usedDuringNested - usedAfterCollection; delta != wantDelta {
+		t.Fatalf("pending/cursor accounting delta=%d, want %d; during=%d after=%d", delta, wantDelta,
+			usedDuringNested, usedAfterCollection)
+	}
+	collection.Release()
+	if budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("retained bytes after collection release=%d", budget.RetainedPayloads().Used())
+	}
+}
+
+func TestGraphQLParserValuePreservesCheckpointCancellation(t *testing.T) {
+	interruption := transportError(ErrorCanceled, OperationBudget, 0, 0)
+	checks := 0
+	parser := &graphqlJSONParser{tokens: 63, check: func() error {
+		checks++
+		if checks == 2 {
+			return interruption
+		}
+		return nil
+	}}
+	position := 0
+	if err := parser.value([]byte(`1`), &position, 1); err != interruption {
+		t.Fatalf("value error=%v, want preserved cancellation %v", err, interruption)
+	}
+}
+
+func TestGraphQLParserObjectPreservesMemberCheckpointDeadline(t *testing.T) {
+	interruption := transportError(ErrorDeadline, OperationBudget, 0, 0)
+	checks := 0
+	parser := &graphqlJSONParser{tokens: 63, check: func() error {
+		checks++
+		if checks == 2 {
+			return interruption
+		}
+		return nil
+	}}
+	if _, err := parser.object([]byte(`{"x":1}`), []string{"x"}, 1); err != interruption {
+		t.Fatalf("object error=%v, want preserved deadline %v", err, interruption)
+	}
+}
+
+func TestDecodeGraphQLEnvelopePropagatesInterruptionAfterParsedAccessEvidence(t *testing.T) {
+	body := []byte(`{"data":{},"errors":[{"path":["repository","pullRequest"],"extensions":{"code":"FORBIDDEN"}},{"message":"` +
+		strings.Repeat("x", 8192) + `"}]}`)
+	baselineChecks := 0
+	if _, err := decodeGraphQLEnvelope(body, func() error {
+		baselineChecks++
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	interruption := transportError(ErrorCanceled, OperationBudget, 0, 0)
+	found := false
+	for checkpoint := 1; checkpoint <= baselineChecks; checkpoint++ {
+		checks := 0
+		envelope, err := decodeGraphQLEnvelope(body, func() error {
+			checks++
+			if checks == checkpoint {
+				return interruption
+			}
+			return nil
+		})
+		if err == interruption && envelope.errorCount == 1 {
+			if envelope.errorsState != graphqlErrorsMalformed ||
+				graphqlOperationAccessClass(envelope, "repository", "pullRequest") != ErrorPermissionDenied {
+				t.Fatalf("partial envelope lost access evidence: state=%d count=%d access=%q", envelope.errorsState,
+					envelope.errorCount, graphqlOperationAccessClass(envelope, "repository", "pullRequest"))
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("no controlled checkpoint propagated cancellation after retaining the first structured access error")
+	}
+}
+
+func TestGraphQLParserStringPreservesLongScanDeadline(t *testing.T) {
+	interruption := transportError(ErrorDeadline, OperationBudget, 0, 0)
+	checks := 0
+	parser := &graphqlJSONParser{check: func() error {
+		checks++
+		if checks == 2 {
+			return interruption
+		}
+		return nil
+	}}
+	position := 0
+	input := []byte(`"` + strings.Repeat("a", 8192) + `"`)
+	if err := parser.string(input, &position); err != interruption {
+		t.Fatalf("string error=%v, want preserved deadline %v", err, interruption)
+	}
+}
+
+func TestGraphQLErrorPathPreservesCheckpointCancellation(t *testing.T) {
+	interruption := transportError(ErrorCanceled, OperationBudget, 0, 0)
+	parser := &graphqlJSONParser{check: func() error { return interruption }}
+	_, _, err := parser.path([]byte(`[` + `"node"` + `,` + `"comments"` + `,0]`))
+	if err != interruption {
+		t.Fatalf("path error=%v, want preserved cancellation %v", err, interruption)
+	}
+}
+
+func TestCommentNestedFieldParsingPreservesWorkInterruption(t *testing.T) {
+	interruption := transportError(ErrorResourceLimit, OperationBudget, 0, 0)
+	valid := graphqlJSONField{state: ThreadFieldValid, raw: []byte(`{"login":"reviewer"}`)}
+	parser := &graphqlJSONParser{check: func() error { return interruption }}
+	if _, err := parser.authorLogin(valid); err != interruption {
+		t.Fatalf("author parsing error=%v, want preserved resource limit %v", err, interruption)
+	}
+	parser = &graphqlJSONParser{check: func() error { return interruption }}
+	if _, err := parser.replyTo(graphqlJSONField{state: ThreadFieldValid, raw: []byte(`{"id":"comment-root"}`)}); err != interruption {
+		t.Fatalf("reply parsing error=%v, want preserved resource limit %v", err, interruption)
+	}
+	parser = &graphqlJSONParser{}
+	if field, err := parser.authorLogin(graphqlJSONField{state: ThreadFieldValid, raw: []byte(`{"login":`)}); err != nil || field.state != ThreadFieldInvalid {
+		t.Fatalf("malformed author field=%q error=%v; malformed input should remain a field observation", field.state, err)
+	}
+}
+
+func TestCollectReviewThreadsFinalCheckPreservesPartialEvidenceOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requests := 0
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA,
+		`,"errors":[{"path":["repository","pullRequest","reviewThreads","nodes",0,"isResolved"]}]`)
+	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	clockCalls := 0
+	source, err := NewIdentitySourceWithClock(client, func() time.Time {
+		clockCalls++
+		if clockCalls == 2 {
+			cancel()
+		}
+		return fixedCommentClock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(ctx, testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
+		collection.ThreadCount() != 1 || !collectionHasThreadIssue(collection, ThreadIssueCanceled) {
+		t.Fatalf("requests=%d coverage=%q threads=%d issues=%v err=%v", requests, collection.Coverage(),
+			collection.ThreadCount(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewThreadsFinalCheckPreservesPartialEvidenceOnReserveExhaustion(t *testing.T) {
+	budget := testBudget(t)
+	current := time.Now()
+	budget.now = func() time.Time { return current }
+	requests := 0
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA,
+		`,"errors":[{"path":["repository","pullRequest","reviewThreads","nodes",0,"isResolved"]}]`)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	clockCalls := 0
+	source, err := NewIdentitySourceWithClock(client, func() time.Time {
+		clockCalls++
+		if clockCalls == 2 {
+			current = budget.Deadline().Add(-finalTimeReserve)
+		}
+		return fixedCommentClock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(context.Background(), testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
+		collection.ThreadCount() != 1 || !collectionHasThreadIssue(collection, ThreadIssueResourceLimit) {
+		t.Fatalf("requests=%d coverage=%q threads=%d issues=%v err=%v", requests, collection.Coverage(),
+			collection.ThreadCount(), collection.Issues(), err)
+	}
+}
+
+func TestCollectReviewThreadsFinalCheckHonorsEarlierCallerDeadline(t *testing.T) {
+	budget := testBudget(t)
+	current := time.Now()
+	budget.now = func() time.Time { return current }
+	callerDeadline := time.Now().Add(30 * time.Second)
+	ctx, cancel := context.WithDeadline(context.Background(), callerDeadline)
+	defer cancel()
+	requests := 0
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA,
+		`,"errors":[{"path":["repository","pullRequest","reviewThreads","nodes",0,"isResolved"]}]`)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	clockCalls := 0
+	source, err := NewIdentitySourceWithClock(client, func() time.Time {
+		clockCalls++
+		if clockCalls == 2 {
+			current = callerDeadline.Add(-finalTimeReserve)
+		}
+		return fixedCommentClock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreads(ctx, testPublicPRIdentity(t))
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if err == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
+		collection.ThreadCount() != 1 || !collectionHasThreadIssue(collection, ThreadIssueResourceLimit) {
+		t.Fatalf("requests=%d coverage=%q threads=%d issues=%v err=%v", requests, collection.Coverage(),
+			collection.ThreadCount(), collection.Issues(), err)
+	}
+}
+
+func TestDecodeOuterThreadResponseReleasesPayloadAndBorrowedEnvelope(t *testing.T) {
+	budget := testBudget(t)
+	body := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+	}, false, "null", "PR_node", testHeadSHA, "")
+	lease, err := budget.RetainedPayloads().Reserve(int64(len(body)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := &Payload{state: &payloadState{data: body, lease: lease}}
+	page, envelope, decodeErr, unlocalizable := decodeOuterThreadResponse(Response{Payload: payload}, 1,
+		reviewThreadAcquisitionLimit, threadCommentAcquisitionLimit, nil)
+	if decodeErr != nil || unlocalizable || envelope.data != nil || len(payload.Bytes()) != 0 || budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("decodeErr=%v unlocalizable=%t envelopeData=%d payload=%d retained=%d", decodeErr,
+			unlocalizable, len(envelope.data), len(payload.Bytes()), budget.RetainedPayloads().Used())
+	}
+	if len(page.threads) != 1 || page.threads[0].observation.nodeID.State() != ThreadFieldValid {
+		t.Fatalf("normalized page did not survive raw payload release: %#v", page)
 	}
 }
 

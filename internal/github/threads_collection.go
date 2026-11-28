@@ -59,6 +59,10 @@ func finishReviewThreadsCollection(now func() time.Time, state *reviewThreadsCol
 		finished = state.captureStartedAt
 	}
 	state.captureFinishedAt = finished
+	if state.hasFatalIssue {
+		state.coverage = ThreadCollectionFatal
+		return
+	}
 	for index := 0; index < state.issueCount; index++ {
 		issue := state.issues[index]
 		if issue.impact == ThreadIssueFatalFailure {
@@ -74,6 +78,9 @@ func finishReviewThreadsCollection(now func() time.Time, state *reviewThreadsCol
 func reviewThreadsError(state *reviewThreadsCollectionState) error {
 	if state == nil {
 		return &ReviewThreadsCollectionError{issue: ThreadIssueInvalidResponse, class: ErrorInvalidResponse, fatal: true}
+	}
+	if state.coverage == ThreadCollectionFatal && state.hasFatalIssue {
+		return &ReviewThreadsCollectionError{issue: state.fatalIssue.kind, class: state.fatalIssue.class, fatal: true}
 	}
 	for index := 0; index < state.issueCount; index++ {
 		issue := state.issues[index]
@@ -103,10 +110,12 @@ func clearReviewThreadEvidence(state *reviewThreadsCollectionState) {
 	clear(state.threads)
 	clear(state.comments)
 	clear(state.nestedCoverage)
+	clear(state.logicalThreads)
 	clear(state.prObservations)
 	state.threads = nil
 	state.comments = nil
 	state.nestedCoverage = nil
+	state.logicalThreads = nil
 	state.prObservations = nil
 	state.counts.RetainedThreads = 0
 	state.counts.RetainedComments = 0
@@ -122,6 +131,7 @@ func clearReviewThreadEvidence(state *reviewThreadsCollectionState) {
 
 type threadCursorTracker struct {
 	values       [requestCountLimit]string
+	owners       [requestCountLimit]int
 	count        int
 	chargedBytes int64
 }
@@ -129,11 +139,15 @@ type threadCursorTracker struct {
 func newThreadCursorTracker() threadCursorTracker { return threadCursorTracker{} }
 
 func (tracker *threadCursorTracker) contains(value string) bool {
+	return tracker.containsFor(-1, value)
+}
+
+func (tracker *threadCursorTracker) containsFor(owner int, value string) bool {
 	if tracker == nil {
 		return false
 	}
 	for index := 0; index < tracker.count; index++ {
-		if tracker.values[index] == value {
+		if tracker.owners[index] == owner && tracker.values[index] == value {
 			return true
 		}
 	}
@@ -141,8 +155,12 @@ func (tracker *threadCursorTracker) contains(value string) bool {
 }
 
 func (tracker *threadCursorTracker) add(value string, state *reviewThreadsCollectionState, retention *threadRetention) bool {
+	return tracker.addFor(-1, value, state, retention)
+}
+
+func (tracker *threadCursorTracker) addFor(owner int, value string, state *reviewThreadsCollectionState, retention *threadRetention) bool {
 	if tracker == nil || state == nil || retention == nil || state.lease == nil || tracker.count >= len(tracker.values) ||
-		tracker.contains(value) {
+		tracker.containsFor(owner, value) {
 		return false
 	}
 	charge := int64(len(value)) + threadIndexEntryBytes
@@ -150,6 +168,7 @@ func (tracker *threadCursorTracker) add(value string, state *reviewThreadsCollec
 		return false
 	}
 	tracker.values[tracker.count] = strings.Clone(value)
+	tracker.owners[tracker.count] = owner
 	tracker.count++
 	retention.cursorBytes += charge
 	tracker.chargedBytes += charge
@@ -162,6 +181,7 @@ func (tracker *threadCursorTracker) release(state *reviewThreadsCollectionState,
 	}
 	for index := 0; index < tracker.count; index++ {
 		tracker.values[index] = ""
+		tracker.owners[index] = 0
 	}
 	tracker.count = 0
 	if state != nil && state.lease != nil && retention != nil && tracker.chargedBytes > 0 {
@@ -224,7 +244,8 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	if knownID {
 		if duplicate := findExactThreadDuplicate(state, indexes, observation); duplicate >= 0 {
 			state.counts.ExactDuplicateThreads = saturatingAddInt64(state.counts.ExactDuplicateThreads, 1)
-			return duplicate, true, observation.identityConflicted, true, true
+			logicalConflict := duplicate < len(state.logicalThreads) && state.logicalThreads[duplicate].identityConflicted
+			return duplicate, true, logicalConflict, true, true
 		}
 	}
 	conflicted := false
@@ -239,6 +260,10 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 					state.threads[index].identityConflicted = true
 					newlyConflicted++
 				}
+				if index < len(state.logicalThreads) {
+					state.logicalThreads[index].identityConflicted = true
+				}
+				markThreadMembershipPartial(state, index)
 				conflicted = true
 			}
 		}
@@ -259,6 +284,7 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	}
 	if !reserveThreadSlice(state, &state.threads, len(state.threads)+1, &retention.threadBytes) ||
 		!reserveThreadSlice(state, &state.nestedCoverage, len(state.nestedCoverage)+1, &retention.nestedBytes) ||
+		!reserveThreadSlice(state, &state.logicalThreads, len(state.logicalThreads)+1, &retention.logicalBytes) ||
 		state.lease.Grow(stringBytes+indexBytes) != nil {
 		return -1, knownID, conflicted, false, false
 	}
@@ -266,7 +292,11 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	retention.indexBytes += indexBytes
 	state.threads = append(state.threads, cloneThreadObservation(observation))
 	state.nestedCoverage = append(state.nestedCoverage, ThreadEnumerationUnknown)
+	state.logicalThreads = append(state.logicalThreads, threadConnectionState{identityConflicted: conflicted || observation.identityConflicted})
 	index := len(state.threads) - 1
+	if conflicted {
+		markThreadMembershipPartial(state, index)
+	}
 	if knownID {
 		indexes.byNodeID = appendThreadIndex(indexes.byNodeID, state.threads[index].nodeID.value, index)
 	}
@@ -329,15 +359,43 @@ func threadFieldHasValue(state ThreadFieldState) bool {
 	return state == ThreadFieldValid || state == ThreadFieldUnsupported || state == ThreadFieldNull
 }
 
+type threadPRAdmissionStatus uint8
+
+const (
+	threadPRAdmissionRetained threadPRAdmissionStatus = iota + 1
+	threadPRAdmissionIDUnavailable
+	threadPRAdmissionIDInvalid
+	threadPRAdmissionIDConflict
+	threadPRAdmissionHeadLimited
+	threadPRAdmissionResourceFailure
+)
+
+type threadPRAdmission struct {
+	status          threadPRAdmissionStatus
+	identityTrusted bool
+}
+
 func recordThreadPRObservation(state *reviewThreadsCollectionState, retention *threadRetention, identity ports.PRIdentity,
-	observation ThreadPRObservation) bool {
+	observation ThreadPRObservation) threadPRAdmission {
 	if state == nil || retention == nil || state.lease == nil {
-		return false
+		return threadPRAdmission{status: threadPRAdmissionResourceFailure}
+	}
+	prID, idValid := observation.nodeID.Value()
+	idValid = idValid && validOpaqueValue(prID, maxGraphQLThreadIDBytes, false)
+	if !idValid {
+		if observation.nodeID.state == ThreadFieldInvalid || observation.nodeID.state == ThreadFieldLimited ||
+			(observation.nodeID.state == ThreadFieldValid && !validOpaqueValue(prID, maxGraphQLThreadIDBytes, false)) {
+			state.addIssue(ThreadIssueInvalidPullRequestID, ThreadIssueCoverageGap, ThreadIssueScopePR,
+				ErrorInvalidResponse, observation.page, -1, 0, 1)
+		} else {
+			state.addIssue(ThreadIssuePullRequestIDUnavailable, ThreadIssueCoverageGap, ThreadIssueScopePR,
+				ErrorInvalidResponse, observation.page, -1, 0, 1)
+		}
 	}
 	identityConflict, headConflict := false, false
 	for index := range state.prObservations {
 		previous := &state.prObservations[index]
-		if previous.nodeID.state == ThreadFieldValid && observation.nodeID.state == ThreadFieldValid && previous.nodeID.value != observation.nodeID.value {
+		if previous.nodeID.state == ThreadFieldValid && idValid && previous.nodeID.value != prID {
 			previous.identityConflict = true
 			identityConflict = true
 		}
@@ -356,31 +414,52 @@ func recordThreadPRObservation(state *reviewThreadsCollectionState, retention *t
 		state.addIssue(ThreadIssueHeadConflict, ThreadIssueCoverageGap, ThreadIssueScopePR,
 			ErrorInvalidResponse, observation.page, -1, 0, 1)
 	}
-	if observation.nodeID.state != ThreadFieldValid || observation.headSHA.state != ThreadFieldValid {
+	headLimited := observation.headSHA.state != ThreadFieldValid
+	if head, ok := observation.headSHA.Value(); ok {
+		if !head.Valid() {
+			headLimited = true
+		} else if head != identity.HeadSHA() {
+			observation.headConflict = true
+			headLimited = true
+			state.addIssue(ThreadIssueHeadMismatch, ThreadIssueCoverageGap, ThreadIssueScopePR,
+				ErrorInvalidResponse, observation.page, -1, 0, 1)
+		}
+	} else {
 		state.addIssue(ThreadIssueFieldUnavailable, ThreadIssueCoverageGap, ThreadIssueScopePR,
 			ErrorInvalidResponse, observation.page, -1, 0, 1)
 	}
-	if head, ok := observation.headSHA.Value(); ok && head != identity.HeadSHA() {
-		observation.headConflict = true
-		state.addIssue(ThreadIssueHeadMismatch, ThreadIssueCoverageGap, ThreadIssueScopePR,
-			ErrorInvalidResponse, observation.page, -1, 0, 1)
+	if headConflict {
+		headLimited = true
 	}
 	stringBytes := threadPRObservationStringBytes(observation)
 	if stringBytes < 0 || !reserveThreadSlice(state, &state.prObservations, len(state.prObservations)+1, &retention.prBytes) ||
 		state.lease.Grow(stringBytes) != nil {
 		state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopePR,
 			ErrorResourceLimit, observation.page, -1, 0, 1)
-		return identityConflict
+		return threadPRAdmission{status: threadPRAdmissionResourceFailure}
 	}
-	if observation.nodeID.state == ThreadFieldValid {
+	if observation.nodeID.state == ThreadFieldValid && validOpaqueValue(observation.nodeID.value, maxGraphQLThreadIDBytes, false) {
 		observation.nodeID.value = strings.Clone(observation.nodeID.value)
 	}
-	if observation.headSHA.state == ThreadFieldValid {
+	if observation.headSHA.state == ThreadFieldValid && observation.headSHA.value.Valid() {
 		observation.headSHA.value, _ = domain.ParseSHA(strings.Clone(observation.headSHA.value.String()))
 	}
 	retention.stringBytes += stringBytes
 	state.prObservations = append(state.prObservations, observation)
-	return identityConflict
+	if !idValid {
+		if observation.nodeID.state == ThreadFieldInvalid || observation.nodeID.state == ThreadFieldLimited ||
+			observation.nodeID.state == ThreadFieldValid {
+			return threadPRAdmission{status: threadPRAdmissionIDInvalid}
+		}
+		return threadPRAdmission{status: threadPRAdmissionIDUnavailable}
+	}
+	if identityConflict {
+		return threadPRAdmission{status: threadPRAdmissionIDConflict}
+	}
+	if headLimited {
+		return threadPRAdmission{status: threadPRAdmissionHeadLimited, identityTrusted: true}
+	}
+	return threadPRAdmission{status: threadPRAdmissionRetained, identityTrusted: true}
 }
 
 func setThreadNestedCoverage(state *reviewThreadsCollectionState, threadIndex int, coverage ThreadEnumerationCoverage) {
@@ -389,6 +468,9 @@ func setThreadNestedCoverage(state *reviewThreadsCollectionState, threadIndex in
 		return
 	}
 	previous := state.nestedCoverage[threadIndex]
+	if previous == ThreadEnumerationPartial && coverage == ThreadEnumerationComplete {
+		return
+	}
 	if previous == coverage {
 		return
 	}
@@ -404,6 +486,14 @@ func setThreadNestedCoverage(state *reviewThreadsCollectionState, threadIndex in
 	} else {
 		state.counts.IncompleteNestedConnections = saturatingAddInt64(state.counts.IncompleteNestedConnections, 1)
 	}
+}
+
+func markThreadMembershipPartial(state *reviewThreadsCollectionState, threadIndex int) {
+	if state == nil || threadIndex < 0 || threadIndex >= len(state.logicalThreads) {
+		return
+	}
+	state.logicalThreads[threadIndex].membershipPartial = true
+	setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 }
 
 func retainThreadComment(state *reviewThreadsCollectionState, retention *threadRetention, indexes *threadIndexes,
@@ -430,6 +520,7 @@ func retainThreadComment(state *reviewThreadsCollectionState, retention *threadR
 	if !knownID {
 		state.counts.UnusableCommentObservations = saturatingAddInt64(state.counts.UnusableCommentObservations, 1)
 		state.counts.PartialCommentIdentities = saturatingAddInt64(state.counts.PartialCommentIdentities, 1)
+		markThreadMembershipPartial(state, threadIndex)
 		state.addIssue(ThreadIssueInvalidCommentIdentity, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 			ErrorInvalidResponse, page, threadIndex, 0, 1)
 	}
@@ -451,6 +542,7 @@ func retainThreadComment(state *reviewThreadsCollectionState, retention *threadR
 					state.comments[index].identityConflicted = true
 					newlyConflicted++
 				}
+				markThreadMembershipPartial(state, state.comments[index].threadIndex)
 				conflicted = true
 			}
 		}
@@ -462,11 +554,13 @@ func retainThreadComment(state *reviewThreadsCollectionState, retention *threadR
 					state.comments[index].identityConflicted = true
 					newlyConflicted++
 				}
+				markThreadMembershipPartial(state, state.comments[index].threadIndex)
 				conflicted = true
 			}
 		}
 	}
 	if conflicted {
+		markThreadMembershipPartial(state, threadIndex)
 		observation.identityConflicted = true
 		newlyConflicted++
 		state.counts.ConflictedComments = saturatingAddInt64(state.counts.ConflictedComments, newlyConflicted)
@@ -563,40 +657,106 @@ func hasMissingThreadCommentField(comment ReviewThreadCommentObservation) bool {
 	return false
 }
 
-func mergeThreadObservation(state *reviewThreadsCollectionState, threadIndex int, observed ReviewThreadObservation, page int) {
+func mergeThreadObservation(state *reviewThreadsCollectionState, retention *threadRetention, threadIndex int, observed ReviewThreadObservation, page int) bool {
 	if state == nil || threadIndex < 0 || threadIndex >= len(state.threads) {
-		return
+		return false
 	}
 	current := &state.threads[threadIndex]
-	mergeThreadField(&current.resolved, observed.resolved)
-	mergeThreadField(&current.outdated, observed.outdated)
-	mergeThreadField(&current.path, observed.path)
-	mergeThreadField(&current.subjectType, observed.subjectType)
-	mergeThreadField(&current.diffSide, observed.diffSide)
-	mergeThreadField(&current.startDiffSide, observed.startDiffSide)
-	mergeThreadField(&current.originalLine, observed.originalLine)
-	mergeThreadField(&current.originalStartLine, observed.originalStartLine)
+	retained := true
+	if !mergeThreadField(state, retention, &current.resolved, observed.resolved) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.outdated, observed.outdated) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.path, observed.path) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.subjectType, observed.subjectType) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.diffSide, observed.diffSide) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.startDiffSide, observed.startDiffSide) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.originalLine, observed.originalLine) {
+		retained = false
+	}
+	if !mergeThreadField(state, retention, &current.originalStartLine, observed.originalStartLine) {
+		retained = false
+	}
 	if threadObservationHasConflict(*current) && !current.observationConflicted {
 		current.observationConflicted = true
 		state.counts.ConflictedThreads = saturatingAddInt64(state.counts.ConflictedThreads, 1)
 		state.addIssue(ThreadIssueThreadObservationConflict, ThreadIssueCoverageGap, ThreadIssueScopeThread,
 			ErrorInvalidResponse, page, threadIndex, 0, 1)
 	}
+	return retained
 }
 
-func mergeThreadField[T comparable](current *ThreadField[T], observed ThreadField[T]) {
+func mergeThreadField[T comparable](state *reviewThreadsCollectionState, retention *threadRetention,
+	current *ThreadField[T], observed ThreadField[T]) bool {
 	if current == nil || !threadFieldHasValue(observed.state) {
-		return
+		return true
 	}
 	if !threadFieldHasValue(current.state) {
 		if current.state == ThreadFieldMissing || current.state == ThreadFieldInvalid || current.state == ThreadFieldLimited {
-			*current = observed
+			if state == nil || retention == nil || state.lease == nil {
+				return false
+			}
+			bytes := retainedThreadFieldStringBytes(observed)
+			if bytes < 0 || bytes > math.MaxInt64-retention.stringBytes || (bytes > 0 && state.lease.Grow(bytes) != nil) {
+				return false
+			}
+			retained, ok := cloneRetainedThreadField(observed)
+			if !ok {
+				if bytes > 0 {
+					_ = state.lease.shrink(bytes)
+				}
+				return false
+			}
+			*current = retained
+			retention.stringBytes += bytes
 		}
-		return
+		return true
 	}
 	if fieldConflict(*current, observed) {
 		*current = ThreadField[T]{state: ThreadFieldConflict}
 	}
+	return true
+}
+
+func retainedThreadFieldStringBytes[T comparable](field ThreadField[T]) int64 {
+	if field.state != ThreadFieldValid && field.state != ThreadFieldUnsupported {
+		return 0
+	}
+	switch value := any(field.value).(type) {
+	case string:
+		return int64(len(value))
+	case domain.RepoPath:
+		return int64(len(value.String()))
+	default:
+		return 0
+	}
+}
+
+func cloneRetainedThreadField[T comparable](field ThreadField[T]) (ThreadField[T], bool) {
+	if field.state != ThreadFieldValid && field.state != ThreadFieldUnsupported {
+		return field, true
+	}
+	switch value := any(field.value).(type) {
+	case string:
+		field.value = any(strings.Clone(value)).(T)
+	case domain.RepoPath:
+		cloned, err := domain.NewRepoPath(strings.Clone(value.String()))
+		if err != nil {
+			return ThreadField[T]{}, false
+		}
+		field.value = any(cloned).(T)
+	}
+	return field, true
 }
 
 func threadObservationHasConflict(thread ReviewThreadObservation) bool {

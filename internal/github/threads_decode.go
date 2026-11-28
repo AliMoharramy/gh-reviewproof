@@ -42,11 +42,12 @@ type graphqlErrorPathPart struct {
 }
 
 type graphqlError struct {
-	path      [maxGraphQLPathParts]graphqlErrorPathPart
-	pathCount int
-	hasPath   bool
-	pathValid bool
-	code      string
+	path         [maxGraphQLPathParts]graphqlErrorPathPart
+	pathCount    int
+	hasPath      bool
+	pathValid    bool
+	code         string
+	codeConflict bool
 }
 
 type graphqlErrorsState uint8
@@ -104,12 +105,16 @@ func decodeGraphQLEnvelope(data []byte, check func() error) (graphqlEnvelope, er
 		envelope.errorsState = graphqlErrorsMalformed
 	case ThreadFieldValid:
 		parsed, count, parseErr := parser.errorArray(errorsField.raw)
-		if parseErr != nil {
-			envelope.errorsState = graphqlErrorsMalformed
-			break
-		}
 		envelope.errors = parsed
 		envelope.errorCount = count
+		if parseErr != nil {
+			envelope.errorsState = graphqlErrorsMalformed
+			envelope.tokens = parser.tokens
+			if !errors.Is(parseErr, errGraphQLMalformed) {
+				return envelope, parseErr
+			}
+			break
+		}
 		if count == 0 {
 			envelope.errorsState = graphqlErrorsEmpty
 		} else {
@@ -131,6 +136,9 @@ func decodeGraphQLEnvelope(data []byte, check func() error) (graphqlEnvelope, er
 func graphqlTargetAccessClass(envelope graphqlEnvelope) ErrorClass {
 	for index := 0; index < envelope.errorCount; index++ {
 		failure := envelope.errors[index]
+		if failure.codeConflict {
+			continue
+		}
 		if failure.hasPath && (!failure.pathValid || failure.pathCount > 2) {
 			continue
 		}
@@ -150,6 +158,9 @@ func graphqlOperationAccessClass(envelope graphqlEnvelope, rootPath ...string) E
 	}
 	for index := 0; index < envelope.errorCount; index++ {
 		failure := envelope.errors[index]
+		if failure.codeConflict {
+			continue
+		}
 		class := graphqlAccessCodeClass(failure.code)
 		if class == "" {
 			continue
@@ -358,8 +369,11 @@ func (parser *graphqlJSONParser) value(data []byte, position *int, depth int) er
 	if err := checkGraphQLWork(parser.check); err != nil {
 		return err
 	}
-	if depth > maxReviewCommentJSONDepth || parser.increment() != nil {
+	if depth > maxReviewCommentJSONDepth {
 		return errGraphQLWorkLimit
+	}
+	if err := parser.increment(); err != nil {
+		return err
 	}
 	skipWhitespaceInto(data, position)
 	if *position >= len(data) {
@@ -376,8 +390,8 @@ func (parser *graphqlJSONParser) value(data []byte, position *int, depth int) er
 			return nil
 		}
 		for {
-			if parser.increment() != nil {
-				return errGraphQLWorkLimit
+			if err := parser.increment(); err != nil {
+				return err
 			}
 			if err := parser.string(data, position); err != nil {
 				return err
@@ -449,7 +463,10 @@ func (parser *graphqlJSONParser) value(data []byte, position *int, depth int) er
 func (parser *graphqlJSONParser) string(data []byte, position *int) error {
 	start := *position
 	if err := scanReviewJSONString(data, position, parser.check); err != nil {
-		return errGraphQLMalformed
+		if errors.Is(err, errReviewCommentMalformed) {
+			return errGraphQLMalformed
+		}
+		return err
 	}
 	valid, err := validJSONStringUnicodeEscapesChecked(data[start:*position], parser.check)
 	if err != nil {
@@ -533,12 +550,14 @@ func (parser *graphqlJSONParser) errorObject(data []byte) (graphqlError, error) 
 	}
 	var result graphqlError
 	result.hasPath = fields[0].state != ThreadFieldMissing
+	typeCode := ""
 	if fields[2].state == ThreadFieldValid {
 		value, state := decodeGraphQLString(fields[2], 64, false)
 		if state == ThreadFieldValid {
-			result.code = value
+			typeCode = value
 		}
 	}
+	extensionCode := ""
 	if fields[1].state == ThreadFieldValid {
 		extension, parseErr := parser.object(fields[1].raw, []string{"code"}, 3)
 		if parseErr != nil {
@@ -547,12 +566,22 @@ func (parser *graphqlJSONParser) errorObject(data []byte) (graphqlError, error) 
 		if extension[0].state == ThreadFieldValid {
 			value, state := decodeGraphQLString(extension[0], 64, false)
 			if state == ThreadFieldValid {
-				result.code = value
+				extensionCode = value
 			}
 		}
 	}
+	if typeCode != "" && extensionCode != "" && typeCode != extensionCode {
+		result.codeConflict = true
+	} else if extensionCode != "" {
+		result.code = extensionCode
+	} else {
+		result.code = typeCode
+	}
 	if fields[0].state == ThreadFieldValid {
-		path, valid := parser.path(fields[0].raw)
+		path, valid, pathErr := parser.path(fields[0].raw)
+		if pathErr != nil {
+			return graphqlError{}, pathErr
+		}
 		if valid {
 			copy(result.path[:], path)
 			result.pathCount = len(path)
@@ -562,49 +591,52 @@ func (parser *graphqlJSONParser) errorObject(data []byte) (graphqlError, error) 
 	return result, nil
 }
 
-func (parser *graphqlJSONParser) path(data []byte) ([]graphqlErrorPathPart, bool) {
+func (parser *graphqlJSONParser) path(data []byte) ([]graphqlErrorPathPart, bool, error) {
 	position := skipJSONWhitespace(data, 0)
 	if position >= len(data) || data[position] != '[' {
-		return nil, false
+		return nil, false, nil
 	}
 	position++
 	skipWhitespaceInto(data, &position)
 	parts := make([]graphqlErrorPathPart, 0, 8)
 	if position < len(data) && data[position] == ']' {
-		return nil, false
+		return nil, false, nil
 	}
 	for {
 		if len(parts) >= maxGraphQLPathParts {
-			return nil, false
+			return nil, false, nil
 		}
 		start := position
 		if err := parser.value(data, &position, 3); err != nil {
-			return nil, false
+			if errors.Is(err, errGraphQLMalformed) {
+				return nil, false, nil
+			}
+			return nil, false, err
 		}
 		raw := bytes.TrimSpace(data[start:position])
 		if len(raw) > 0 && raw[0] == '"' {
 			value, valid := decodeGraphQLString(graphqlJSONField{state: ThreadFieldValid, raw: raw}, maxGraphQLPathString, true)
 			if valid != ThreadFieldValid {
-				return nil, false
+				return nil, false, nil
 			}
 			parts = append(parts, graphqlErrorPathPart{field: value})
 		} else {
 			index, valid := parseGraphQLPathIndex(raw)
 			if !valid {
-				return nil, false
+				return nil, false, nil
 			}
 			parts = append(parts, graphqlErrorPathPart{index: index, isIndex: true})
 		}
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
-			return nil, false
+			return nil, false, nil
 		}
 		if data[position] == ']' {
 			position++
-			return parts, skipJSONWhitespace(data, position) == len(data)
+			return parts, skipJSONWhitespace(data, position) == len(data), nil
 		}
 		if data[position] != ',' {
-			return nil, false
+			return nil, false, nil
 		}
 		position++
 		skipWhitespaceInto(data, &position)
@@ -1106,49 +1138,63 @@ func (parser *graphqlJSONParser) commentNode(data []byte) (ReviewThreadCommentOb
 		}
 		return ReviewThreadCommentObservation{}, err
 	}
+	authorLogin, err := parser.authorLogin(fields[2])
+	if err != nil {
+		return ReviewThreadCommentObservation{}, err
+	}
+	replyTo, err := parser.replyTo(fields[4])
+	if err != nil {
+		return ReviewThreadCommentObservation{}, err
+	}
 	return ReviewThreadCommentObservation{
 		nodeID:        decodeGraphQLOpaqueString(fields[0], maxReviewCommentNodeIDBytes),
 		databaseID:    decodeGraphQLDatabaseID(fields[1]),
-		authorLogin:   parser.authorLogin(fields[2]),
+		authorLogin:   authorLogin,
 		createdAt:     decodeGraphQLTimestamp(fields[3]),
-		replyToNodeID: parser.replyTo(fields[4]),
+		replyToNodeID: replyTo,
 	}, nil
 }
 
-func (parser *graphqlJSONParser) authorLogin(field graphqlJSONField) ThreadField[ports.AuthorLogin] {
+func (parser *graphqlJSONParser) authorLogin(field graphqlJSONField) (ThreadField[ports.AuthorLogin], error) {
 	if field.state != ThreadFieldValid {
-		return ThreadField[ports.AuthorLogin]{state: field.state}
+		return ThreadField[ports.AuthorLogin]{state: field.state}, nil
 	}
 	fields, err := parser.object(field.raw, []string{"login"}, 10)
 	if err != nil {
-		return ThreadField[ports.AuthorLogin]{state: ThreadFieldInvalid}
+		if errors.Is(err, errGraphQLMalformed) {
+			return ThreadField[ports.AuthorLogin]{state: ThreadFieldInvalid}, nil
+		}
+		return ThreadField[ports.AuthorLogin]{state: ThreadFieldInvalid}, err
 	}
 	value, state := decodeGraphQLString(fields[0], maxReviewCommentAuthorBytes, false)
 	if state != ThreadFieldValid {
-		return ThreadField[ports.AuthorLogin]{state: state}
+		return ThreadField[ports.AuthorLogin]{state: state}, nil
 	}
 	login, err := ports.NewAuthorLogin(value)
 	if err != nil {
-		return ThreadField[ports.AuthorLogin]{state: ThreadFieldInvalid}
+		return ThreadField[ports.AuthorLogin]{state: ThreadFieldInvalid}, nil
 	}
-	return ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: login}
+	return ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: login}, nil
 }
 
-func (parser *graphqlJSONParser) replyTo(field graphqlJSONField) ThreadField[string] {
+func (parser *graphqlJSONParser) replyTo(field graphqlJSONField) (ThreadField[string], error) {
 	if field.state == ThreadFieldNull {
-		return ThreadField[string]{state: ThreadFieldNull}
+		return ThreadField[string]{state: ThreadFieldNull}, nil
 	}
 	if field.state != ThreadFieldValid {
-		return ThreadField[string]{state: field.state}
+		return ThreadField[string]{state: field.state}, nil
 	}
 	fields, err := parser.object(field.raw, []string{"id"}, 10)
 	if err != nil {
-		return ThreadField[string]{state: ThreadFieldInvalid}
+		if errors.Is(err, errGraphQLMalformed) {
+			return ThreadField[string]{state: ThreadFieldInvalid}, nil
+		}
+		return ThreadField[string]{state: ThreadFieldInvalid}, err
 	}
 	if fields[0].state == ThreadFieldNull {
-		return ThreadField[string]{state: ThreadFieldInvalid}
+		return ThreadField[string]{state: ThreadFieldInvalid}, nil
 	}
-	return decodeGraphQLOpaqueString(fields[0], maxReviewCommentNodeIDBytes)
+	return decodeGraphQLOpaqueString(fields[0], maxReviewCommentNodeIDBytes), nil
 }
 
 func (parser *graphqlJSONParser) pageInfo(field graphqlJSONField, depth int) (ThreadField[bool], ThreadField[string], error) {
@@ -1463,9 +1509,6 @@ func graphqlErrorBreaksConnection(failure graphqlError, connection ...string) bo
 	if pathIsFieldPrefix(path, nodes) {
 		return true
 	}
-	if len(path) == len(nodes)+1 && pathIsFieldPrefix(path[:len(nodes)], nodes) && path[len(nodes)].isIndex {
-		return true
-	}
 	pageInfo := append(append([]string(nil), connection...), "pageInfo")
 	if pathIsFieldPrefix(path, pageInfo) || pathHasFieldPrefix(pageInfo, path) {
 		return true
@@ -1477,24 +1520,11 @@ func pathHasFieldPrefix(fields []string, path []graphqlErrorPathPart) bool {
 	if len(fields) > len(path) {
 		return false
 	}
-	for index, field := range fields {
-		if path[index].isIndex || path[index].field != field {
-			return false
-		}
-	}
-	return true
+	return pathMatchesGraphQLErrorPattern(path[:len(fields)], fields)
 }
 
 func pathIsFieldPrefix(path []graphqlErrorPathPart, fields []string) bool {
-	if len(path) > len(fields) {
-		return false
-	}
-	for index := range path {
-		if path[index].isIndex || path[index].field != fields[index] {
-			return false
-		}
-	}
-	return true
+	return pathMatchesGraphQLErrorPattern(path, fields)
 }
 
 func pathFields(path []graphqlErrorPathPart) []string {

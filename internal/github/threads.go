@@ -221,6 +221,8 @@ const (
 	ThreadIssueThreadObservationConflict ThreadIssueKind = "thread_observation_conflict"
 	ThreadIssueCommentIdentityConflict   ThreadIssueKind = "comment_identity_conflict"
 	ThreadIssuePullRequestIDConflict     ThreadIssueKind = "pull_request_identity_conflict"
+	ThreadIssuePullRequestIDUnavailable  ThreadIssueKind = "pull_request_identity_unavailable"
+	ThreadIssueInvalidPullRequestID      ThreadIssueKind = "invalid_pull_request_identity"
 	ThreadIssueHeadConflict              ThreadIssueKind = "head_observation_conflict"
 	ThreadIssueHeadMismatch              ThreadIssueKind = "head_mismatch"
 	ThreadIssueMissingCursor             ThreadIssueKind = "missing_cursor"
@@ -303,16 +305,28 @@ type reviewThreadsCollectionState struct {
 	threads           []ReviewThreadObservation
 	comments          []ReviewThreadCommentObservation
 	nestedCoverage    []ThreadEnumerationCoverage
+	logicalThreads    []threadConnectionState
 	prObservations    []ThreadPRObservation
 	counts            ThreadAcquisitionCounts
 	issues            [maxThreadIssues]ReviewThreadIssue
 	issueCount        int
+	fatalIssue        ReviewThreadIssue
+	hasFatalIssue     bool
 	captureStartedAt  time.Time
 	captureFinishedAt time.Time
 	pinnedHead        domain.SHA
 	pinnedObservedAt  time.Time
 	lease             *PayloadLease
 	released          bool
+}
+
+// threadConnectionState keeps the first embedded connection observation and
+// the unresolved identity/membership conditions for one retained thread row.
+type threadConnectionState struct {
+	identityConflicted bool
+	membershipPartial  bool
+	initialSeen        bool
+	initialFingerprint [32]byte
 }
 
 // ReviewThreadsCollection owns normalized GraphQL observations until Release.
@@ -384,7 +398,17 @@ func (collection *ReviewThreadsCollection) Issues() []ReviewThreadIssue {
 	if collection == nil || collection.state == nil {
 		return nil
 	}
-	return append([]ReviewThreadIssue(nil), collection.state.issues[:collection.state.issueCount]...)
+	issues := append([]ReviewThreadIssue(nil), collection.state.issues[:collection.state.issueCount]...)
+	if collection.state.hasFatalIssue {
+		for index := range issues {
+			if sameThreadIssueKey(issues[index], collection.state.fatalIssue) {
+				issues[index] = collection.state.fatalIssue
+				return issues
+			}
+		}
+		issues = append(issues, collection.state.fatalIssue)
+	}
+	return issues
 }
 func (collection *ReviewThreadsCollection) CaptureInterval() (time.Time, time.Time) {
 	if collection == nil || collection.state == nil {
@@ -412,10 +436,12 @@ func (collection *ReviewThreadsCollection) Release() {
 	clear(state.threads)
 	clear(state.comments)
 	clear(state.nestedCoverage)
+	clear(state.logicalThreads)
 	clear(state.prObservations)
 	state.threads = nil
 	state.comments = nil
 	state.nestedCoverage = nil
+	state.logicalThreads = nil
 	state.prObservations = nil
 	state.counts.RetainedThreads = 0
 	state.counts.RetainedComments = 0
@@ -474,11 +500,13 @@ func (err *ReviewThreadsCollectionError) Format(state fmt.State, _ rune) {
 type threadRetention struct {
 	threadBytes  int64
 	nestedBytes  int64
+	logicalBytes int64
 	commentBytes int64
 	prBytes      int64
 	stringBytes  int64
 	indexBytes   int64
 	cursorBytes  int64
+	pendingBytes int64
 }
 
 type threadIndexes struct {
@@ -609,9 +637,15 @@ func (state *reviewThreadsCollectionState) addIssue(kind ThreadIssueKind, impact
 	if count == 0 {
 		count = 1
 	}
+	candidate := ReviewThreadIssue{kind: kind, impact: impact, scope: scope, class: class,
+		page: page, threadIndex: threadIndex, position: position, count: count}
+	if impact == ThreadIssueFatalFailure {
+		state.fatalIssue = candidate
+		state.hasFatalIssue = true
+	}
 	for index := 0; index < state.issueCount; index++ {
 		issue := &state.issues[index]
-		if issue.kind == kind && issue.scope == scope && issue.page == page && issue.threadIndex == threadIndex && issue.position == position {
+		if sameThreadIssueKey(*issue, candidate) {
 			if math.MaxUint64-issue.count < count {
 				issue.count = math.MaxUint64
 			} else {
@@ -623,15 +657,22 @@ func (state *reviewThreadsCollectionState) addIssue(kind ThreadIssueKind, impact
 			if issue.class == "" {
 				issue.class = class
 			}
+			if impact == ThreadIssueFatalFailure {
+				state.fatalIssue = *issue
+			}
 			return
 		}
 	}
 	if state.issueCount >= len(state.issues) {
 		return
 	}
-	state.issues[state.issueCount] = ReviewThreadIssue{kind: kind, impact: impact, scope: scope, class: class,
-		page: page, threadIndex: threadIndex, position: position, count: count}
+	state.issues[state.issueCount] = candidate
 	state.issueCount++
+}
+
+func sameThreadIssueKey(left, right ReviewThreadIssue) bool {
+	return left.kind == right.kind && left.scope == right.scope && left.page == right.page &&
+		left.threadIndex == right.threadIndex && left.position == right.position
 }
 
 func threadIssueImpactRank(impact ThreadIssueImpact) int {
