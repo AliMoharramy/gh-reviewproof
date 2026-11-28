@@ -2872,6 +2872,254 @@ func TestCollectReviewThreadsNestedFieldAdmissionFailurePreservesPriorValueAndLe
 	}
 }
 
+func TestRetainThreadObservationAdmissionFailurePreservesLogicalGroupState(t *testing.T) {
+	tests := []struct {
+		name         string
+		conflicting  bool
+		wantConflict bool
+	}{
+		{name: "contradiction is sticky", conflicting: true, wantConflict: true},
+		{name: "compatible missing metadata leaves values unconflicted", conflicting: false, wantConflict: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			budget := testBudget(t)
+			collection, err := newReviewThreadsCollection(testPublicPRIdentity(t), fixedCommentClock(), budget.RetainedPayloads())
+			if err != nil || collection == nil || collection.state == nil {
+				t.Fatalf("newReviewThreadsCollection() collection=%v err=%v", collection, err)
+			}
+			defer collection.Release()
+			state := collection.state
+			retention := threadRetention{}
+			indexes := threadIndexes{byNodeID: make(map[string][]int)}
+			previous := ReviewThreadObservation{
+				nodeID:   ThreadField[string]{state: ThreadFieldValid, value: "thread-A"},
+				resolved: ThreadField[bool]{state: ThreadFieldValid, value: false},
+				outdated: ThreadField[bool]{state: ThreadFieldValid, value: true},
+			}
+			index, knownID, conflicted, duplicate, retained := retainThreadObservation(state, &retention, &indexes, 1, previous)
+			if !retained || !knownID || conflicted || duplicate || index != 0 {
+				t.Fatalf("initial admission index=%d known=%t conflict=%t duplicate=%t retained=%t", index, knownID, conflicted, duplicate, retained)
+			}
+			setThreadNestedCoverage(state, index, ThreadEnumerationComplete)
+
+			candidate := previous
+			if test.conflicting {
+				candidate.resolved.value = true
+			} else {
+				candidate.outdated = ThreadField[bool]{state: ThreadFieldMissing}
+			}
+			candidateBytes := threadObservationStringBytes(candidate) + threadIndexEntryBytes
+			if candidateBytes <= 1 {
+				t.Fatalf("invalid candidate reservation size %d", candidateBytes)
+			}
+			usedBeforeCompetingLease := budget.RetainedPayloads().Used()
+			competitorBytes := retainedPayloadLimit - usedBeforeCompetingLease - candidateBytes + 1
+			competitor, err := budget.RetainedPayloads().Reserve(competitorBytes)
+			if err != nil {
+				t.Fatalf("reserve competing lease: %v", err)
+			}
+			defer competitor.Release()
+			leaseBeforeAdmission := state.lease.Size()
+			usedBeforeAdmission := budget.RetainedPayloads().Used()
+
+			candidateIndex, knownID, conflicted, duplicate, retained := retainThreadObservation(state, &retention, &indexes, 2, candidate)
+			if retained || candidateIndex != -1 || !knownID || conflicted != test.wantConflict || duplicate {
+				t.Fatalf("failed admission index=%d known=%t conflict=%t duplicate=%t retained=%t", candidateIndex, knownID, conflicted, duplicate, retained)
+			}
+			thread, ok := collection.ThreadAt(0)
+			wantConflictedThreads := int64(0)
+			if test.wantConflict {
+				wantConflictedThreads = 1
+			}
+			wantCoverage := ThreadEnumerationPartial
+			if !ok || collection.ThreadCount() != 1 || collection.NestedCoverage(0) != wantCoverage ||
+				state.counts.RetainedThreads != 1 || state.counts.CompleteNestedConnections != 0 ||
+				state.counts.IncompleteNestedConnections != 1 || state.counts.ConflictedThreads != wantConflictedThreads ||
+				thread.IdentityConflicted() != test.wantConflict || thread.IsResolved().State() != ThreadFieldValid ||
+				thread.IsResolved().value || thread.IsOutdated().State() != ThreadFieldValid ||
+				!thread.IsOutdated().value || state.lease.Size() != leaseBeforeAdmission ||
+				budget.RetainedPayloads().Used() != usedBeforeAdmission {
+				t.Fatalf("threads=%d counts=%+v conflict=%t coverage=%q resolved=%+v outdated=%+v lease=%d/%d used=%d/%d",
+					collection.ThreadCount(), state.counts, thread.IdentityConflicted(), collection.NestedCoverage(0),
+					thread.IsResolved(), thread.IsOutdated(), state.lease.Size(), leaseBeforeAdmission,
+					budget.RetainedPayloads().Used(), usedBeforeAdmission)
+			}
+			clearThreadIndexes(&indexes)
+			collection.Release()
+			if used := budget.RetainedPayloads().Used(); used != competitor.Size() {
+				t.Fatalf("collection release changed competing lease: used=%d competitor=%d", used, competitor.Size())
+			}
+			competitor.Release()
+			if used := budget.RetainedPayloads().Used(); used != 0 {
+				t.Fatalf("retained bytes after all releases=%d", used)
+			}
+		})
+	}
+}
+
+func TestCollectReviewThreadsConflictingCandidateAdmissionFailurePreservesGroup(t *testing.T) {
+	budget := testBudget(t)
+	identity := testPublicPRIdentity(t)
+	firstBody := testOuterThreadPage([]string{
+		testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+		testThreadNode("thread-B", testCommentsConnection(nil, false, "null")),
+	}, true, `"outer-next"`, "PR_node", testHeadSHA, "")
+	candidateNode := strings.Replace(testThreadNode("thread-A", testCommentsConnection(nil, false, "null")),
+		`"isResolved":false,`, `"isResolved":true,`, 1)
+	candidateBody := testOuterThreadPage([]string{candidateNode}, true, `"outer-stop"`, "PR_node", testHeadSHA, "")
+	candidateEnvelope, err := decodeGraphQLEnvelope(candidateBody, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidatePage, err := decodeOuterThreadPage(candidateEnvelope, 2, reviewThreadAcquisitionLimit, threadCommentAcquisitionLimit, nil)
+	if err != nil || len(candidatePage.threads) != 1 {
+		t.Fatalf("decode candidate page: nodes=%d err=%v", len(candidatePage.threads), err)
+	}
+	if candidatePage.threads[0].observation.resolved.state != ThreadFieldValid || !candidatePage.threads[0].observation.resolved.value {
+		t.Fatalf("candidate resolved field=%v, want valid true", candidatePage.threads[0].observation.resolved.State())
+	}
+	candidateBytes := threadObservationStringBytes(candidatePage.threads[0].observation) + threadIndexEntryBytes
+	pageBytes, ok := threadPageEvidenceReservationSize(len(candidateBody), true)
+	if !ok {
+		t.Fatal("could not compute candidate page reservation")
+	}
+	prBytes := threadPRObservationStringBytes(candidatePage.prObservation)
+	clearDecodedOuterPage(&candidatePage)
+
+	requests := 0
+	var sequence []string
+	var competitor *PayloadLease
+	var usedBeforeSecondResponse, usedAtCompetingLease, usedAfterCompeting int64
+	competitorReserved := false
+	budgetNow := budget.now
+	budget.now = func() time.Time {
+		if requests == 2 && !competitorReserved && usedBeforeSecondResponse > 0 {
+			used := budget.RetainedPayloads().Used()
+			if used == usedBeforeSecondResponse+pageBytes+prBytes {
+				usedAtCompetingLease = used
+				competingBytes := retainedPayloadLimit - used - candidateBytes + 1
+				if competingBytes <= 0 {
+					t.Errorf("fixture left no room for competing lease: used=%d candidate=%d page=%d PR=%d",
+						used, candidateBytes, pageBytes, prBytes)
+				} else {
+					var reserveErr error
+					competitor, reserveErr = budget.RetainedPayloads().Reserve(competingBytes)
+					if reserveErr != nil {
+						t.Errorf("reserve competing lease: %v", reserveErr)
+					} else {
+						usedAfterCompeting = budget.RetainedPayloads().Used()
+					}
+				}
+				competitorReserved = true
+			}
+		}
+		return budgetNow()
+	}
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		var envelope struct {
+			Query     string                     `json:"query"`
+			Variables map[string]json.RawMessage `json:"variables"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&envelope); err != nil {
+			t.Fatal(err)
+		}
+		if envelope.Query != reviewThreadsQuery {
+			t.Fatalf("unexpected nested request %d", requests)
+		}
+		cursor := "null"
+		if raw := envelope.Variables["cursor"]; string(raw) != "null" {
+			if err := json.Unmarshal(raw, &cursor); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sequence = append(sequence, "outer:"+cursor)
+		switch requests {
+		case 1:
+			if cursor != "null" {
+				t.Fatalf("first outer cursor=%q", cursor)
+			}
+			return successResponse(request, firstBody), nil
+		case 2:
+			if cursor != "outer-next" {
+				t.Fatalf("second outer cursor=%q", cursor)
+			}
+			usedBeforeSecondResponse = budget.RetainedPayloads().Used()
+			return successResponse(request, candidateBody), nil
+		default:
+			t.Fatalf("unexpected additional request %d: used=%d before=%d atCompetitor=%d afterCompetitor=%d candidate=%d page=%d pr=%d body=%d",
+				requests, budget.RetainedPayloads().Used(), usedBeforeSecondResponse, usedAtCompetingLease, usedAfterCompeting, candidateBytes,
+				pageBytes, prBytes, len(candidateBody))
+			return nil, context.Canceled
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, collectErr := source.CollectReviewThreads(context.Background(), identity)
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	if !competitorReserved || competitor == nil || usedAtCompetingLease != usedBeforeSecondResponse+pageBytes+prBytes ||
+		usedAfterCompeting != retainedPayloadLimit-candidateBytes+1 {
+		t.Fatalf("competing lease timing=%t lease=%t used=[%d,%d,%d] expected=[%d,%d,%d]",
+			competitorReserved, competitor != nil, usedBeforeSecondResponse, usedAtCompetingLease, usedAfterCompeting,
+			usedBeforeSecondResponse, usedBeforeSecondResponse+pageBytes+prBytes, retainedPayloadLimit-candidateBytes+1)
+	}
+	defer competitor.Release()
+	var collectionErr *ReviewThreadsCollectionError
+	if !errors.As(collectErr, &collectionErr) || collectionErr.Fatal() ||
+		collectionErr.IssueKind() != ThreadIssueResourceLimit || collectionErr.FailureClass() != ErrorResourceLimit {
+		t.Fatalf("primary error=%#v, want nonfatal resource limit", collectErr)
+	}
+	counts := collection.Counts()
+	threadA, threadAOK := collection.ThreadAt(0)
+	threadB, threadBOK := collection.ThreadAt(1)
+	if requests != 2 || strings.Join(sequence, ",") != "outer:null,outer:outer-next" ||
+		collection.Coverage() != ThreadCollectionPartial || collection.OuterCoverage() != ThreadEnumerationPartial ||
+		collection.ThreadCount() != 2 || collection.Counts().RetainedThreads != 2 || counts.RawThreadElements != 3 ||
+		collection.PRObservationCount() != 2 || counts.ConflictedThreads != 1 || counts.NestedPagesRequested != 0 ||
+		counts.CompleteNestedConnections != 1 || counts.IncompleteNestedConnections != 1 ||
+		collection.NestedCoverage(0) != ThreadEnumerationPartial || collection.NestedCoverage(1) != ThreadEnumerationComplete ||
+		!threadAOK || !threadA.IdentityConflicted() || threadA.IsResolved().State() != ThreadFieldValid || threadA.IsResolved().value ||
+		!threadBOK || threadB.IdentityConflicted() || collectionHasThreadIssue(collection, ThreadIssueResourceLimit) == false ||
+		!collectionHasThreadIssue(collection, ThreadIssueThreadIdentityConflict) {
+		t.Fatalf("requests=%d sequence=%v coverage=%q outer=%q counts=%+v threads=%d PRs=%d nested=[%q,%q] A=%+v B=%+v issues=%v err=%v",
+			requests, sequence, collection.Coverage(), collection.OuterCoverage(), counts, collection.ThreadCount(),
+			collection.PRObservationCount(), collection.NestedCoverage(0), collection.NestedCoverage(1), threadA, threadB,
+			collection.Issues(), collectErr)
+	}
+	resourceIssue := false
+	conflictIssue := false
+	for _, issue := range collection.Issues() {
+		if issue.Kind() == ThreadIssueResourceLimit && issue.Scope() == ThreadIssueScopeThread && issue.FailureClass() == ErrorResourceLimit {
+			resourceIssue = true
+		}
+		if issue.Kind() == ThreadIssueThreadIdentityConflict && issue.Impact() == ThreadIssueCoverageGap &&
+			issue.Scope() == ThreadIssueScopeThread && issue.FailureClass() == ErrorInvalidResponse &&
+			issue.Page() == 2 && issue.ThreadIndex() == -1 {
+			conflictIssue = true
+		}
+	}
+	if !resourceIssue || !conflictIssue {
+		t.Fatalf("missing typed thread stop/conflict issue: %v", collection.Issues())
+	}
+	collection.Release()
+	if used := budget.RetainedPayloads().Used(); used != competitor.Size() {
+		t.Fatalf("collection release changed competing lease: used=%d competitor=%d", used, competitor.Size())
+	}
+	competitor.Release()
+	if used := budget.RetainedPayloads().Used(); used != 0 {
+		t.Fatalf("retained bytes after all releases=%d", used)
+	}
+}
+
 func TestCollectReviewThreadsAccountsPendingOuterPageDuringNestedRequest(t *testing.T) {
 	budget := testBudget(t)
 	var usedDuringNested int64

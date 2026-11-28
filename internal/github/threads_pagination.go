@@ -196,6 +196,10 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 				threadIndex, knownID, conflicted, _, retained := retainThreadObservation(state, &retention, &indexes,
 					pageNumber, node.observation)
 				if !retained {
+					if conflicted {
+						state.addIssue(ThreadIssueThreadIdentityConflict, ThreadIssueCoverageGap, ThreadIssueScopeThread,
+							ErrorInvalidResponse, pageNumber, threadIndex, node.rawIndex, 1)
+					}
 					state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeThread,
 						ErrorResourceLimit, pageNumber, threadIndex, node.rawIndex, 1)
 					outerGap = true

@@ -273,6 +273,10 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 			groupNew = true
 		}
 	}
+	if knownID && groupIndex >= 0 && !groupNew && conflicted {
+		markThreadIdentityGroupConflicted(state, groupIndex)
+		markThreadIdentityGroupPartial(state, indexes, observation.nodeID.value, groupIndex)
+	}
 	indexCount := 0
 	if knownID {
 		indexCount = 1
@@ -280,12 +284,18 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	stringBytes := threadObservationStringBytes(observation)
 	indexBytes := int64(indexCount) * threadIndexEntryBytes
 	if stringBytes < 0 || indexBytes < 0 || stringBytes > math.MaxInt64-indexBytes {
+		if knownID && groupIndex >= 0 && !groupNew && !conflicted {
+			markThreadIdentityGroupPartial(state, indexes, observation.nodeID.value, groupIndex)
+		}
 		return -1, knownID, conflicted, false, false
 	}
 	if !reserveThreadSlice(state, &state.threads, len(state.threads)+1, &retention.threadBytes) ||
 		!reserveThreadSlice(state, &state.nestedCoverage, len(state.nestedCoverage)+1, &retention.nestedBytes) ||
 		(groupNew && !reserveThreadSlice(state, &state.threadGroups, len(state.threadGroups)+1, &retention.logicalBytes)) ||
 		state.lease.Grow(stringBytes+indexBytes) != nil {
+		if knownID && groupIndex >= 0 && !groupNew && !conflicted {
+			markThreadIdentityGroupPartial(state, indexes, observation.nodeID.value, groupIndex)
+		}
 		return -1, knownID, conflicted, false, false
 	}
 	retention.stringBytes += stringBytes
@@ -351,6 +361,18 @@ func markThreadIdentityGroupConflicted(state *reviewThreadsCollectionState, grou
 	}
 	if newlyConflicted > 0 {
 		state.counts.ConflictedThreads = saturatingAddInt64(state.counts.ConflictedThreads, newlyConflicted)
+	}
+}
+
+func markThreadIdentityGroupPartial(state *reviewThreadsCollectionState, indexes *threadIndexes, threadID string, groupIndex int) {
+	if state == nil || indexes == nil || groupIndex < 0 || groupIndex >= len(state.threadGroups) {
+		return
+	}
+	for _, index := range indexes.byNodeID[threadID] {
+		if index >= 0 && index < len(state.threads) && state.threads[index].identityGroup == groupIndex {
+			markThreadMembershipPartial(state, index)
+			return
+		}
 	}
 }
 
