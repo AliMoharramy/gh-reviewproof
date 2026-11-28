@@ -849,6 +849,98 @@ func TestCollectReviewThreadsRejectsUnadmittedPRNodeIdentity(t *testing.T) {
 	}
 }
 
+func TestCollectReviewThreadsPRProvenanceReservationFailureStopsAcquisition(t *testing.T) {
+	budget := testBudget(t)
+	identity := testPublicPRIdentity(t)
+	probe, err := newReviewThreadsCollection(identity, fixedCommentClock(), budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBytes := probe.state.lease.Size()
+	probeRetention := threadRetention{}
+	if !reserveThreadSlice(probe.state, &probe.state.prObservations, 1, &probeRetention.prBytes) {
+		t.Fatal("could not measure PR observation slice reservation")
+	}
+	prSliceBytes := probe.state.lease.Size() - baseBytes
+	probe.Release()
+	if budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("probe lease was not released: used=%d", budget.RetainedPayloads().Used())
+	}
+
+	body := testOuterThreadPage([]string{`{"id":"thread-unadmitted"}`}, true, `"outer-cursor"`, "PR_node", testHeadSHA, "")
+	pageBytes, ok := threadPageEvidenceReservationSize(len(body), true)
+	if !ok {
+		t.Fatal("could not compute pending page reservation")
+	}
+	prStringBytes := int64(len("PR_node") + len(testHeadSHA))
+	if int64(len(body)) >= prSliceBytes+prStringBytes {
+		t.Fatalf("fixture body=%d can cover PR admission=%d; reduce fixture size", len(body), prSliceBytes+prStringBytes)
+	}
+	var competitor *PayloadLease
+	requests := 0
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		if requests != 1 {
+			t.Fatalf("unexpected additional acquisition request %d", requests)
+		}
+		used := budget.RetainedPayloads().Used()
+		remaining := retainedPayloadLimit - used - int64(len(body)) - pageBytes
+		if remaining <= 0 {
+			t.Fatalf("test did not leave room for payload/page reservation: remaining=%d", remaining)
+		}
+		var reserveErr error
+		competitor, reserveErr = budget.RetainedPayloads().Reserve(remaining)
+		if reserveErr != nil {
+			t.Fatalf("reserve competing lease: %v", reserveErr)
+		}
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, collectErr := source.CollectReviewThreads(context.Background(), identity)
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	if competitor == nil {
+		collection.Release()
+		t.Fatal("competing lease was not established")
+	}
+	defer competitor.Release()
+	if collectErr == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
+		collection.OuterCoverage() != ThreadEnumerationPartial || collection.Counts().RawThreadElements != 0 ||
+		collection.ThreadCount() != 0 || collection.CommentCount() != 0 || collection.PRObservationCount() != 0 {
+		counts := collection.Counts()
+		coverage, outerCoverage := collection.Coverage(), collection.OuterCoverage()
+		threadCount, commentCount, prCount := collection.ThreadCount(), collection.CommentCount(), collection.PRObservationCount()
+		issues := collection.Issues()
+		collection.Release()
+		t.Fatalf("requests=%d coverage=%q outer=%q counts=%+v threads=%d comments=%d PRs=%d issues=%v err=%v", requests,
+			coverage, outerCoverage, counts, threadCount, commentCount, prCount, issues, collectErr)
+	}
+	resourceIssue := false
+	for _, issue := range collection.Issues() {
+		if issue.Kind() == ThreadIssueResourceLimit && issue.Scope() == ThreadIssueScopePR &&
+			issue.FailureClass() == ErrorResourceLimit {
+			resourceIssue = true
+			break
+		}
+	}
+	if !resourceIssue {
+		collection.Release()
+		t.Fatalf("missing typed PR provenance resource issue: %v", collection.Issues())
+	}
+	collection.Release()
+	if budget.RetainedPayloads().Used() != competitor.Size() {
+		t.Fatalf("collection release changed competing lease: used=%d competitor=%d", budget.RetainedPayloads().Used(), competitor.Size())
+	}
+	competitor.Release()
+	if budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("retained bytes after all releases=%d", budget.RetainedPayloads().Used())
+	}
+}
+
 func TestCollectReviewThreadsPRNodeConflictQuarantinesCurrentPage(t *testing.T) {
 	requests := 0
 	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
