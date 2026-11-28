@@ -85,6 +85,7 @@ const (
 // Conflicted versions are retained separately and must not be used as stable
 // join evidence.
 type ReviewThreadObservation struct {
+	identityGroup         int
 	nodeID                ThreadField[string]
 	resolved              ThreadField[bool]
 	outdated              ThreadField[bool]
@@ -305,13 +306,15 @@ type reviewThreadsCollectionState struct {
 	threads           []ReviewThreadObservation
 	comments          []ReviewThreadCommentObservation
 	nestedCoverage    []ThreadEnumerationCoverage
-	logicalThreads    []threadConnectionState
+	threadGroups      []threadConnectionState
 	prObservations    []ThreadPRObservation
 	counts            ThreadAcquisitionCounts
 	issues            [maxThreadIssues]ReviewThreadIssue
 	issueCount        int
 	fatalIssue        ReviewThreadIssue
 	hasFatalIssue     bool
+	terminalIssue     ReviewThreadIssue
+	hasTerminalIssue  bool
 	captureStartedAt  time.Time
 	captureFinishedAt time.Time
 	pinnedHead        domain.SHA
@@ -320,11 +323,12 @@ type reviewThreadsCollectionState struct {
 	released          bool
 }
 
-// threadConnectionState keeps the first embedded connection observation and
-// the unresolved identity/membership conditions for one retained thread row.
+// threadConnectionState keeps traversal and consistency evidence for one
+// validated opaque thread node ID, regardless of retained observation count.
 type threadConnectionState struct {
 	identityConflicted bool
 	membershipPartial  bool
+	coverage           ThreadEnumerationCoverage
 	initialSeen        bool
 	initialFingerprint [32]byte
 }
@@ -361,6 +365,10 @@ func (collection *ReviewThreadsCollection) ThreadAt(index int) (ReviewThreadObse
 func (collection *ReviewThreadsCollection) NestedCoverage(threadIndex int) ThreadEnumerationCoverage {
 	if collection == nil || collection.state == nil || collection.state.released || threadIndex < 0 || threadIndex >= len(collection.state.nestedCoverage) {
 		return ThreadEnumerationUnknown
+	}
+	groupIndex := collection.state.threads[threadIndex].identityGroup
+	if groupIndex >= 0 && groupIndex < len(collection.state.threadGroups) {
+		return collection.state.threadGroups[groupIndex].coverage
 	}
 	return collection.state.nestedCoverage[threadIndex]
 }
@@ -399,14 +407,22 @@ func (collection *ReviewThreadsCollection) Issues() []ReviewThreadIssue {
 		return nil
 	}
 	issues := append([]ReviewThreadIssue(nil), collection.state.issues[:collection.state.issueCount]...)
-	if collection.state.hasFatalIssue {
+	appendSummary := func(summary ReviewThreadIssue) {
 		for index := range issues {
-			if sameThreadIssueKey(issues[index], collection.state.fatalIssue) {
-				issues[index] = collection.state.fatalIssue
-				return issues
+			if sameThreadIssueKey(issues[index], summary) {
+				if threadIssueImpactRank(summary.impact) >= threadIssueImpactRank(issues[index].impact) {
+					issues[index] = summary
+				}
+				return
 			}
 		}
-		issues = append(issues, collection.state.fatalIssue)
+		issues = append(issues, summary)
+	}
+	if collection.state.hasFatalIssue {
+		appendSummary(collection.state.fatalIssue)
+	}
+	if collection.state.hasTerminalIssue {
+		appendSummary(collection.state.terminalIssue)
 	}
 	return issues
 }
@@ -436,12 +452,12 @@ func (collection *ReviewThreadsCollection) Release() {
 	clear(state.threads)
 	clear(state.comments)
 	clear(state.nestedCoverage)
-	clear(state.logicalThreads)
+	clear(state.threadGroups)
 	clear(state.prObservations)
 	state.threads = nil
 	state.comments = nil
 	state.nestedCoverage = nil
-	state.logicalThreads = nil
+	state.threadGroups = nil
 	state.prObservations = nil
 	state.counts.RetainedThreads = 0
 	state.counts.RetainedComments = 0
@@ -639,6 +655,10 @@ func (state *reviewThreadsCollectionState) addIssue(kind ThreadIssueKind, impact
 	}
 	candidate := ReviewThreadIssue{kind: kind, impact: impact, scope: scope, class: class,
 		page: page, threadIndex: threadIndex, position: position, count: count}
+	if impact != ThreadIssueFatalFailure && isThreadTerminalWorkIssue(kind, class) {
+		state.terminalIssue = candidate
+		state.hasTerminalIssue = true
+	}
 	if impact == ThreadIssueFatalFailure {
 		state.fatalIssue = candidate
 		state.hasFatalIssue = true
@@ -668,6 +688,11 @@ func (state *reviewThreadsCollectionState) addIssue(kind ThreadIssueKind, impact
 	}
 	state.issues[state.issueCount] = candidate
 	state.issueCount++
+}
+
+func isThreadTerminalWorkIssue(kind ThreadIssueKind, class ErrorClass) bool {
+	return kind == ThreadIssueCanceled || kind == ThreadIssueDeadline || kind == ThreadIssueResourceLimit ||
+		class == ErrorCanceled || class == ErrorDeadline || class == ErrorResourceLimit
 }
 
 func sameThreadIssueKey(left, right ReviewThreadIssue) bool {

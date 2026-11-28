@@ -99,16 +99,15 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			reviewThreadAcquisitionLimit-state.counts.RawThreadElements,
 			threadCommentAcquisitionLimit-state.counts.RawCommentElements,
 			func() error { return threadWorkError(ctx, budget) })
-		if decodeErr != nil {
-			kind, class := threadDecodeFailure(decodeErr)
-			if class == ErrorCanceled || class == ErrorDeadline || class == ErrorResourceLimit {
-				state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeOuter, class, pageNumber, -1, 0, 1)
-				outerGap = true
-				stopAll = true
-				break
-			}
-		}
 		if accessClass := graphqlOperationAccessClass(envelope, "repository", "pullRequest"); accessClass != "" {
+			if decodeErr != nil {
+				kind, class := threadDecodeFailure(decodeErr)
+				if isThreadTerminalWorkIssue(kind, class) {
+					state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeOuter, class, pageNumber, -1, 0, 1)
+					outerGap = true
+					stopAll = true
+				}
+			}
 			state.addIssue(threadAccessIssue(accessClass), ThreadIssueFatalFailure, ThreadIssueScopePR,
 				accessClass, pageNumber, -1, 0, 1)
 			state.coverage = ThreadCollectionFatal
@@ -118,6 +117,9 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			kind, class := threadDecodeFailure(decodeErr)
 			state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeOuter, class, pageNumber, -1, 0, 1)
 			outerGap = true
+			if isThreadTerminalWorkIssue(kind, class) {
+				stopAll = true
+			}
 			break
 		}
 		if envelope.errorsState == graphqlErrorsMalformed {
@@ -367,11 +369,15 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 	threadIndex int, threadID string,
 	initial decodedThreadCommentConnection, pageNumber int, allowRequests bool) (continueCollection bool) {
 	if state == nil || source == nil || source.client == nil || retention == nil || indexes == nil || cursors == nil ||
-		threadIndex < 0 || threadIndex >= len(state.logicalThreads) {
+		threadIndex < 0 || threadIndex >= len(state.threads) {
+		return false
+	}
+	groupIndex := state.threads[threadIndex].identityGroup
+	if groupIndex < 0 || groupIndex >= len(state.threadGroups) {
 		return false
 	}
 	nestedPageNumber := 1
-	logical := &state.logicalThreads[threadIndex]
+	logical := &state.threadGroups[groupIndex]
 	var nested decodedNestedThreadPage
 	var envelope graphqlEnvelope
 	var decodeErr error
@@ -469,7 +475,7 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 		setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 		return true
 	}
-	if !cursors.addFor(threadIndex, cursor, state, retention) {
+	if !cursors.addFor(groupIndex, cursor, state, retention) {
 		state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 			ErrorResourceLimit, pageNumber, threadIndex, 0, 1)
 		setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
@@ -510,15 +516,14 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 		nested, envelope, decodeErr, unlocalizable = decodeNestedThreadResponse(response,
 			threadCommentAcquisitionLimit-state.counts.RawCommentElements,
 			func() error { return threadWorkError(ctx, source.client.budget) })
-		if decodeErr != nil {
-			kind, class := threadDecodeFailure(decodeErr)
-			if class == ErrorCanceled || class == ErrorDeadline || class == ErrorResourceLimit {
-				state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeNested, class, nestedPageNumber, threadIndex, 0, 1)
-				setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-				return false
-			}
-		}
 		if accessClass := graphqlOperationAccessClass(envelope, "node"); accessClass != "" {
+			if decodeErr != nil {
+				kind, class := threadDecodeFailure(decodeErr)
+				if isThreadTerminalWorkIssue(kind, class) {
+					state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeNested, class, nestedPageNumber, threadIndex, 0, 1)
+					setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
+				}
+			}
 			state.addIssue(threadAccessIssue(accessClass), ThreadIssueFatalFailure, ThreadIssueScopePR,
 				accessClass, nestedPageNumber, threadIndex, 0, 1)
 			state.coverage = ThreadCollectionFatal
@@ -529,7 +534,7 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			kind, class := threadDecodeFailure(decodeErr)
 			state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeNested, class, nestedPageNumber, threadIndex, 0, 1)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-			if class == ErrorCanceled || class == ErrorDeadline || class == ErrorResourceLimit {
+			if isThreadTerminalWorkIssue(kind, class) {
 				return false
 			}
 			return true
@@ -599,6 +604,12 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return false
 		}
+		if logical.identityConflicted || logical.membershipPartial {
+			state.addIssue(ThreadIssueNestedIncomplete, ThreadIssueCoverageGap, ThreadIssueScopeNested,
+				ErrorInvalidResponse, nestedPageNumber, threadIndex, 0, 1)
+			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
+			return true
+		}
 		if !nested.comments.connectionUsable || nested.comments.nodesState != ThreadFieldValid ||
 			nested.comments.enumerationError || nested.traversalError {
 			state.addIssue(ThreadIssueNestedIncomplete, ThreadIssueCoverageGap, ThreadIssueScopeNested,
@@ -634,13 +645,13 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return true
 		}
-		if cursors.containsFor(threadIndex, nextCursor) {
+		if cursors.containsFor(groupIndex, nextCursor) {
 			state.addIssue(ThreadIssueRepeatedCursor, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 				ErrorInvalidResponse, nestedPageNumber, threadIndex, 0, 1)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return true
 		}
-		if !cursors.addFor(threadIndex, nextCursor, state, retention) {
+		if !cursors.addFor(groupIndex, nextCursor, state, retention) {
 			state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 				ErrorResourceLimit, nestedPageNumber, threadIndex, 0, 1)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)

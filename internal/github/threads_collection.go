@@ -79,6 +79,9 @@ func reviewThreadsError(state *reviewThreadsCollectionState) error {
 	if state == nil {
 		return &ReviewThreadsCollectionError{issue: ThreadIssueInvalidResponse, class: ErrorInvalidResponse, fatal: true}
 	}
+	// The typed error is the primary result: fatal evidence outranks a terminal
+	// stop, which outranks the first retained secondary limitation. Issues()
+	// exposes the bounded secondary and fatal/terminal summaries separately.
 	if state.coverage == ThreadCollectionFatal && state.hasFatalIssue {
 		return &ReviewThreadsCollectionError{issue: state.fatalIssue.kind, class: state.fatalIssue.class, fatal: true}
 	}
@@ -89,6 +92,9 @@ func reviewThreadsError(state *reviewThreadsCollectionState) error {
 		}
 	}
 	if state.coverage == ThreadCollectionPartial {
+		if state.hasTerminalIssue {
+			return &ReviewThreadsCollectionError{issue: state.terminalIssue.kind, class: state.terminalIssue.class}
+		}
 		for index := 0; index < state.issueCount; index++ {
 			issue := state.issues[index]
 			if issue.impact != ThreadIssueFatalFailure {
@@ -110,12 +116,12 @@ func clearReviewThreadEvidence(state *reviewThreadsCollectionState) {
 	clear(state.threads)
 	clear(state.comments)
 	clear(state.nestedCoverage)
-	clear(state.logicalThreads)
+	clear(state.threadGroups)
 	clear(state.prObservations)
 	state.threads = nil
 	state.comments = nil
 	state.nestedCoverage = nil
-	state.logicalThreads = nil
+	state.threadGroups = nil
 	state.prObservations = nil
 	state.counts.RetainedThreads = 0
 	state.counts.RetainedComments = 0
@@ -244,34 +250,28 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	if knownID {
 		if duplicate := findExactThreadDuplicate(state, indexes, observation); duplicate >= 0 {
 			state.counts.ExactDuplicateThreads = saturatingAddInt64(state.counts.ExactDuplicateThreads, 1)
-			logicalConflict := duplicate < len(state.logicalThreads) && state.logicalThreads[duplicate].identityConflicted
-			return duplicate, true, logicalConflict, true, true
+			groupIndex := state.threads[duplicate].identityGroup
+			groupConflict := groupIndex >= 0 && groupIndex < len(state.threadGroups) &&
+				state.threadGroups[groupIndex].identityConflicted
+			return duplicate, true, groupConflict, true, true
 		}
 	}
-	conflicted := false
-	newlyConflicted := int64(0)
-	if knownID && indexes.byNodeID != nil {
-		for _, index := range indexes.byNodeID[observation.nodeID.value] {
-			if index < 0 || index >= len(state.threads) {
-				continue
-			}
-			if threadObservationsConflict(state.threads[index], observation) {
-				if !state.threads[index].identityConflicted {
-					state.threads[index].identityConflicted = true
-					newlyConflicted++
+	groupIndex := -1
+	groupNew := false
+	conflicted := observation.identityConflicted
+	if knownID {
+		groupIndex = threadIdentityGroupIndex(state, indexes, observation.nodeID.value)
+		if groupIndex >= 0 {
+			conflicted = conflicted || state.threadGroups[groupIndex].identityConflicted
+			for _, index := range indexes.byNodeID[observation.nodeID.value] {
+				if index >= 0 && index < len(state.threads) && threadObservationsConflict(state.threads[index], observation) {
+					conflicted = true
 				}
-				if index < len(state.logicalThreads) {
-					state.logicalThreads[index].identityConflicted = true
-				}
-				markThreadMembershipPartial(state, index)
-				conflicted = true
 			}
+		} else {
+			groupIndex = len(state.threadGroups)
+			groupNew = true
 		}
-	}
-	if conflicted {
-		observation.identityConflicted = true
-		newlyConflicted++
-		state.counts.ConflictedThreads = saturatingAddInt64(state.counts.ConflictedThreads, newlyConflicted)
 	}
 	indexCount := 0
 	if knownID {
@@ -284,28 +284,74 @@ func retainThreadObservation(state *reviewThreadsCollectionState, retention *thr
 	}
 	if !reserveThreadSlice(state, &state.threads, len(state.threads)+1, &retention.threadBytes) ||
 		!reserveThreadSlice(state, &state.nestedCoverage, len(state.nestedCoverage)+1, &retention.nestedBytes) ||
-		!reserveThreadSlice(state, &state.logicalThreads, len(state.logicalThreads)+1, &retention.logicalBytes) ||
+		(groupNew && !reserveThreadSlice(state, &state.threadGroups, len(state.threadGroups)+1, &retention.logicalBytes)) ||
 		state.lease.Grow(stringBytes+indexBytes) != nil {
 		return -1, knownID, conflicted, false, false
 	}
 	retention.stringBytes += stringBytes
 	retention.indexBytes += indexBytes
+	observation.identityGroup = groupIndex
 	state.threads = append(state.threads, cloneThreadObservation(observation))
-	state.nestedCoverage = append(state.nestedCoverage, ThreadEnumerationUnknown)
-	state.logicalThreads = append(state.logicalThreads, threadConnectionState{identityConflicted: conflicted || observation.identityConflicted})
-	index := len(state.threads) - 1
-	if conflicted {
-		markThreadMembershipPartial(state, index)
+	groupCoverage := ThreadEnumerationUnknown
+	if groupNew {
+		state.threadGroups = append(state.threadGroups, threadConnectionState{coverage: ThreadEnumerationUnknown})
+	} else if groupIndex >= 0 && groupIndex < len(state.threadGroups) {
+		groupCoverage = state.threadGroups[groupIndex].coverage
 	}
+	state.nestedCoverage = append(state.nestedCoverage, groupCoverage)
+	index := len(state.threads) - 1
 	if knownID {
 		indexes.byNodeID = appendThreadIndex(indexes.byNodeID, state.threads[index].nodeID.value, index)
 	}
 	state.counts.RetainedThreads = int64(len(state.threads))
+	if conflicted {
+		markThreadIdentityGroupConflicted(state, groupIndex)
+		markThreadMembershipPartial(state, index)
+	}
 	if !knownID {
 		state.counts.UnusableThreadObservations = saturatingAddInt64(state.counts.UnusableThreadObservations, 1)
 		state.counts.PartialThreadIdentities = saturatingAddInt64(state.counts.PartialThreadIdentities, 1)
 	}
 	return index, knownID, conflicted, false, true
+}
+
+func threadIdentityGroupIndex(state *reviewThreadsCollectionState, indexes *threadIndexes, threadID string) int {
+	if state == nil || indexes == nil {
+		return -1
+	}
+	for _, index := range indexes.byNodeID[threadID] {
+		if index >= 0 && index < len(state.threads) {
+			groupIndex := state.threads[index].identityGroup
+			if groupIndex >= 0 && groupIndex < len(state.threadGroups) {
+				return groupIndex
+			}
+		}
+	}
+	return -1
+}
+
+func markThreadIdentityGroupConflicted(state *reviewThreadsCollectionState, groupIndex int) {
+	if state == nil || groupIndex < 0 || groupIndex >= len(state.threadGroups) {
+		return
+	}
+	group := &state.threadGroups[groupIndex]
+	group.identityConflicted = true
+	var newlyConflicted int64
+	for index := range state.threads {
+		thread := &state.threads[index]
+		if thread.identityGroup != groupIndex {
+			continue
+		}
+		if !thread.identityConflicted {
+			thread.identityConflicted = true
+			if !thread.observationConflicted {
+				newlyConflicted++
+			}
+		}
+	}
+	if newlyConflicted > 0 {
+		state.counts.ConflictedThreads = saturatingAddInt64(state.counts.ConflictedThreads, newlyConflicted)
+	}
 }
 
 func findExactThreadDuplicate(state *reviewThreadsCollectionState, indexes *threadIndexes, candidate ReviewThreadObservation) int {
@@ -338,6 +384,7 @@ func threadHasUnsafeForDedup(thread ReviewThreadObservation) bool {
 func threadObservationsEqual(left, right ReviewThreadObservation) bool {
 	left.identityConflicted, right.identityConflicted = false, false
 	left.observationConflicted, right.observationConflicted = false, false
+	left.identityGroup, right.identityGroup = 0, 0
 	return left == right && threadDedupSafe(left) && threadDedupSafe(right)
 }
 
@@ -467,6 +514,38 @@ func setThreadNestedCoverage(state *reviewThreadsCollectionState, threadIndex in
 		(coverage != ThreadEnumerationComplete && coverage != ThreadEnumerationPartial) {
 		return
 	}
+	groupIndex := state.threads[threadIndex].identityGroup
+	if groupIndex >= 0 && groupIndex < len(state.threadGroups) {
+		group := &state.threadGroups[groupIndex]
+		previous := group.coverage
+		if previous == ThreadEnumerationPartial && coverage == ThreadEnumerationComplete {
+			return
+		}
+		if coverage == ThreadEnumerationComplete && (group.identityConflicted || group.membershipPartial) {
+			return
+		}
+		if previous == coverage {
+			return
+		}
+		if previous == ThreadEnumerationComplete && state.counts.CompleteNestedConnections > 0 {
+			state.counts.CompleteNestedConnections--
+		}
+		if previous == ThreadEnumerationPartial && state.counts.IncompleteNestedConnections > 0 {
+			state.counts.IncompleteNestedConnections--
+		}
+		group.coverage = coverage
+		for index := range state.threads {
+			if state.threads[index].identityGroup == groupIndex {
+				state.nestedCoverage[index] = coverage
+			}
+		}
+		if coverage == ThreadEnumerationComplete {
+			state.counts.CompleteNestedConnections = saturatingAddInt64(state.counts.CompleteNestedConnections, 1)
+		} else {
+			state.counts.IncompleteNestedConnections = saturatingAddInt64(state.counts.IncompleteNestedConnections, 1)
+		}
+		return
+	}
 	previous := state.nestedCoverage[threadIndex]
 	if previous == ThreadEnumerationPartial && coverage == ThreadEnumerationComplete {
 		return
@@ -489,10 +568,13 @@ func setThreadNestedCoverage(state *reviewThreadsCollectionState, threadIndex in
 }
 
 func markThreadMembershipPartial(state *reviewThreadsCollectionState, threadIndex int) {
-	if state == nil || threadIndex < 0 || threadIndex >= len(state.logicalThreads) {
+	if state == nil || threadIndex < 0 || threadIndex >= len(state.threads) {
 		return
 	}
-	state.logicalThreads[threadIndex].membershipPartial = true
+	groupIndex := state.threads[threadIndex].identityGroup
+	if groupIndex >= 0 && groupIndex < len(state.threadGroups) {
+		state.threadGroups[groupIndex].membershipPartial = true
+	}
 	setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 }
 
@@ -537,7 +619,7 @@ func retainThreadComment(state *reviewThreadsCollectionState, retention *threadR
 			if index < 0 || index >= len(state.comments) {
 				continue
 			}
-			if threadCommentObservationsConflict(state.comments[index], observation) {
+			if threadCommentObservationsConflict(state, state.comments[index], observation) {
 				if !state.comments[index].identityConflicted {
 					state.comments[index].identityConflicted = true
 					newlyConflicted++
@@ -605,9 +687,14 @@ func findExactThreadCommentDuplicate(state *reviewThreadsCollectionState, indexe
 			continue
 		}
 		previous := state.comments[index]
-		if previous.threadIndex == candidate.threadIndex && !threadCommentHasUnsafeForDedup(previous) &&
-			threadCommentObservationsEqual(previous, candidate) {
-			return index
+		sameGroup := previous.threadIndex == candidate.threadIndex || sameThreadIdentityGroup(state, previous.threadIndex, candidate.threadIndex)
+		if sameGroup && !threadCommentHasUnsafeForDedup(previous) {
+			previous.threadIndex = 0
+			comparableCandidate := candidate
+			comparableCandidate.threadIndex = 0
+			if threadCommentObservationsEqual(previous, comparableCandidate) {
+				return index
+			}
 		}
 	}
 	return -1
@@ -629,10 +716,22 @@ func threadCommentObservationsEqual(left, right ReviewThreadCommentObservation) 
 	return left == right
 }
 
-func threadCommentObservationsConflict(left, right ReviewThreadCommentObservation) bool {
+func threadCommentObservationsConflict(state *reviewThreadsCollectionState, left, right ReviewThreadCommentObservation) bool {
+	if left.threadIndex != right.threadIndex && !sameThreadIdentityGroup(state, left.threadIndex, right.threadIndex) {
+		return true
+	}
 	return fieldConflict(left.nodeID, right.nodeID) || fieldConflict(left.databaseID, right.databaseID) ||
 		fieldConflict(left.authorLogin, right.authorLogin) || fieldConflict(left.createdAt, right.createdAt) ||
-		fieldConflict(left.replyToNodeID, right.replyToNodeID) || left.threadIndex != right.threadIndex
+		fieldConflict(left.replyToNodeID, right.replyToNodeID)
+}
+
+func sameThreadIdentityGroup(state *reviewThreadsCollectionState, leftIndex, rightIndex int) bool {
+	if state == nil || leftIndex < 0 || rightIndex < 0 || leftIndex >= len(state.threads) || rightIndex >= len(state.threads) {
+		return false
+	}
+	leftGroup := state.threads[leftIndex].identityGroup
+	rightGroup := state.threads[rightIndex].identityGroup
+	return leftGroup >= 0 && leftGroup == rightGroup
 }
 
 func hasInvalidThreadCommentField(comment ReviewThreadCommentObservation) bool {
@@ -692,6 +791,8 @@ func mergeThreadObservation(state *reviewThreadsCollectionState, retention *thre
 		state.counts.ConflictedThreads = saturatingAddInt64(state.counts.ConflictedThreads, 1)
 		state.addIssue(ThreadIssueThreadObservationConflict, ThreadIssueCoverageGap, ThreadIssueScopeThread,
 			ErrorInvalidResponse, page, threadIndex, 0, 1)
+		markThreadIdentityGroupConflicted(state, current.identityGroup)
+		markThreadMembershipPartial(state, threadIndex)
 	}
 	return retained
 }

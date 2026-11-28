@@ -94,9 +94,6 @@ func decodeGraphQLEnvelope(data []byte, check func() error) (graphqlEnvelope, er
 	dataField := fields[0]
 	envelope.dataState = dataField.state
 	envelope.data = dataField.raw
-	if dataField.state == ThreadFieldInvalid {
-		return envelope, errGraphQLMalformed
-	}
 	errorsField := fields[1]
 	switch errorsField.state {
 	case ThreadFieldMissing:
@@ -123,13 +120,16 @@ func decodeGraphQLEnvelope(data []byte, check func() error) (graphqlEnvelope, er
 	default:
 		envelope.errorsState = graphqlErrorsMalformed
 	}
-	if envelope.errorsState == graphqlErrorsMalformed {
-		return envelope, nil
-	}
+	envelope.tokens = parser.tokens
 	if envelope.dataState == ThreadFieldNull {
 		envelope.accessClass = graphqlTargetAccessClass(envelope)
 	}
-	envelope.tokens = parser.tokens
+	if envelope.dataState == ThreadFieldInvalid {
+		return envelope, errGraphQLMalformed
+	}
+	if envelope.errorsState == graphqlErrorsMalformed {
+		return envelope, nil
+	}
 	return envelope, nil
 }
 
@@ -506,6 +506,7 @@ func (parser *graphqlJSONParser) errorArray(data []byte) (result [maxGraphQLErro
 	if position < len(data) && data[position] == ']' {
 		return result, 0, nil
 	}
+	malformedElement := false
 	for {
 		if err := checkGraphQLWork(parser.check); err != nil {
 			return result, count, err
@@ -514,16 +515,21 @@ func (parser *graphqlJSONParser) errorArray(data []byte) (result [maxGraphQLErro
 			return result, count, errGraphQLWorkLimit
 		}
 		start := position
+		elementIndex := count
+		count++
 		if err := parser.value(data, &position, 2); err != nil {
 			return result, count, err
 		}
 		raw := data[start:position]
 		decoded, err := parser.errorObject(raw)
 		if err != nil {
-			return result, count, err
+			if !errors.Is(err, errGraphQLMalformed) {
+				return result, count, err
+			}
+			malformedElement = true
+		} else {
+			result[elementIndex] = decoded
 		}
-		result[count] = decoded
-		count++
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
 			return result, count, errGraphQLMalformed
@@ -531,6 +537,9 @@ func (parser *graphqlJSONParser) errorArray(data []byte) (result [maxGraphQLErro
 		if data[position] == ']' {
 			position++
 			if skipJSONWhitespace(data, position) != len(data) {
+				return result, count, errGraphQLMalformed
+			}
+			if malformedElement {
 				return result, count, errGraphQLMalformed
 			}
 			return result, count, nil
