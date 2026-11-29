@@ -436,6 +436,7 @@ func TestBlobAdapterValidatesContentsMetadataSizeEncodingAndGitHash(t *testing.T
 		{name: "decoded bytes hash mismatch", mutate: func(fields map[string]any) { fields["content"] = base64.StdEncoding.EncodeToString([]byte("other")) }, want: ports.BlobFailureBlobHashMismatch},
 		{name: "unsupported response encoding", mutate: func(fields map[string]any) { fields["encoding"] = "none" }, want: ports.BlobFailureUnsupportedContentEncoding},
 		{name: "missing content", mutate: func(fields map[string]any) { delete(fields, "content") }, want: ports.BlobFailureMissingContent},
+		{name: "missing content encoding", mutate: func(fields map[string]any) { delete(fields, "encoding") }, want: ports.BlobFailureInvalidMetadata},
 		{name: "reported content exceeds limit", mutate: func(fields map[string]any) { fields["size"] = maximumDecodedFileBytes + 1 }, want: ports.BlobFailureResourceLimit},
 	}
 	for _, test := range tests {
@@ -472,6 +473,7 @@ func TestBlobAdapterRetainsHashVerifiedUnsupportedTextWithoutRangeFacts(t *testi
 		want    ports.BlobFailureKind
 	}{
 		{name: "CRLF", content: []byte("a\r\nb"), sha: "0c991fcb4fe1739224d4a0df2973df2de4eef4ad", want: ports.BlobFailureUnsupportedTextEncoding},
+		{name: "bare CR", content: []byte("a\rb"), sha: "2fe40ba389048204a83882bc3f75bf2188db6d47", want: ports.BlobFailureUnsupportedTextEncoding},
 		{name: "binary NUL", content: []byte{0, 1, 2}, sha: "8352675d67aed6625ece79af41c27fdb4ee2e867", want: ports.BlobFailureUnsupportedTextEncoding},
 		{name: "invalid UTF-8", content: []byte{255, 'a'}, sha: "19c9347c902bfcc15fe23e50046459a13fc9efeb", want: ports.BlobFailureUnsupportedTextEncoding},
 		{name: "Git LFS pointer", content: lfs, sha: "f8a898db217a5a85ed8b3d25b34c1df1d1094c46", want: ports.BlobFailureLFSAmbiguity},
@@ -727,6 +729,8 @@ func TestBlobCommitAndTreeDecodersKeepMissingAndMalformedIdentityDistinct(t *tes
 		{name: "missing truncation", body: `{"sha":"` + blobTestRootSHA + `","tree":[]}`, want: ports.BlobFailureInvalidMetadata},
 		{name: "null truncation", body: `{"sha":"` + blobTestRootSHA + `","truncated":null,"tree":[]}`, want: ports.BlobFailureInvalidMetadata},
 		{name: "missing entries", body: `{"sha":"` + blobTestRootSHA + `","truncated":false}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "missing terminal entry SHA", body: `{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":"file.txt","mode":"100644","type":"blob"}]}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "malformed terminal entry SHA", body: `{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":"file.txt","mode":"100644","type":"blob","sha":"short"}]}`, want: ports.BlobFailureInvalidMetadata},
 		{name: "absent path in incomplete tree", body: `{"sha":"` + blobTestRootSHA + `","truncated":true,"tree":[]}`, want: ports.BlobFailureTreeTruncated},
 	}
 	requestedTree := blobTestSHA(t, blobTestRootSHA)
