@@ -253,6 +253,27 @@ func TestReconcileAcceptsCompatibleDuplicateGraphRootVersions(t *testing.T) {
 	}
 }
 
+func TestMissingGraphQLRootRelationCannotHideConflictingRootChronology(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, threads := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{restRoot("10", "opaque:root", "root-author", 10)}
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	root := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+	partial := root
+	partial.ReplyToNodeID = domain.MissingObservation[string]()
+	partial.CreatedAt = domain.KnownObservation(time.Date(2026, 11, 28, 10, 0, 12, 0, time.UTC))
+	reply := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11)
+	threads.comments = []ports.ReviewThreadCommentObservation{root, partial, reply}
+
+	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records) != 1 || !result.HasIssue(IssueObservationConflict) ||
+		result.Records[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("conflicting root chronology supported an author-reply conclusion: %#v", result)
+	}
+}
+
 func TestAuthorReplyTrueSurvivesPartialUnrelatedCoverage(t *testing.T) {
 	identity := testIdentity(t, true)
 	rest, threads := completeViews(identity)

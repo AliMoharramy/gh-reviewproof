@@ -547,7 +547,7 @@ func graphRootDatabaseIdentity(view ports.ReviewThreadsView, entries []graphEntr
 			continue
 		}
 		comment, ok := view.CommentAt(entries[index].index)
-		if !ok || comment.ReplyToNodeID.State != domain.ObservationNull {
+		if !ok || !compatibleGraphRootRelation(comment.ReplyToNodeID.State) {
 			continue
 		}
 		result = mergeIdentityObservation(result, comment.DatabaseID, func(a, b string) bool {
@@ -555,6 +555,10 @@ func graphRootDatabaseIdentity(view ports.ReviewThreadsView, entries []graphEntr
 		})
 	}
 	return result
+}
+
+func compatibleGraphRootRelation(state domain.ObservationState) bool {
+	return state == domain.ObservationNull || state == domain.ObservationMissing || state == domain.ObservationUnknown
 }
 
 func mergeIdentityObservation(left, right domain.Observation[string], equal func(string, string) bool) domain.Observation[string] {

@@ -585,7 +585,7 @@ func graphRootReplyFacts(view ports.ReviewThreadsView, group *graphThreadGroup, 
 			continue
 		}
 		comment, ok := view.CommentAt(entries[index].index)
-		if !ok || comment.ReplyToNodeID.State != domain.ObservationNull {
+		if !ok || !compatibleGraphRootRelation(comment.ReplyToNodeID.State) {
 			continue
 		}
 		author = mergeAuthorObservation(author, comment.Author)
