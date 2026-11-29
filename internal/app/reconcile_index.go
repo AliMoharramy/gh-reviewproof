@@ -9,13 +9,13 @@ import (
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
-func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsView, usable bool) ([]restEntry, map[string][]int, map[string][]int) {
+func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsView, usable bool,
+	distinctIdentities map[string]struct{}) ([]restEntry, map[string][]int, map[string][]int) {
 	byID, byNode := make(map[string][]int), make(map[string][]int)
 	if !usable {
 		return nil, byID, byNode
 	}
 	entries := make([]restEntry, 0, view.ObservationCount())
-	identities := make(map[string]struct{})
 	for index := 0; index < view.ObservationCount(); index++ {
 		if ctx.Err() != nil {
 			break
@@ -28,10 +28,10 @@ func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsVie
 		}
 		entry := restEntry{index: index, relation: comment.Relation}
 		if comment.RESTID.Known() {
-			if domain.ValidDecimalIdentity(comment.RESTID.Value) {
+			if len(comment.RESTID.Value) <= maximumOpaqueIdentityBytes && domain.ValidDecimalIdentity(comment.RESTID.Value) {
 				entry.restID, entry.validRESTID = domain.CanonicalDecimalIdentity(comment.RESTID.Value), true
 				byID[entry.restID] = append(byID[entry.restID], len(entries))
-				identities["rest:"+entry.restID] = struct{}{}
+				distinctIdentities["numeric:"+entry.restID] = struct{}{}
 			} else {
 				entry.identityBad = true
 			}
@@ -40,15 +40,15 @@ func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsVie
 			if validOpaqueIdentity(comment.NodeID.Value) {
 				entry.nodeID, entry.validNodeID = comment.NodeID.Value, true
 				byNode[entry.nodeID] = append(byNode[entry.nodeID], len(entries))
-				identities["rest-node:"+entry.nodeID] = struct{}{}
+				distinctIdentities["node:"+entry.nodeID] = struct{}{}
 			} else {
 				entry.identityBad = true
 			}
 		}
 		if comment.ParentRESTID.Known() {
-			if domain.ValidDecimalIdentity(comment.ParentRESTID.Value) {
+			if len(comment.ParentRESTID.Value) <= maximumOpaqueIdentityBytes && domain.ValidDecimalIdentity(comment.ParentRESTID.Value) {
 				entry.parentID, entry.validParentID = domain.CanonicalDecimalIdentity(comment.ParentRESTID.Value), true
-				identities["rest-parent:"+entry.parentID] = struct{}{}
+				result.Counts.ParentIdentityReferences = saturatingAdd(result.Counts.ParentIdentityReferences, 1)
 			} else {
 				entry.identityBad = true
 			}
@@ -56,9 +56,13 @@ func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsVie
 		if comment.IdentityConflicted || comment.RESTID.State == domain.ObservationConflicted || comment.NodeID.State == domain.ObservationConflicted {
 			entry.identityBad = true
 		}
+		if identityObservationUntrusted(comment.RESTID.State) || identityObservationUntrusted(comment.NodeID.State) {
+			entry.identityBad = true
+		}
 		if entry.identityBad {
 			result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
 			result.addIssue(IssueIdentityConflict, 1)
+			entry.identityCollisionCounted = true
 		}
 		if entry.relation == ports.ReviewCommentRelationUnknown {
 			result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, 1)
@@ -70,18 +74,17 @@ func indexREST(ctx context.Context, result *Result, view ports.ReviewCommentsVie
 		}
 		entries = append(entries, entry)
 	}
-	result.Counts.DistinctValidatedIdentities = saturatingAdd(result.Counts.DistinctValidatedIdentities, int64(len(identities)))
 	return entries, byID, byNode
 }
 
-func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsView, usable bool) ([]graphEntry, map[string][]int, map[string][]int, map[string]*graphThreadGroup) {
+func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsView, usable bool,
+	distinctIdentities map[string]struct{}) ([]graphEntry, map[string][]int, map[string][]int, map[string]*graphThreadGroup) {
 	byNode, byDatabase := make(map[string][]int), make(map[string][]int)
 	groups := make(map[string]*graphThreadGroup)
 	if !usable {
 		return nil, byNode, byDatabase, groups
 	}
 	threadIdentities := make(map[string][]int)
-	distinctThreadIDs := make(map[string]struct{})
 	for index := 0; index < view.ThreadCount(); index++ {
 		if ctx.Err() != nil {
 			break
@@ -97,7 +100,7 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 		if valid {
 			key = thread.NodeID.Value
 			threadIdentities["thread:"+key] = append(threadIdentities["thread:"+key], index)
-			distinctThreadIDs["thread:"+key] = struct{}{}
+			distinctIdentities["thread:"+key] = struct{}{}
 		} else {
 			result.Counts.UnidentifiedObservations = saturatingAdd(result.Counts.UnidentifiedObservations, 1)
 			result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, 1)
@@ -106,7 +109,7 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 		}
 		group := groups[key]
 		if group == nil {
-			group = &graphThreadGroup{id: key, rootIndex: -1}
+			group = &graphThreadGroup{id: key, rootIndex: -1, provenanceTrusted: true}
 			if valid {
 				group.id = key
 			}
@@ -123,7 +126,6 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 			result.addIssue(IssueObservationConflict, 1)
 		}
 	}
-	commentIdentities := make(map[string]struct{})
 	entries := make([]graphEntry, 0, view.CommentCount())
 	for index := 0; index < view.CommentCount(); index++ {
 		if ctx.Err() != nil {
@@ -138,10 +140,10 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 		entry := graphEntry{index: index, threadIndex: -1}
 		if comment.ThreadID.Known() && validOpaqueIdentity(comment.ThreadID.Value) {
 			entry.threadID, entry.threadValid = comment.ThreadID.Value, true
-			distinctThreadIDs["thread:"+entry.threadID] = struct{}{}
+			distinctIdentities["thread:"+entry.threadID] = struct{}{}
 			group := groups[entry.threadID]
 			if group == nil {
-				group = &graphThreadGroup{id: entry.threadID, rootIndex: -1}
+				group = &graphThreadGroup{id: entry.threadID, rootIndex: -1, provenanceTrusted: true}
 				groups[entry.threadID] = group
 			}
 			group.commentIndexes = append(group.commentIndexes, len(entries))
@@ -155,16 +157,16 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 			if validOpaqueIdentity(comment.NodeID.Value) {
 				entry.nodeID, entry.nodeValid = comment.NodeID.Value, true
 				byNode[entry.nodeID] = append(byNode[entry.nodeID], len(entries))
-				commentIdentities["comment:"+entry.nodeID] = struct{}{}
+				distinctIdentities["node:"+entry.nodeID] = struct{}{}
 			} else {
 				entry.identityBad = true
 			}
 		}
 		if comment.DatabaseID.Known() {
-			if domain.ValidDecimalIdentity(comment.DatabaseID.Value) {
+			if len(comment.DatabaseID.Value) <= maximumOpaqueIdentityBytes && domain.ValidDecimalIdentity(comment.DatabaseID.Value) {
 				entry.databaseID, entry.databaseValid = domain.CanonicalDecimalIdentity(comment.DatabaseID.Value), true
 				byDatabase[entry.databaseID] = append(byDatabase[entry.databaseID], len(entries))
-				commentIdentities["database:"+entry.databaseID] = struct{}{}
+				distinctIdentities["numeric:"+entry.databaseID] = struct{}{}
 			} else {
 				entry.identityBad = true
 			}
@@ -172,7 +174,7 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 		if comment.ReplyToNodeID.Known() {
 			if validOpaqueIdentity(comment.ReplyToNodeID.Value) {
 				entry.parentNodeID, entry.parentValid = comment.ReplyToNodeID.Value, true
-				commentIdentities["parent:"+entry.parentNodeID] = struct{}{}
+				result.Counts.ParentIdentityReferences = saturatingAdd(result.Counts.ParentIdentityReferences, 1)
 			} else {
 				entry.identityBad = true
 			}
@@ -181,9 +183,14 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 			comment.NodeID.State == domain.ObservationConflicted || comment.ReplyToNodeID.State == domain.ObservationConflicted {
 			entry.identityBad = true
 		}
+		if identityObservationUntrusted(comment.ThreadID.State) || identityObservationUntrusted(comment.NodeID.State) ||
+			identityObservationUntrusted(comment.DatabaseID.State) || identityObservationUntrusted(comment.ReplyToNodeID.State) {
+			entry.identityBad = true
+		}
 		if entry.identityBad {
 			result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
 			result.addIssue(IssueIdentityConflict, 1)
+			entry.identityCollisionCounted = true
 		}
 		entries = append(entries, entry)
 	}
@@ -207,112 +214,363 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 			}
 		}
 	}
-	result.Counts.DistinctValidatedIdentities = saturatingAdd(result.Counts.DistinctValidatedIdentities, int64(len(distinctThreadIDs)+len(commentIdentities)))
 	return entries, byNode, byDatabase, groups
 }
 
-func markIdentityCollisions(result *Result, restView ports.ReviewCommentsView, rest []restEntry, restByID, restByNode map[string][]int,
+func identityObservationUntrusted(state domain.ObservationState) bool {
+	switch state {
+	case domain.ObservationInvalid, domain.ObservationLimited, domain.ObservationErrorAffected,
+		domain.ObservationUnsupported, domain.ObservationConflicted:
+		return true
+	default:
+		return false
+	}
+}
+
+func markIdentityCollisions(ctx context.Context, result *Result, restView ports.ReviewCommentsView, rest []restEntry, restByID, restByNode map[string][]int,
 	graphView ports.ReviewThreadsView, graph []graphEntry, graphByNode, graphByDatabase map[string][]int,
-	graphThreads map[string]*graphThreadGroup) {
+	graphThreads map[string]*graphThreadGroup) bool {
 	for _, indices := range restByID {
+		if ctx.Err() != nil {
+			return false
+		}
 		if len(indices) < 2 {
 			continue
 		}
-		first, ok := restObservationAtIndex(restView, indices[0], rest)
-		if !ok {
-			continue
-		}
-		for _, index := range indices[1:] {
+		var summary ports.ReviewCommentObservation
+		seen := make(map[ports.ReviewCommentObservation]struct{}, len(indices))
+		hasSummary := false
+		identityConflict, relationshipConflict, authorChronologyConflict, observationConflict := false, false, false, false
+		for _, index := range indices {
+			if ctx.Err() != nil {
+				return false
+			}
 			other, found := restObservationAtIndex(restView, index, rest)
-			if found && first == other {
+			if !found {
+				continue
+			}
+			if _, duplicate := seen[other]; duplicate && safeRESTDuplicate(rest[index]) {
 				rest[index].duplicate = true
 				result.Counts.ExactDuplicates = saturatingAdd(result.Counts.ExactDuplicates, 1)
-			} else {
-				if found {
-					identityConflict, relationshipConflict, authorChronologyConflict, observationConflict := compareRESTObservations(first, other)
-					for _, overlapping := range indices {
-						rest[overlapping].identityBad = rest[overlapping].identityBad || identityConflict
-						rest[overlapping].relationshipConflict = rest[overlapping].relationshipConflict || relationshipConflict
-						rest[overlapping].observationConflict = rest[overlapping].observationConflict || observationConflict
-						rest[overlapping].authorChronologyConflict = rest[overlapping].authorChronologyConflict || authorChronologyConflict
-					}
-					if identityConflict {
-						result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
-						result.addIssue(IssueIdentityConflict, 1)
-					}
-					if relationshipConflict {
-						result.addIssue(IssueParentConflict, 1)
-					}
-					if observationConflict {
-						result.addIssue(IssueObservationConflict, 1)
-					}
+				continue
+			}
+			seen[other] = struct{}{}
+			if !hasSummary {
+				summary, hasSummary = other, true
+				continue
+			}
+			id, relation, chronology, observation := compareRESTObservations(summary, other)
+			identityConflict = identityConflict || id
+			relationshipConflict = relationshipConflict || relation
+			authorChronologyConflict = authorChronologyConflict || chronology
+			observationConflict = observationConflict || observation
+			summary = summarizeRESTObservation(summary, other)
+		}
+		if identityConflict || relationshipConflict || authorChronologyConflict || observationConflict {
+			newIdentity, newRelationship, newObservation := identityConflict, relationshipConflict, observationConflict
+			for _, index := range indices {
+				rest[index].identityBad = rest[index].identityBad || identityConflict
+				rest[index].relationshipConflict = rest[index].relationshipConflict || relationshipConflict
+				rest[index].observationConflict = rest[index].observationConflict || observationConflict
+				rest[index].authorChronologyConflict = rest[index].authorChronologyConflict || authorChronologyConflict
+				if identityConflict && rest[index].identityCollisionCounted {
+					newIdentity = false
 				}
+				if relationshipConflict && rest[index].relationshipCounted {
+					newRelationship = false
+				}
+				if observationConflict && rest[index].observationCounted {
+					newObservation = false
+				}
+				rest[index].identityCollisionCounted = rest[index].identityCollisionCounted || identityConflict
+				rest[index].relationshipCounted = rest[index].relationshipCounted || relationshipConflict
+				rest[index].observationCounted = rest[index].observationCounted || observationConflict
+			}
+			if identityConflict && newIdentity {
+				result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+				result.addIssue(IssueIdentityConflict, 1)
+			}
+			if relationshipConflict && newRelationship {
+				result.addIssue(IssueParentConflict, 1)
+			}
+			if observationConflict && newObservation {
+				result.addIssue(IssueObservationConflict, 1)
 			}
 		}
 	}
 	for _, indices := range restByNode {
+		if ctx.Err() != nil {
+			return false
+		}
 		active := activeRESTEntries(rest, indices)
+		if len(active) > 1 && !markRESTVersionGroup(ctx, result, restView, rest, active) {
+			return false
+		}
 		if len(active) > 1 && !sameRESTLogicalIdentity(rest, active) {
+			newConflict := true
 			for _, index := range active {
 				rest[index].identityBad = true
+				if rest[index].identityCollisionCounted {
+					newConflict = false
+				}
+				rest[index].identityCollisionCounted = true
 			}
-			result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
-			result.addIssue(IssueIdentityConflict, 1)
+			if newConflict {
+				result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+				result.addIssue(IssueIdentityConflict, 1)
+			}
 		}
 	}
 	for _, indices := range graphByNode {
+		if ctx.Err() != nil {
+			return false
+		}
 		if len(indices) < 2 {
 			continue
 		}
-		first, ok := graphObservationAtIndex(graphView, indices[0], graph)
-		if !ok {
-			continue
-		}
-		for _, index := range indices[1:] {
+		var summary ports.ReviewThreadCommentObservation
+		seen := make(map[ports.ReviewThreadCommentObservation]struct{}, len(indices))
+		hasSummary := false
+		identityConflict, relationshipConflict, authorChronologyConflict, observationConflict := false, false, false, false
+		for _, index := range indices {
+			if ctx.Err() != nil {
+				return false
+			}
 			other, found := graphObservationAtIndex(graphView, index, graph)
-			if found && first == other {
+			if !found {
+				continue
+			}
+			if _, duplicate := seen[other]; duplicate && safeGraphDuplicate(graph[index]) {
 				graph[index].duplicate = true
 				result.Counts.ExactDuplicates = saturatingAdd(result.Counts.ExactDuplicates, 1)
-			} else {
-				if found {
-					identityConflict, relationshipConflict, authorChronologyConflict, observationConflict := compareGraphComments(first, other)
-					for _, overlapping := range indices {
-						graph[overlapping].identityBad = graph[overlapping].identityBad || identityConflict || relationshipConflict
-						graph[overlapping].observationConflict = graph[overlapping].observationConflict || observationConflict
-						graph[overlapping].authorChronologyConflict = graph[overlapping].authorChronologyConflict || authorChronologyConflict
-						if group := graphThreads[graph[overlapping].threadID]; group != nil {
-							group.identityConflict = group.identityConflict || identityConflict
-							group.relationshipConflict = group.relationshipConflict || relationshipConflict
-							group.observationConflict = group.observationConflict || observationConflict
-						}
-					}
-					if identityConflict {
-						result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
-						result.addIssue(IssueIdentityConflict, 1)
-					}
-					if relationshipConflict {
-						result.addIssue(IssueParentConflict, 1)
-					}
-					if observationConflict {
-						result.addIssue(IssueObservationConflict, 1)
-					}
+				continue
+			}
+			seen[other] = struct{}{}
+			if !hasSummary {
+				summary, hasSummary = other, true
+				continue
+			}
+			id, relation, chronology, observation := compareGraphComments(summary, other)
+			identityConflict = identityConflict || id
+			relationshipConflict = relationshipConflict || relation
+			authorChronologyConflict = authorChronologyConflict || chronology
+			observationConflict = observationConflict || observation
+			summary = summarizeGraphComment(summary, other)
+		}
+		if identityConflict || relationshipConflict || authorChronologyConflict || observationConflict {
+			newIdentity, newRelationship, newObservation := identityConflict, relationshipConflict, observationConflict
+			for _, index := range indices {
+				graph[index].identityBad = graph[index].identityBad || identityConflict || relationshipConflict
+				graph[index].observationConflict = graph[index].observationConflict || observationConflict
+				graph[index].authorChronologyConflict = graph[index].authorChronologyConflict || authorChronologyConflict
+				if identityConflict && graph[index].identityCollisionCounted {
+					newIdentity = false
 				}
+				if relationshipConflict && graph[index].relationshipCounted {
+					newRelationship = false
+				}
+				if observationConflict && graph[index].observationCounted {
+					newObservation = false
+				}
+				graph[index].identityCollisionCounted = graph[index].identityCollisionCounted || identityConflict
+				graph[index].relationshipCounted = graph[index].relationshipCounted || relationshipConflict
+				graph[index].observationCounted = graph[index].observationCounted || observationConflict
+				if group := graphThreads[graph[index].threadID]; group != nil {
+					group.identityConflict = group.identityConflict || identityConflict
+					group.relationshipConflict = group.relationshipConflict || relationshipConflict
+					group.observationConflict = group.observationConflict || observationConflict
+				}
+			}
+			if identityConflict && newIdentity {
+				result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+				result.addIssue(IssueIdentityConflict, 1)
+			}
+			if relationshipConflict && newRelationship {
+				result.addIssue(IssueParentConflict, 1)
+			}
+			if observationConflict && newObservation {
+				result.addIssue(IssueObservationConflict, 1)
 			}
 		}
 	}
 	for _, indices := range graphByDatabase {
+		if ctx.Err() != nil {
+			return false
+		}
+		active := activeGraphEntries(graph, indices)
+		if len(active) > 1 && !markGraphVersionGroup(ctx, result, graphView, graph, active, graphThreads) {
+			return false
+		}
+	}
+	for _, indices := range graphByDatabase {
+		if ctx.Err() != nil {
+			return false
+		}
 		active := activeGraphEntries(graph, indices)
 		if len(active) > 1 && !sameGraphLogicalIdentity(graph, active) {
+			newConflict := true
 			for _, index := range active {
 				graph[index].identityBad = true
+				if graph[index].identityCollisionCounted {
+					newConflict = false
+				}
+				graph[index].identityCollisionCounted = true
 				if group := graphThreads[graph[index].threadID]; group != nil {
 					group.identityConflict = true
 				}
 			}
-			result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
-			result.addIssue(IssueIdentityConflict, 1)
+			if newConflict {
+				result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+				result.addIssue(IssueIdentityConflict, 1)
+			}
 		}
 	}
+	return ctx.Err() == nil
+}
+
+func markRESTVersionGroup(ctx context.Context, result *Result, view ports.ReviewCommentsView,
+	entries []restEntry, indices []int) bool {
+	var summary ports.ReviewCommentObservation
+	seen := make(map[ports.ReviewCommentObservation]struct{}, len(indices))
+	hasSummary := false
+	identityConflict, relationshipConflict, chronologyConflict, observationConflict := false, false, false, false
+	for _, index := range indices {
+		if ctx.Err() != nil {
+			return false
+		}
+		other, found := restObservationAtIndex(view, index, entries)
+		if !found {
+			continue
+		}
+		if _, duplicate := seen[other]; duplicate && safeRESTDuplicate(entries[index]) {
+			entries[index].duplicate = true
+			result.Counts.ExactDuplicates = saturatingAdd(result.Counts.ExactDuplicates, 1)
+			continue
+		}
+		seen[other] = struct{}{}
+		if !hasSummary {
+			summary, hasSummary = other, true
+			continue
+		}
+		id, relation, chronology, observation := compareRESTObservations(summary, other)
+		identityConflict = identityConflict || id
+		relationshipConflict = relationshipConflict || relation
+		chronologyConflict = chronologyConflict || chronology
+		observationConflict = observationConflict || observation
+		summary = summarizeRESTObservation(summary, other)
+	}
+	if !(identityConflict || relationshipConflict || chronologyConflict || observationConflict) {
+		return true
+	}
+	newIdentity, newRelationship, newObservation := identityConflict, relationshipConflict, observationConflict
+	for _, index := range indices {
+		entries[index].identityBad = entries[index].identityBad || identityConflict
+		entries[index].relationshipConflict = entries[index].relationshipConflict || relationshipConflict
+		entries[index].authorChronologyConflict = entries[index].authorChronologyConflict || chronologyConflict
+		entries[index].observationConflict = entries[index].observationConflict || observationConflict
+		if identityConflict && entries[index].identityCollisionCounted {
+			newIdentity = false
+		}
+		if relationshipConflict && entries[index].relationshipCounted {
+			newRelationship = false
+		}
+		if observationConflict && entries[index].observationCounted {
+			newObservation = false
+		}
+		entries[index].identityCollisionCounted = entries[index].identityCollisionCounted || identityConflict
+		entries[index].relationshipCounted = entries[index].relationshipCounted || relationshipConflict
+		entries[index].observationCounted = entries[index].observationCounted || observationConflict
+	}
+	if identityConflict && newIdentity {
+		result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+		result.addIssue(IssueIdentityConflict, 1)
+	}
+	if relationshipConflict && newRelationship {
+		result.addIssue(IssueParentConflict, 1)
+	}
+	if observationConflict && newObservation {
+		result.addIssue(IssueObservationConflict, 1)
+	}
+	return true
+}
+
+func markGraphVersionGroup(ctx context.Context, result *Result, view ports.ReviewThreadsView,
+	entries []graphEntry, indices []int, groups map[string]*graphThreadGroup) bool {
+	var summary ports.ReviewThreadCommentObservation
+	seen := make(map[ports.ReviewThreadCommentObservation]struct{}, len(indices))
+	hasSummary := false
+	identityConflict, relationshipConflict, chronologyConflict, observationConflict := false, false, false, false
+	for _, index := range indices {
+		if ctx.Err() != nil {
+			return false
+		}
+		other, found := graphObservationAtIndex(view, index, entries)
+		if !found {
+			continue
+		}
+		if _, duplicate := seen[other]; duplicate && safeGraphDuplicate(entries[index]) {
+			entries[index].duplicate = true
+			result.Counts.ExactDuplicates = saturatingAdd(result.Counts.ExactDuplicates, 1)
+			continue
+		}
+		seen[other] = struct{}{}
+		if !hasSummary {
+			summary, hasSummary = other, true
+			continue
+		}
+		id, relation, chronology, observation := compareGraphComments(summary, other)
+		identityConflict = identityConflict || id
+		relationshipConflict = relationshipConflict || relation
+		chronologyConflict = chronologyConflict || chronology
+		observationConflict = observationConflict || observation
+		summary = summarizeGraphComment(summary, other)
+	}
+	if !(identityConflict || relationshipConflict || chronologyConflict || observationConflict) {
+		return true
+	}
+	newIdentity, newRelationship, newObservation := identityConflict, relationshipConflict, observationConflict
+	for _, index := range indices {
+		entries[index].identityBad = entries[index].identityBad || identityConflict || relationshipConflict
+		entries[index].authorChronologyConflict = entries[index].authorChronologyConflict || chronologyConflict
+		entries[index].observationConflict = entries[index].observationConflict || observationConflict
+		if identityConflict && entries[index].identityCollisionCounted {
+			newIdentity = false
+		}
+		if relationshipConflict && entries[index].relationshipCounted {
+			newRelationship = false
+		}
+		if observationConflict && entries[index].observationCounted {
+			newObservation = false
+		}
+		entries[index].identityCollisionCounted = entries[index].identityCollisionCounted || identityConflict
+		entries[index].relationshipCounted = entries[index].relationshipCounted || relationshipConflict
+		entries[index].observationCounted = entries[index].observationCounted || observationConflict
+		if group := groups[entries[index].threadID]; group != nil {
+			group.identityConflict = group.identityConflict || identityConflict
+			group.relationshipConflict = group.relationshipConflict || relationshipConflict
+			group.observationConflict = group.observationConflict || observationConflict
+		}
+	}
+	if identityConflict && newIdentity {
+		result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+		result.addIssue(IssueIdentityConflict, 1)
+	}
+	if relationshipConflict && newRelationship {
+		result.addIssue(IssueParentConflict, 1)
+	}
+	if observationConflict && newObservation {
+		result.addIssue(IssueObservationConflict, 1)
+	}
+	return true
+}
+
+func safeRESTDuplicate(entry restEntry) bool {
+	return !entry.identityBad && !entry.relationshipConflict && (entry.validRESTID || entry.validNodeID) &&
+		(entry.relation != ports.ReviewCommentRelationReply || entry.validParentID)
+}
+
+func safeGraphDuplicate(entry graphEntry) bool {
+	return !entry.identityBad && entry.threadValid && entry.nodeValid
 }
 
 func sameGraphLogicalIdentity(entries []graphEntry, indices []int) bool {
@@ -332,11 +590,18 @@ func sameGraphLogicalIdentity(entries []graphEntry, indices []int) bool {
 	return true
 }
 
-func selectGraphRoots(result *Result, view ports.ReviewThreadsView, entries []graphEntry, groups map[string]*graphThreadGroup) {
+func selectGraphRoots(ctx context.Context, result *Result, view ports.ReviewThreadsView, entries []graphEntry,
+	groups map[string]*graphThreadGroup) bool {
 	for _, group := range groups {
+		if ctx.Err() != nil {
+			return false
+		}
 		rootNodes := make(map[string]int)
 		rootUnknown := false
 		for _, entryIndex := range group.commentIndexes {
+			if ctx.Err() != nil {
+				return false
+			}
 			if entryIndex < 0 || entryIndex >= len(entries) || entries[entryIndex].duplicate {
 				continue
 			}
@@ -368,9 +633,10 @@ func selectGraphRoots(result *Result, view ports.ReviewThreadsView, entries []gr
 			group.rootConflict = group.rootConflict || rootUnknown
 		}
 	}
+	return ctx.Err() == nil
 }
 
-func buildRESTRootGroups(result *Result, view ports.ReviewCommentsView, entries []restEntry, restByID, restByNode map[string][]int) []*restRootGroup {
+func buildRESTRootGroups(result *Result, view ports.ReviewCommentsView, entries []restEntry) []*restRootGroup {
 	byKey := make(map[string]*restRootGroup)
 	for index := range entries {
 		entry := entries[index]
@@ -453,16 +719,9 @@ func buildRESTRootGroups(result *Result, view ports.ReviewCommentsView, entries 
 				}
 			}
 		}
-		if group.nodeID != "" {
-			if indices := activeRESTEntries(entries, restByNode[group.nodeID]); len(indices) > 1 && !sameRESTLogicalIdentity(entries, indices) {
-				group.conflict = true
-			}
-		}
 		groups = append(groups, group)
 	}
-	result.Counts.ObservedRESTRoots = int64(len(groups))
 	sort.SliceStable(groups, func(i, j int) bool { return groups[i].key < groups[j].key })
-	_ = restByID
 	return groups
 }
 
@@ -478,9 +737,11 @@ func joinRoots(result *Result, restView ports.ReviewCommentsView, restEntries []
 		if root == nil || root.conflict || root.nodeID == "" {
 			continue
 		}
-		graphIndexes := activeGraphEntries(graph, graphByNode[root.nodeID])
 		var group *graphThreadGroup
-		for _, index := range graphIndexes {
+		for _, index := range graphByNode[root.nodeID] {
+			if index < 0 || index >= len(graph) || graph[index].duplicate {
+				continue
+			}
 			candidate := graphThreads[graph[index].threadID]
 			if candidate == nil {
 				continue
@@ -601,6 +862,21 @@ func activeRESTEntries(entries []restEntry, indices []int) []int {
 	return active
 }
 
+func uniqueActiveRESTEntry(entries []restEntry, indices []int) (int, int) {
+	found, count := -1, 0
+	for _, index := range indices {
+		if index < 0 || index >= len(entries) || entries[index].duplicate {
+			continue
+		}
+		found = index
+		count++
+		if count == 2 {
+			return found, count
+		}
+	}
+	return found, count
+}
+
 func activeGraphEntries(entries []graphEntry, indices []int) []int {
 	active := make([]int, 0, len(indices))
 	for _, index := range indices {
@@ -609,6 +885,21 @@ func activeGraphEntries(entries []graphEntry, indices []int) []int {
 		}
 	}
 	return active
+}
+
+func uniqueActiveGraphEntry(entries []graphEntry, indices []int) (int, int) {
+	found, count := -1, 0
+	for _, index := range indices {
+		if index < 0 || index >= len(entries) || entries[index].duplicate {
+			continue
+		}
+		found = index
+		count++
+		if count == 2 {
+			return found, count
+		}
+	}
+	return found, count
 }
 
 func restObservationAtIndex(view ports.ReviewCommentsView, entryIndex int, entries []restEntry) (ports.ReviewCommentObservation, bool) {

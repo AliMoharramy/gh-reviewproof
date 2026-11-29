@@ -148,7 +148,7 @@ func ReconcileAnchor(rest, graphql AnchorObservation, hunk Observation[string], 
 		CommentCommit:        mergeObservation(rest.CommentCommit, graphql.CommentCommit),
 		Path:                 mergeObservation(rest.Path, graphql.Path),
 		Side:                 mergeObservation(rest.Side, graphql.Side),
-		StartSide:            mergeObservation(rest.StartSide, graphql.StartSide),
+		StartSide:            mergeStartSideObservation(rest.StartSide, graphql.StartSide),
 		Subject:              mergeObservation(rest.Subject, graphql.Subject),
 		OriginalLine:         mergeObservation(rest.OriginalLine, graphql.OriginalLine),
 		OriginalStartLine:    mergeObservation(rest.OriginalStartLine, graphql.OriginalStartLine),
@@ -174,6 +174,11 @@ func ReconcileAnchor(rest, graphql AnchorObservation, hunk Observation[string], 
 	if result.Hunk == HunkContradictsAnchor {
 		result.Range = ConflictedObservation[LineRange]()
 		result.addLimitation(ReasonIdentityConflict)
+	}
+	if !sourceAnchorCoherent(rest) || !sourceAnchorCoherent(graphql) || !anchorCoordinatesCoherent(result.OriginalLine, result.OriginalStartLine, result.Range, result.Subject) {
+		result.OriginalLine = ConflictedObservation[int64]()
+		result.OriginalStartLine = ConflictedObservation[int64]()
+		result.Range = ConflictedObservation[LineRange]()
 	}
 
 	for _, field := range []ObservationState{
@@ -208,7 +213,14 @@ func ReconcileAnchor(rest, graphql AnchorObservation, hunk Observation[string], 
 	for _, reason := range eligibility.Reasons {
 		result.addLimitation(reason)
 	}
-	result.StructuralEligible = eligibility.Eligible && provenanceConsistent && identityTrusted &&
+	restAnchor := Anchor{
+		OriginalCommit: knownValue(rest.OriginalCommit), Path: knownValue(rest.Path),
+		Side: knownValue(rest.Side), StartSide: knownValue(rest.StartSide),
+		Subject: knownValue(rest.Subject), OriginalRange: knownValue(rest.Range),
+	}
+	restAnchor = NormalizeKnownSingleLineRightAnchor(restAnchor)
+	restSufficient := sourceAnchorCoherent(rest) && EvaluateAnchorEligibility(restAnchor).Eligible
+	result.StructuralEligible = eligibility.Eligible && restSufficient && provenanceConsistent && identityTrusted &&
 		result.Hunk != HunkContradictsAnchor
 	return result
 }
@@ -250,6 +262,73 @@ func mergeObservation[T comparable](left, right Observation[T]) Observation[T] {
 		return right
 	}
 	return left
+}
+
+// mergeStartSideObservation treats null, missing and unknown as absent
+// corroboration when the other source provides an explicit side. In
+// particular, an explicit LEFT side can never be erased and later normalized
+// to RIGHT.
+func mergeStartSideObservation(left, right Observation[Side]) Observation[Side] {
+	if left.State == ObservationConflicted || right.State == ObservationConflicted {
+		return ConflictedObservation[Side]()
+	}
+	if left.Known() && right.Known() {
+		if left.Value != right.Value {
+			return ConflictedObservation[Side]()
+		}
+		return left
+	}
+	if left.Known() && (right.State == ObservationNull || right.State == ObservationMissing || right.State == ObservationUnknown) {
+		return left
+	}
+	if right.Known() && (left.State == ObservationNull || left.State == ObservationMissing || left.State == ObservationUnknown) {
+		return right
+	}
+	if observationPriority(right.State) > observationPriority(left.State) {
+		return right
+	}
+	return left
+}
+
+func sourceAnchorCoherent(observation AnchorObservation) bool {
+	if observation.Subject.Known() && observation.Subject.Value == SubjectFile &&
+		(observation.Range.Known() || observation.OriginalLine.Known() || observation.OriginalStartLine.Known()) {
+		return false
+	}
+	return anchorCoordinatesCoherent(observation.OriginalLine, observation.OriginalStartLine, observation.Range, observation.Subject)
+}
+
+func anchorCoordinatesCoherent(line, start Observation[int64], normalized Observation[LineRange], subject Observation[SubjectType]) bool {
+	if invalidCoordinateState(line.State) || invalidCoordinateState(start.State) || invalidCoordinateState(normalized.State) {
+		return false
+	}
+	if !normalized.Known() {
+		return true
+	}
+	if subject.Known() && subject.Value != SubjectLine {
+		return false
+	}
+	if line.Known() && (line.Value <= 0 || int64(normalized.Value.End) != line.Value) {
+		return false
+	}
+	if start.Known() && (start.Value <= 0 || int64(normalized.Value.Start) != start.Value) {
+		return false
+	}
+	if start.State == ObservationNull || start.State == ObservationMissing {
+		if line.Known() && normalized.Value.Start != normalized.Value.End {
+			return false
+		}
+	}
+	return true
+}
+
+func invalidCoordinateState(state ObservationState) bool {
+	switch state {
+	case ObservationInvalid, ObservationLimited, ObservationUnsupported, ObservationErrorAffected, ObservationConflicted:
+		return true
+	default:
+		return false
+	}
 }
 
 func observationPriority(state ObservationState) int {
@@ -330,19 +409,23 @@ func CorroborateAnchorRange(anchor LineRange, side Side, hunk string) HunkConsis
 		if strings.HasSuffix(line, "\r") {
 			return HunkAmbiguous
 		}
-		if line != "" {
-			switch line[0] {
-			case ' ':
-				oldConsumed++
-				newConsumed++
-			case '-':
-				oldConsumed++
-			case '+':
-				newConsumed++
-			case '\\':
-			default:
+		if line == "" {
+			return HunkAmbiguous
+		}
+		switch line[0] {
+		case ' ':
+			oldConsumed++
+			newConsumed++
+		case '-':
+			oldConsumed++
+		case '+':
+			newConsumed++
+		case '\\':
+			if line != `\ No newline at end of file` || end >= 0 && position+end+1 != len(hunk) {
 				return HunkAmbiguous
 			}
+		default:
+			return HunkAmbiguous
 		}
 		if end < 0 {
 			break
@@ -375,6 +458,9 @@ func parseUnifiedHunkRange(value string) (start, count int64, ok bool) {
 	}
 	value = value[1:]
 	startText, countText, hasCount := strings.Cut(value, ",")
+	if !asciiDigits(startText) || hasCount && !asciiDigits(countText) {
+		return 0, 0, false
+	}
 	parsedStart, err := strconv.ParseInt(startText, 10, 64)
 	if err != nil || parsedStart < 0 {
 		return 0, 0, false
@@ -390,6 +476,18 @@ func parseUnifiedHunkRange(value string) (start, count int64, ok bool) {
 		return 0, 0, false
 	}
 	return parsedStart, parsedCount, true
+}
+
+func asciiDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < '0' || value[index] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ReplyCandidate describes one possibly relevant, already linked comment.

@@ -2,9 +2,12 @@ package github
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/AliMoharramy/gh-reviewproof/internal/app"
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
@@ -193,6 +196,386 @@ func TestGitHubWrappersPreservePartialTypedErrorsAndFatalCleanup(t *testing.T) {
 	if threads.Retained() {
 		t.Fatal("fatal thread evidence retained after release")
 	}
+}
+
+func TestConflictedThreadMembershipKeepsObservedIDButCannotAuthorizeIt(t *testing.T) {
+	identity := testPublicPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	collection, err := newReviewThreadsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.coverage = ThreadCollectionPartial
+	collection.state.outerCoverage = ThreadEnumerationPartial
+	collection.state.captureFinishedAt = started.Add(time.Second)
+	collection.state.threads = []ReviewThreadObservation{{identityGroup: 0,
+		nodeID: ThreadField[string]{state: ThreadFieldValid, value: "thread:observed"}, identityConflicted: true}}
+	collection.state.threadGroups = []threadConnectionState{{identityConflicted: true, coverage: ThreadEnumerationPartial}}
+	collection.state.nestedCoverage = []ThreadEnumerationCoverage{ThreadEnumerationPartial}
+	collection.state.comments = []ReviewThreadCommentObservation{{threadIndex: 0,
+		nodeID:        ThreadField[string]{state: ThreadFieldValid, value: "comment:root"},
+		replyToNodeID: ThreadField[string]{state: ThreadFieldNull}}}
+	collection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()}}}
+	collection.state.counts = ThreadAcquisitionCounts{RawThreadElements: 1, RawCommentElements: 1,
+		RetainedThreads: 1, RetainedComments: 1, KnownRoots: 1, IncompleteNestedConnections: 1}
+	view := newGitHubReviewThreadsView(identity, collection)
+	comment, ok := view.CommentAt(0)
+	if !ok || comment.ThreadID.State != domain.ObservationValid || comment.ThreadID.Value != "thread:observed" || !comment.IdentityConflicted {
+		t.Fatalf("conflicted membership identity/trust = %#v; want retained observed ID and false trust", comment)
+	}
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, nil, nil, view, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Records()[0].Identity.ThreadID.State != domain.ObservationValid ||
+		result.Records()[0].Identity.ThreadID.Value != "thread:observed" || result.Records()[0].Identity.Kind != app.RecordAmbiguous ||
+		result.Records()[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("conflicted membership was discarded or authorized: %#v", result.Records())
+	}
+}
+
+func TestC09PartialIdentitySurvivesNeutralWrapperWithoutProvingReply(t *testing.T) {
+	identity := reviewAuthorPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	collection, err := newReviewThreadsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.coverage = ThreadCollectionComplete
+	collection.state.outerCoverage = ThreadEnumerationComplete
+	collection.state.captureFinishedAt = started.Add(time.Second)
+	collection.state.threads = []ReviewThreadObservation{{identityGroup: 0,
+		nodeID:   ThreadField[string]{state: ThreadFieldValid, value: "thread:exact"},
+		resolved: ThreadField[bool]{state: ThreadFieldValid, value: false},
+		outdated: ThreadField[bool]{state: ThreadFieldValid, value: false}}}
+	collection.state.threadGroups = []threadConnectionState{{coverage: ThreadEnumerationComplete}}
+	collection.state.nestedCoverage = []ThreadEnumerationCoverage{ThreadEnumerationComplete}
+	rootTime := started
+	rootAuthor, _ := ports.NewAuthorLogin("root-author")
+	replyAuthor, _ := ports.NewAuthorLogin("review-author")
+	collection.state.comments = []ReviewThreadCommentObservation{
+		{threadIndex: 0, nodeID: ThreadField[string]{state: ThreadFieldValid, value: "comment:root"},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "10"},
+			authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: rootAuthor},
+			createdAt:     ThreadField[time.Time]{state: ThreadFieldValid, value: rootTime},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldNull}},
+		{threadIndex: 0, nodeID: ThreadField[string]{state: ThreadFieldMissing},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "11"},
+			authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: replyAuthor},
+			createdAt:     ThreadField[time.Time]{state: ThreadFieldValid, value: rootTime.Add(time.Second)},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldValid, value: "comment:root"}},
+	}
+	collection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()}}}
+	collection.state.pinnedHead = identity.HeadSHA()
+	collection.state.pinnedObservedAt = identity.ObservedAt()
+	collection.state.counts = ThreadAcquisitionCounts{RawThreadElements: 1, RawCommentElements: 2,
+		RetainedThreads: 1, RetainedComments: 2, KnownRoots: 1, KnownReplies: 1, CompleteNestedConnections: 1}
+
+	view := newGitHubReviewThreadsView(identity, collection)
+	defer view.Release()
+	comment, ok := view.CommentAt(1)
+	if !ok || comment.NodeID.State != domain.ObservationMissing || !comment.ThreadID.Known() {
+		t.Fatalf("neutral wrapper did not preserve partial node identity and membership: %#v", comment)
+	}
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, nil, nil, view, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("C09 partial identity survived translation but still proved a reply: %#v", result.Records())
+	}
+}
+
+func TestC08CommentLimitSentinelRetainsTranslatedEvidenceThroughReconciliation(t *testing.T) {
+	identity := testPublicPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	collection, err := newReviewCommentsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.coverage = ReviewCommentsPartial
+	collection.state.captureFinishedAt = started.Add(time.Second)
+	collection.state.publicPRHead = identity.HeadSHA()
+	collection.state.publicPRObservedAt = identity.ObservedAt()
+	collection.state.observations = make([]ReviewCommentObservation, 2_000)
+	for index := range collection.state.observations {
+		id := strconv.Itoa(index + 1)
+		collection.state.observations[index] = ReviewCommentObservation{
+			restID:   CommentField[string]{state: CommentFieldValid, value: id},
+			nodeID:   CommentField[string]{state: CommentFieldValid, value: "opaque:root:" + id},
+			relation: ReviewCommentRoot,
+		}
+	}
+	collection.state.counts = ReviewCommentCounts{RawCommentElements: 2_001, RetainedRecords: 2_000, KnownRoots: 2_000}
+	view := newGitHubReviewCommentsView(identity, collection)
+	defer view.Release()
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, view, nil, nil, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 2_000 || result.Counts.ExaminedRESTCommentObservations != 2_001 ||
+		result.Counts.RetainedRESTCommentObservations != 2_000 {
+		t.Fatalf("C08 limit sentinel did not preserve exact raw/retained counts and evidence: records=%d counts=%#v",
+			len(result.Records()), result.Counts)
+	}
+}
+
+func TestC09ThreadLimitSentinelRetainsTranslatedThreadEvidence(t *testing.T) {
+	identity := testPublicPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	collection, err := newReviewThreadsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.coverage = ThreadCollectionPartial
+	collection.state.outerCoverage = ThreadEnumerationPartial
+	collection.state.captureFinishedAt = started.Add(time.Second)
+	collection.state.threads = make([]ReviewThreadObservation, 500)
+	collection.state.threadGroups = make([]threadConnectionState, 500)
+	collection.state.nestedCoverage = make([]ThreadEnumerationCoverage, 500)
+	for index := range collection.state.threads {
+		collection.state.threads[index] = ReviewThreadObservation{identityGroup: index,
+			nodeID: ThreadField[string]{state: ThreadFieldValid, value: "thread:" + strconv.Itoa(index+1)}}
+		collection.state.threadGroups[index].coverage = ThreadEnumerationPartial
+		collection.state.nestedCoverage[index] = ThreadEnumerationPartial
+	}
+	collection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()}}}
+	collection.state.counts = ThreadAcquisitionCounts{RawThreadElements: 501, RetainedThreads: 500,
+		IncompleteNestedConnections: 500}
+	collection.state.pinnedHead = identity.HeadSHA()
+	collection.state.pinnedObservedAt = identity.ObservedAt()
+	view := newGitHubReviewThreadsView(identity, collection)
+	defer view.Release()
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, nil, nil, view, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 500 || result.Counts.ExaminedGraphQLThreadObservations != 501 ||
+		result.Counts.RetainedGraphQLThreadObservations != 500 {
+		t.Fatalf("C09 thread limit sentinel did not preserve exact raw/retained counts: records=%d counts=%#v",
+			len(result.Records()), result.Counts)
+	}
+}
+
+func TestC09CommentLimitSentinelRetainsTranslatedEvidenceThroughReconciliation(t *testing.T) {
+	identity := testPublicPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	collection, err := newReviewThreadsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer collection.Release()
+	collection.state.coverage = ThreadCollectionPartial
+	collection.state.outerCoverage = ThreadEnumerationComplete
+	collection.state.captureFinishedAt = started.Add(time.Second)
+	collection.state.pinnedHead = identity.HeadSHA()
+	collection.state.pinnedObservedAt = identity.ObservedAt()
+	collection.state.threads = []ReviewThreadObservation{{identityGroup: 0,
+		nodeID: ThreadField[string]{state: ThreadFieldValid, value: "thread:sentinel"},
+	}}
+	collection.state.threadGroups = []threadConnectionState{{coverage: ThreadEnumerationPartial}}
+	collection.state.nestedCoverage = []ThreadEnumerationCoverage{ThreadEnumerationPartial}
+	collection.state.comments = make([]ReviewThreadCommentObservation, 2_000)
+	collection.state.comments[0] = ReviewThreadCommentObservation{threadIndex: 0,
+		nodeID:        ThreadField[string]{state: ThreadFieldValid, value: "comment:root"},
+		databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "10"},
+		replyToNodeID: ThreadField[string]{state: ThreadFieldNull},
+	}
+	for index := 1; index < len(collection.state.comments); index++ {
+		collection.state.comments[index] = ReviewThreadCommentObservation{threadIndex: 0,
+			nodeID:        ThreadField[string]{state: ThreadFieldValid, value: "comment:" + strconv.Itoa(index)},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: strconv.Itoa(index + 10)},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldMissing},
+		}
+	}
+	collection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()},
+	}}
+	collection.state.counts = ThreadAcquisitionCounts{RawThreadElements: 1, RawCommentElements: 2_001,
+		RetainedThreads: 1, RetainedComments: 2_000, KnownRoots: 1, UnknownRelationships: 1_999,
+		IncompleteNestedConnections: 1}
+	view := newGitHubReviewThreadsView(identity, collection)
+	defer view.Release()
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, nil, nil, view, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Counts.ExaminedGraphQLCommentObservations != 2_001 ||
+		result.Counts.RetainedGraphQLCommentObservations != 2_000 || result.HasIssue(app.IssueInputLimitExceeded) ||
+		!result.HasIssue(app.IssueCombinedAdmissionDeferred) {
+		t.Fatalf("C09 comment limit sentinel was lost or misclassified: records=%d counts=%#v issues=%#v",
+			len(result.Records()), result.Counts, result.Issues())
+	}
+}
+
+func TestReconciliationAdmissionSharesInvocationBudgetAndDetachesResults(t *testing.T) {
+	identity := reviewAuthorPRIdentity(t)
+	invocation := testBudget(t)
+	payloadBudget := invocation.RetainedPayloads()
+	started := fixedCommentClock()
+	commentsCollection, err := newReviewCommentsCollection(identity, started, payloadBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threadsCollection, err := newReviewThreadsCollection(identity, started, payloadBudget)
+	if err != nil {
+		commentsCollection.Release()
+		t.Fatal(err)
+	}
+	commentsCollection.state.coverage = ReviewCommentsComplete
+	commentsCollection.state.captureFinishedAt = started.Add(time.Second)
+	commentsCollection.state.publicPRHead = identity.HeadSHA()
+	commentsCollection.state.publicPRObservedAt = identity.ObservedAt()
+	longPath := strings.Repeat("d", 8<<10) + ".go"
+	path := mustRepoPath(t, longPath)
+	originalSHA, err := domain.ParseSHA("1111111111111111111111111111111111111111")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootAuthor, _ := ports.NewAuthorLogin("root-author")
+	line, _ := domain.NewSingleLineRange(12)
+	commentsCollection.state.observations = []ReviewCommentObservation{{
+		restID:    CommentField[string]{state: CommentFieldValid, value: "10"},
+		nodeID:    CommentField[string]{state: CommentFieldValid, value: "opaque:root"},
+		relation:  ReviewCommentRoot,
+		author:    CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: rootAuthor},
+		createdAt: CommentField[time.Time]{state: CommentFieldValid, value: started},
+		anchor: ReviewCommentAnchor{
+			originalCommit:    CommentField[domain.SHA]{state: CommentFieldValid, value: originalSHA},
+			path:              CommentField[domain.RepoPath]{state: CommentFieldValid, value: path},
+			side:              CommentField[domain.Side]{state: CommentFieldValid, value: domain.SideRight},
+			startSide:         CommentField[domain.Side]{state: CommentFieldMissing},
+			subject:           CommentField[domain.SubjectType]{state: CommentFieldValid, value: domain.SubjectLine},
+			originalLine:      CommentField[int64]{state: CommentFieldValid, value: 12},
+			originalStartLine: CommentField[int64]{state: CommentFieldNull},
+			normalizedRange:   CommentField[domain.LineRange]{state: CommentFieldValid, value: line},
+		},
+	}}
+	commentsCollection.state.counts = ReviewCommentCounts{
+		RawCommentElements: 1_400, RetainedRecords: 1, ExactDuplicateObservations: 1_399, KnownRoots: 1,
+	}
+
+	threadsCollection.state.coverage = ThreadCollectionComplete
+	threadsCollection.state.outerCoverage = ThreadEnumerationComplete
+	threadsCollection.state.captureFinishedAt = started.Add(time.Second)
+	threadsCollection.state.pinnedHead = identity.HeadSHA()
+	threadsCollection.state.pinnedObservedAt = identity.ObservedAt()
+	threadsCollection.state.threads = []ReviewThreadObservation{{identityGroup: 0,
+		nodeID:            ThreadField[string]{state: ThreadFieldValid, value: "thread:1"},
+		resolved:          ThreadField[bool]{state: ThreadFieldValid, value: false},
+		outdated:          ThreadField[bool]{state: ThreadFieldValid, value: true},
+		path:              ThreadField[domain.RepoPath]{state: ThreadFieldValid, value: path},
+		subjectType:       ThreadField[string]{state: ThreadFieldValid, value: "LINE"},
+		diffSide:          ThreadField[string]{state: ThreadFieldValid, value: "RIGHT"},
+		startDiffSide:     ThreadField[string]{state: ThreadFieldValid, value: "RIGHT"},
+		originalLine:      ThreadField[int64]{state: ThreadFieldValid, value: 12},
+		originalStartLine: ThreadField[int64]{state: ThreadFieldNull},
+	}}
+	threadsCollection.state.threadGroups = []threadConnectionState{{coverage: ThreadEnumerationComplete}}
+	threadsCollection.state.nestedCoverage = []ThreadEnumerationCoverage{ThreadEnumerationComplete}
+	threadsCollection.state.comments = []ReviewThreadCommentObservation{{threadIndex: 0,
+		nodeID:        ThreadField[string]{state: ThreadFieldValid, value: "opaque:root"},
+		databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "10"},
+		authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: rootAuthor},
+		createdAt:     ThreadField[time.Time]{state: ThreadFieldValid, value: started},
+		replyToNodeID: ThreadField[string]{state: ThreadFieldNull},
+	}}
+	threadsCollection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()},
+	}}
+	threadsCollection.state.counts = ThreadAcquisitionCounts{
+		RawThreadElements: 1, RawCommentElements: 1_400, RetainedThreads: 1, RetainedComments: 1,
+		ExactDuplicateComments: 1_399, KnownRoots: 1, CompleteNestedConnections: 1,
+	}
+	restView := newGitHubReviewCommentsView(identity, commentsCollection)
+	threadView := newGitHubReviewThreadsView(identity, threadsCollection)
+	source := &IdentitySource{client: &Client{budget: invocation}}
+	usedBeforeBlocker := payloadBudget.Used()
+	competitor, err := payloadBudget.Reserve(retainedPayloadLimit - usedBeforeBlocker)
+	if err != nil {
+		restView.Release()
+		threadView.Release()
+		t.Fatal(err)
+	}
+	usedWithCompetitor := payloadBudget.Used()
+	blocked := app.Reconcile(context.Background(), identity, restView, nil, threadView, nil, source.ReconciliationAdmission())
+	if len(blocked.Records()) != 0 || !blocked.HasIssue(app.IssueResourceAdmission) ||
+		blocked.Counts.RawCommentObservations != 2_800 || payloadBudget.Used() != usedWithCompetitor {
+		blocked.Release()
+		competitor.Release()
+		restView.Release()
+		threadView.Release()
+		t.Fatalf("competing invocation lease was bypassed or disturbed: records=%d counts=%#v used=%d",
+			len(blocked.Records()), blocked.Counts, payloadBudget.Used())
+	}
+	blocked.Release()
+	competitor.Release()
+
+	result := app.Reconcile(context.Background(), identity, restView, nil, threadView, nil, source.ReconciliationAdmission())
+	if len(result.Records()) != 1 || result.Counts.RawCommentObservations != 2_800 ||
+		!result.HasIssue(app.IssueCombinedAdmissionDeferred) || !result.Records()[0].Anchor.StructuralEligible {
+		result.Release()
+		restView.Release()
+		threadView.Release()
+		t.Fatalf("combined raw observations lost evidence or shared admission: records=%d counts=%#v issues=%#v",
+			len(result.Records()), result.Counts, result.Issues())
+	}
+	restView.Release()
+	threadView.Release()
+	if got := result.Records()[0].Anchor.Path.Value.String(); got != longPath {
+		result.Release()
+		t.Fatalf("result path borrowed released source data: %q", got)
+	}
+	if got := result.Records()[0].Anchor.OriginalCommit.Value.String(); got != originalSHA.String() {
+		result.Release()
+		t.Fatalf("result SHA did not survive source release: %q", got)
+	}
+	if payloadBudget.Used() <= 0 {
+		result.Release()
+		t.Fatal("result lease was released before its detached records")
+	}
+	result.Release()
+	if got := payloadBudget.Used(); got != 0 {
+		t.Fatalf("source and result releases left shared invocation bytes retained: %d", got)
+	}
+}
+
+func reviewAuthorPRIdentity(t *testing.T) ports.PRIdentity {
+	t.Helper()
+	target := testPublicPRIdentity(t).Target()
+	repository, err := ports.NewPublicRepositoryIdentity(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, err := domain.ParseSHA(testHeadSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	author, err := ports.NewAuthorLogin("review-author")
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation, err := ports.NewPRObservation(target, ports.PRStateOpen, author, head, fixedCommentClock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := ports.NewPRIdentity(repository, observation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return identity
 }
 
 func mustRepoPath(t *testing.T, value string) domain.RepoPath {

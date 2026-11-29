@@ -77,6 +77,66 @@ func conflictingObservation[T any](left, right domain.Observation[T], equal func
 	return false
 }
 
+func mergeConflictSummary[T any](left, right domain.Observation[T], equal func(T, T) bool) domain.Observation[T] {
+	if conflictingObservation(left, right, equal) {
+		return domain.ConflictedObservation[T]()
+	}
+	if left.Known() {
+		return left
+	}
+	if right.Known() {
+		return right
+	}
+	if observationStatePriority(right.State) > observationStatePriority(left.State) {
+		return right
+	}
+	return left
+}
+
+func summarizeRESTObservation(left, right ports.ReviewCommentObservation) ports.ReviewCommentObservation {
+	left.RESTID = mergeConflictSummary(left.RESTID, right.RESTID, func(a, b string) bool {
+		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
+	})
+	left.NodeID = mergeConflictSummary(left.NodeID, right.NodeID, func(a, b string) bool { return a == b })
+	left.ParentRESTID = mergeConflictSummary(left.ParentRESTID, right.ParentRESTID, func(a, b string) bool {
+		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
+	})
+	left.Author = mergeConflictSummary(left.Author, right.Author, sameAuthorLogin)
+	left.CreatedAt = mergeConflictSummary(left.CreatedAt, right.CreatedAt, func(a, b time.Time) bool { return a.Equal(b) })
+	left.Anchor.Fields.OriginalCommit = mergeConflictSummary(left.Anchor.Fields.OriginalCommit, right.Anchor.Fields.OriginalCommit, func(a, b domain.SHA) bool { return a == b })
+	left.Anchor.Fields.CommentCommit = mergeConflictSummary(left.Anchor.Fields.CommentCommit, right.Anchor.Fields.CommentCommit, func(a, b domain.SHA) bool { return a == b })
+	left.Anchor.Fields.Path = mergeConflictSummary(left.Anchor.Fields.Path, right.Anchor.Fields.Path, func(a, b domain.RepoPath) bool { return a == b })
+	left.Anchor.Fields.Side = mergeConflictSummary(left.Anchor.Fields.Side, right.Anchor.Fields.Side, func(a, b domain.Side) bool { return a == b })
+	left.Anchor.Fields.StartSide = mergeConflictSummary(left.Anchor.Fields.StartSide, right.Anchor.Fields.StartSide, func(a, b domain.Side) bool { return a == b })
+	left.Anchor.Fields.Subject = mergeConflictSummary(left.Anchor.Fields.Subject, right.Anchor.Fields.Subject, func(a, b domain.SubjectType) bool { return a == b })
+	left.Anchor.Fields.OriginalLine = mergeConflictSummary(left.Anchor.Fields.OriginalLine, right.Anchor.Fields.OriginalLine, func(a, b int64) bool { return a == b })
+	left.Anchor.Fields.OriginalStartLine = mergeConflictSummary(left.Anchor.Fields.OriginalStartLine, right.Anchor.Fields.OriginalStartLine, func(a, b int64) bool { return a == b })
+	left.Anchor.Fields.Range = mergeConflictSummary(left.Anchor.Fields.Range, right.Anchor.Fields.Range, func(a, b domain.LineRange) bool { return a == b })
+	left.Anchor.OriginalLine = mergeConflictSummary(left.Anchor.OriginalLine, right.Anchor.OriginalLine, func(a, b int64) bool { return a == b })
+	left.Anchor.OriginalStartLine = mergeConflictSummary(left.Anchor.OriginalStartLine, right.Anchor.OriginalStartLine, func(a, b int64) bool { return a == b })
+	left.Anchor.DiffHunk = mergeConflictSummary(left.Anchor.DiffHunk, right.Anchor.DiffHunk, func(a, b string) bool { return a == b })
+	left.IdentityConflicted = left.IdentityConflicted || right.IdentityConflicted
+	if left.Relation == ports.ReviewCommentRelationUnknown {
+		left.Relation = right.Relation
+	} else if right.Relation != ports.ReviewCommentRelationUnknown && left.Relation != right.Relation {
+		left.Relation = ports.ReviewCommentRelationUnknown
+	}
+	return left
+}
+
+func summarizeGraphComment(left, right ports.ReviewThreadCommentObservation) ports.ReviewThreadCommentObservation {
+	left.ThreadID = mergeConflictSummary(left.ThreadID, right.ThreadID, func(a, b string) bool { return a == b })
+	left.NodeID = mergeConflictSummary(left.NodeID, right.NodeID, func(a, b string) bool { return a == b })
+	left.DatabaseID = mergeConflictSummary(left.DatabaseID, right.DatabaseID, func(a, b string) bool {
+		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
+	})
+	left.ReplyToNodeID = mergeConflictSummary(left.ReplyToNodeID, right.ReplyToNodeID, func(a, b string) bool { return a == b })
+	left.Author = mergeConflictSummary(left.Author, right.Author, sameAuthorLogin)
+	left.CreatedAt = mergeConflictSummary(left.CreatedAt, right.CreatedAt, func(a, b time.Time) bool { return a.Equal(b) })
+	left.IdentityConflicted = left.IdentityConflicted || right.IdentityConflicted
+	return left
+}
+
 func stateContradictsKnownValue(state domain.ObservationState) bool {
 	switch state {
 	case domain.ObservationNull, domain.ObservationInvalid, domain.ObservationLimited,

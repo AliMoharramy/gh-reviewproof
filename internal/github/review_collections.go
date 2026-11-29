@@ -401,10 +401,11 @@ func (view *githubReviewThreadsView) CommentAt(index int) (ports.ReviewThreadCom
 		return ports.ReviewThreadCommentObservation{}, false
 	}
 	threadID := domain.MissingObservation[string]()
+	membershipConflicted := false
 	if thread, found := view.collection.ThreadAt(comment.ThreadIndex()); found {
 		threadID = domainThreadField(thread.NodeID())
 		if thread.IdentityConflicted() {
-			threadID = domain.ConflictedObservation[string]()
+			membershipConflicted = true
 		}
 	} else {
 		threadID = domain.LimitedObservation[string]()
@@ -416,7 +417,7 @@ func (view *githubReviewThreadsView) CommentAt(index int) (ports.ReviewThreadCom
 		Author:             domainThreadField(comment.AuthorLogin()),
 		CreatedAt:          domainThreadField(comment.CreatedAt()),
 		ReplyToNodeID:      domainThreadField(comment.ReplyToNodeID()),
-		IdentityConflicted: comment.IdentityConflicted(),
+		IdentityConflicted: comment.IdentityConflicted() || membershipConflicted,
 	}, true
 }
 

@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
@@ -68,6 +71,8 @@ const (
 	IssueInputLimitExceeded
 	IssueCanceled
 	IssueDiagnosticLimit
+	IssueDeadline
+	IssueSourceCountInconsistent
 )
 
 type Issue struct {
@@ -76,6 +81,8 @@ type Issue struct {
 }
 
 type Counts struct {
+	// Examined* count raw source rows before reconciliation. RawCommentObservations
+	// is the saturated cross-source sum; retained counts describe actual rows.
 	ExaminedRESTCommentObservations    int64
 	ExaminedGraphQLCommentObservations int64
 	ExaminedGraphQLThreadObservations  int64
@@ -83,16 +90,34 @@ type Counts struct {
 	RetainedRESTCommentObservations    int64
 	RetainedGraphQLCommentObservations int64
 	RetainedGraphQLThreadObservations  int64
-	DistinctValidatedIdentities        int64
-	ExactDuplicates                    int64
-	IdentityConflicts                  int64
-	ObservedRESTRoots                  int64
-	ObservedGraphQLLogicalThreads      int64
-	UnmatchedRESTRoots                 int64
-	UnmatchedGraphQLThreads            int64
-	UnidentifiedObservations           int64
-	UnaccountedLogicalObservations     int64
-	LogicalReviewRecords               int64
+	// DistinctValidatedIdentities counts unique typed identity values; repeated
+	// parent references are reported separately and never inflate this count.
+	DistinctValidatedIdentities int64
+	ParentIdentityReferences    int64
+	// Source* are adapter reported counts; ExactDuplicates and IdentityConflicts
+	// are reconciliation detections and are intentionally independent.
+	SourceExactDuplicates   int64
+	SourceReportedConflicts int64
+	ExactDuplicates         int64
+	IdentityConflicts       int64
+	ObservedRESTRoots       int64
+	// ObservedGraphQLLogicalThreads preserves the source reported raw thread-row
+	// count. Represented* counts groups actually built from retained evidence.
+	ObservedGraphQLLogicalThreads  int64
+	RepresentedRESTRootGroups      int64
+	RepresentedGraphQLThreadGroups int64
+	UnmatchedRESTRoots             int64
+	UnmatchedGraphQLThreads        int64
+	// UnidentifiedObservations counts retained rows without a usable logical
+	// identity. It may overlap with the unaccounted row occurrences below.
+	UnidentifiedObservations int64
+	// UnaccountedLogicalObservations counts represented source-row occurrences
+	// that reconciliation could not safely materialize; it is not a unique ID count.
+	UnaccountedLogicalObservations int64
+	LogicalReviewRecords           int64
+	// UnmaterializedConflictObservations preserves source conflict units when
+	// admission fails. Source-reported counts can overlap across providers and
+	// are not a global unique-row estimate.
 	UnmaterializedConflictObservations int64
 }
 
@@ -122,22 +147,26 @@ type LogicalReviewRecord struct {
 }
 
 type resultLeaseState struct {
-	once  sync.Once
-	lease ports.ReconciliationLease
+	once     sync.Once
+	lease    ports.ReconciliationLease
+	released atomic.Bool
+	records  []LogicalReviewRecord
+	issues   []Issue
 }
 
 // Result owns its bounded reconciliation allocation until Release. Release is
-// copy-safe and idempotent; callers must stop using the result after release.
+// copy-safe and idempotent. Records and Issues return borrowed slices that are
+// cleared by Release and must not be used afterward.
 type Result struct {
 	Status  Outcome
-	Records []LogicalReviewRecord
 	Counts  Counts
-	Issues  []Issue
+	records []LogicalReviewRecord
+	issues  []Issue
 	release *resultLeaseState
 }
 
 func (result Result) HasIssue(code IssueCode) bool {
-	for _, issue := range result.Issues {
+	for _, issue := range result.Issues() {
 		if issue.Code == code {
 			return true
 		}
@@ -145,11 +174,36 @@ func (result Result) HasIssue(code IssueCode) bool {
 	return false
 }
 
+func (result Result) Records() []LogicalReviewRecord {
+	if result.release == nil || result.release.released.Load() {
+		return nil
+	}
+	return result.release.records
+}
+
+func (result Result) Issues() []Issue {
+	if result.release == nil || result.release.released.Load() {
+		return nil
+	}
+	return result.release.issues
+}
+
+func (result Result) Retained() bool {
+	return result.release != nil && !result.release.released.Load()
+}
+
 func (result *Result) Release() {
 	if result == nil || result.release == nil {
 		return
 	}
 	result.release.once.Do(func() {
+		clear(result.release.records)
+		clear(result.release.issues)
+		result.release.records = nil
+		result.release.issues = nil
+		result.records = nil
+		result.issues = nil
+		result.release.released.Store(true)
 		if result.release.lease != nil {
 			result.release.lease.Release()
 		}
@@ -166,6 +220,9 @@ type restEntry struct {
 	observationConflict      bool
 	authorChronologyConflict bool
 	relationshipConflict     bool
+	identityCollisionCounted bool
+	relationshipCounted      bool
+	observationCounted       bool
 	duplicate                bool
 	validRESTID              bool
 	validNodeID              bool
@@ -187,6 +244,16 @@ type graphEntry struct {
 	duplicate                bool
 	observationConflict      bool
 	authorChronologyConflict bool
+	identityCollisionCounted bool
+	relationshipCounted      bool
+	observationCounted       bool
+}
+
+type relationshipProof struct {
+	known     bool
+	linked    bool
+	rootIndex int
+	issue     IssueCode
 }
 
 type restRootGroup struct {
@@ -212,6 +279,9 @@ type graphThreadGroup struct {
 	rootConflict         bool
 	relationshipConflict bool
 	matched              bool
+	provenanceTrusted    bool
+	provenanceIssue      IssueCode
+	replyProofs          []relationshipProof
 }
 
 // Reconcile deterministically joins supplied neutral observations. It performs
@@ -221,36 +291,34 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 	rest ports.ReviewCommentsView, restErr error,
 	threads ports.ReviewThreadsView, threadsErr error,
 	admission ports.ReconciliationAdmission) Result {
-	result := Result{Status: OutcomeComplete}
+	result := Result{Status: OutcomeComplete, release: &resultLeaseState{}}
 	result.Counts = collectCounts(rest, threads)
 	if !identity.Valid() || identity.Visibility() != ports.VisibilityPublic {
 		result.Status = OutcomeFatal
 		result.addIssue(IssueInvalidPublicIdentity, 1)
+		result.finalize()
 		return result
 	}
 	if fatalAcquisition(restErr, rest, threadsErr, threads) {
 		result.Status = OutcomeFatal
 		result.addIssue(IssueFatalAcquisition, 1)
+		result.finalize()
 		return result
 	}
 	if ctx == nil {
 		result.Status = OutcomeFatal
 		result.addIssue(IssueCanceled, 1)
+		result.finalize()
 		return result
 	}
 	if ctx.Err() != nil {
-		result.addIssue(IssueCanceled, 1)
+		result.addIssue(contextIssue(ctx), 1)
+		result.finalize()
 		return result
 	}
 	if restErr != nil || threadsErr != nil {
 		result.addIssue(IssueNonfatalCollectionError, 1)
 	}
-	if rest == nil || threads == nil ||
-		rest != nil && rest.Coverage() != ports.CollectionCoverageComplete ||
-		threads != nil && (threads.Coverage() != ports.CollectionCoverageComplete || threads.OuterCoverage() != ports.EnumerationCoverageComplete) {
-		result.addIssue(IssueCollectionIncomplete, 1)
-	}
-
 	restUsable := validateCommentsView(&result, identity, rest)
 	threadsUsable := validateThreadsView(&result, identity, threads)
 	if rest != nil && !rest.Retained() || threads != nil && !threads.Retained() {
@@ -268,34 +336,25 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 		result.finalize()
 		return result
 	}
+	if !withinInputBounds(&result, rest, threads, restUsable, threadsUsable) {
+		result.finalize()
+		return result
+	}
+	if rest == nil || threads == nil ||
+		rest != nil && rest.Coverage() != ports.CollectionCoverageComplete ||
+		threads != nil && (threads.Coverage() != ports.CollectionCoverageComplete || threads.OuterCoverage() != ports.EnumerationCoverageComplete) {
+		result.addIssue(IssueCollectionIncomplete, 1)
+	}
 	addSourceIssues(&result, rest, threads, restUsable, threadsUsable)
-	if restUsable && rest.ObservationCount() > MaximumRESTCommentObservations ||
-		threadsUsable && (threads.CommentCount() > MaximumGraphQLCommentObservations || threads.ThreadCount() > MaximumGraphQLThreadObservations ||
-			threads.PRObservationCount() > MaximumGraphQLCommentObservations) {
-		result.addIssue(IssueInputLimitExceeded, 1)
-		restOverage, threadOverage := int64(0), int64(0)
-		if restUsable {
-			restOverage = int64(max(0, rest.ObservationCount()-MaximumRESTCommentObservations))
-		}
-		if threadsUsable {
-			threadOverage = int64(max(0, threads.CommentCount()-MaximumGraphQLCommentObservations))
-		}
-		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
-			saturatingAdd(restOverage, threadOverage))
+	if ctx.Err() != nil {
+		result.addIssue(contextIssue(ctx), 1)
 		result.finalize()
 		return result
 	}
-	if result.Counts.ExaminedRESTCommentObservations > MaximumRESTCommentObservations ||
-		result.Counts.ExaminedGraphQLCommentObservations > MaximumGraphQLCommentObservations ||
-		result.Counts.ExaminedGraphQLThreadObservations > MaximumGraphQLThreadObservations {
-		result.addIssue(IssueInputLimitExceeded, 1)
-		result.finalize()
-		return result
-	}
+	sourceCountsTrusted := sourceCountsConsistent(&result, rest, threads, restUsable, threadsUsable)
 	if result.Counts.RawCommentObservations > MaximumExaminedCommentObservations {
-		// The approved combined policy is recorded here. C10 has no shared
-		// acquisition admission point, so already observed evidence is retained
-		// and counted; C16 must enforce this cap before the next acquisition.
+		// Shared admission is intentionally deferred to C16. C10 retains the
+		// already observed evidence and reports the combined raw count.
 		result.addIssue(IssueCombinedAdmissionDeferred, result.Counts.RawCommentObservations-MaximumExaminedCommentObservations)
 	}
 
@@ -304,49 +363,79 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 		result.addIssue(IssueProvenanceMismatch, 1)
 		threadsUsable = false
 	}
+	restHeadConsistent := restUsable && rest.Provenance().HeadMatchesExpected(identity)
+	graphHeadConsistent := threadsUsable && threads.Provenance().HeadMatchesExpected(identity)
 	headInconsistent := false
-	if restUsable && !rest.Provenance().HeadMatchesExpected(identity) {
+	if restUsable && !restHeadConsistent {
 		headInconsistent = true
 	}
-	if threadsUsable && !threads.Provenance().HeadMatchesExpected(identity) {
+	if threadsUsable && !graphHeadConsistent {
 		headInconsistent = true
 	}
-	graphqlPRConsistent := true
+	graphqlPRHeadConsistent := true
+	prHeadSeen := false
+	graphqlPRConsistent := false
+	graphqlPRIssue := IssueProvenanceMissing
 	if threadsUsable {
 		var observedNode string
+		identitySeen, identityConflict, identityMissing := false, false, false
 		for index := 0; index < threads.PRObservationCount(); index++ {
 			if ctx.Err() != nil {
-				result.addIssue(IssueCanceled, 1)
+				result.addIssue(contextIssue(ctx), 1)
 				result.finalize()
 				return result
 			}
 			observation, ok := threads.PRObservationAt(index)
 			if !ok {
-				graphqlPRConsistent = false
+				identityConflict = true
+				graphqlPRHeadConsistent = false
 				continue
 			}
+			if observation.Page <= 0 {
+				identityConflict = true
+			}
 			if observation.IdentityConflict || observation.NodeID.State == domain.ObservationConflicted {
-				graphqlPRConsistent = false
+				identityConflict = true
 			}
 			if observation.NodeID.Known() && validOpaqueIdentity(observation.NodeID.Value) {
 				if observedNode != "" && observation.NodeID.Value != observedNode {
-					graphqlPRConsistent = false
+					identityConflict = true
 				}
 				observedNode = observation.NodeID.Value
+				identitySeen = true
+			} else if observation.NodeID.State == domain.ObservationMissing || observation.NodeID.State == domain.ObservationUnknown {
+				identityMissing = true
+			} else {
+				identityConflict = true
 			}
+			prHeadSeen = true
 			if observation.HeadConflict || !observation.HeadSHA.Known() || observation.HeadSHA.Value != identity.HeadSHA() {
 				headInconsistent = true
+				graphqlPRHeadConsistent = false
 			}
 		}
-		if !graphqlPRConsistent {
+		graphqlPRConsistent = identitySeen && !identityConflict && !identityMissing
+		if !prHeadSeen {
+			graphqlPRHeadConsistent = false
+		}
+		if identityConflict {
+			graphqlPRIssue = IssueGraphQLPRIdentityConflict
 			result.addIssue(IssueGraphQLPRIdentityConflict, 1)
+		} else if !identitySeen || identityMissing {
+			result.addIssue(IssueProvenanceMissing, 1)
 		}
 	}
 	if headInconsistent {
 		result.addIssue(IssueHeadInconsistent, 1)
 	}
+	graphHeadConsistent = graphHeadConsistent && graphqlPRHeadConsistent
 	allowJoin := restUsable && threadsUsable && graphqlPRConsistent
-	estimate, ok := estimateReconciliationBytes(rest, threads, restUsable, threadsUsable)
+	estimate, ok := estimateReconciliationBytes(ctx, rest, threads, restUsable, threadsUsable)
+	if ctx.Err() != nil {
+		result.addIssue(contextIssue(ctx), 1)
+		result.finalize()
+		return result
+	}
 	if !ok || admission == nil {
 		result.addIssue(IssueResourceAdmission, 1)
 		preserveUnmaterializedConflicts(&result, rest, threads)
@@ -355,45 +444,109 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 	}
 	lease, err := admission.Reserve(estimate)
 	if err != nil || lease == nil {
+		if lease != nil {
+			lease.Release()
+		}
 		result.addIssue(IssueResourceAdmission, 1)
 		preserveUnmaterializedConflicts(&result, rest, threads)
 		result.finalize()
 		return result
 	}
-	result.release = &resultLeaseState{lease: lease}
+	result.release.lease = lease
+	recordCapacity := 0
+	if restUsable {
+		recordCapacity += rest.ObservationCount()
+	}
+	if threadsUsable {
+		recordCapacity += threads.CommentCount() + threads.ThreadCount()
+	}
+	result.records = make([]LogicalReviewRecord, 0, recordCapacity)
+	priorIssues := result.issues
+	result.issues = make([]Issue, len(priorIssues), maximumReconciliationIssues)
+	copy(result.issues, priorIssues)
 
-	restEntries, restByID, restByNode := indexREST(ctx, &result, rest, restUsable)
+	distinctIdentityValues := make(map[string]struct{})
+	restEntries, restByID, restByNode := indexREST(ctx, &result, rest, restUsable, distinctIdentityValues)
+	result.Counts.DistinctValidatedIdentities = int64(len(distinctIdentityValues))
 	if ctx.Err() != nil {
-		result.addIssue(IssueCanceled, 1)
+		result.addIssue(contextIssue(ctx), 1)
 		result.finalize()
 		return result
 	}
-	graphEntries, graphByNode, graphByDatabase, graphThreads := indexGraphQL(ctx, &result, threads, threadsUsable)
+	graphEntries, graphByNode, graphByDatabase, graphThreads := indexGraphQL(ctx, &result, threads, threadsUsable, distinctIdentityValues)
+	result.Counts.DistinctValidatedIdentities = int64(len(distinctIdentityValues))
 	if ctx.Err() != nil {
-		result.addIssue(IssueCanceled, 1)
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
 		result.finalize()
 		return result
 	}
-	markIdentityCollisions(&result, rest, restEntries, restByID, restByNode, threads, graphEntries, graphByNode, graphByDatabase, graphThreads)
-	detectCrossSourceIdentityConflicts(&result, rest, restEntries, restByID, threads, graphEntries, graphByNode, graphByDatabase, graphThreads)
-	selectGraphRoots(&result, threads, graphEntries, graphThreads)
-	restRelationshipsUnambiguous := validateRESTRelationships(&result, rest, restEntries)
-	restRepliesByParent := indexRESTReplies(restEntries)
-	validateGraphRelationships(&result, threads, graphEntries, graphByNode, graphThreads)
-	result.Counts.ObservedGraphQLLogicalThreads = max(result.Counts.ObservedGraphQLLogicalThreads, int64(len(graphThreads)))
+	if !graphqlPRConsistent {
+		for _, group := range graphThreads {
+			group.provenanceTrusted = false
+			group.provenanceIssue = graphqlPRIssue
+		}
+	}
+	if !markIdentityCollisions(ctx, &result, rest, restEntries, restByID, restByNode, threads, graphEntries, graphByNode, graphByDatabase, graphThreads) {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
+	if !detectCrossSourceIdentityConflicts(ctx, &result, rest, restEntries, restByID, threads, graphEntries, graphByNode, graphByDatabase, graphThreads) {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
+	if !selectGraphRoots(ctx, &result, threads, graphEntries, graphThreads) {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
+	restRelationshipsUnambiguous, restProofs := validateRESTRelationships(ctx, &result, rest, restEntries)
+	if ctx.Err() != nil {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
+	restReplyIndicesByRoot, complete := indexRESTRepliesByRoot(ctx, restEntries, restProofs)
+	if !complete {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
+	graphProofs := validateGraphRelationships(ctx, &result, threads, graphEntries, graphByNode, graphThreads)
+	if ctx.Err() != nil {
+		result.addIssue(contextIssue(ctx), 1)
+		accountUnprocessedSources(&result, rest, threads, restUsable, threadsUsable)
+		result.finalize()
+		return result
+	}
 
-	restRoots := buildRESTRootGroups(&result, rest, restEntries, restByID, restByNode)
+	restRoots := buildRESTRootGroups(&result, rest, restEntries)
+	result.Counts.RepresentedRESTRootGroups = int64(len(restRoots))
+	result.Counts.RepresentedGraphQLThreadGroups = int64(len(graphThreads))
 	matchedREST, matchedThreads := joinRoots(&result, rest, restEntries, threads, restRoots, graphEntries, graphByNode, graphByDatabase, graphThreads, allowJoin)
-	for _, root := range restRoots {
+	negativeProofsTrusted := restRelationshipsUnambiguous && sourceCountsTrusted &&
+		result.Counts.UnidentifiedObservations == 0 && result.Counts.UnaccountedLogicalObservations == 0 &&
+		!hasSourceCoverageGap(rest, threads, restUsable, threadsUsable)
+	for rootIndex, root := range restRoots {
 		if ctx.Err() != nil {
-			result.addIssue(IssueCanceled, 1)
+			result.addIssue(contextIssue(ctx), 1)
+			result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, int64(len(restRoots)-rootIndex))
 			break
 		}
 		threadGroup := matchedREST[root.key]
 		record := buildRecord(identity, root, threadGroup, rest, threads, restEntries,
-			restRepliesByParent, restRelationshipsUnambiguous, graphEntries, restUsable, threadsUsable)
+			restReplyIndicesByRoot, restProofs, negativeProofsTrusted,
+			graphEntries, graphProofs, restUsable, threadsUsable,
+			restHeadConsistent, graphHeadConsistent, graphqlPRConsistent)
 		accountRecordLimitations(&result, record)
-		result.Records = append(result.Records, record)
+		result.records = append(result.records, record)
 		root.matched = threadGroup != nil
 		if threadGroup == nil {
 			result.Counts.UnmatchedRESTRoots = saturatingAdd(result.Counts.UnmatchedRESTRoots, 1)
@@ -402,7 +555,9 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 	}
 	for _, group := range sortedThreadGroups(graphThreads) {
 		if ctx.Err() != nil {
-			result.addIssue(IssueCanceled, 1)
+			result.addIssue(contextIssue(ctx), 1)
+			result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
+				int64(max(0, len(graphThreads)-len(matchedThreads)-len(result.records)+len(restRoots))))
 			break
 		}
 		if _, matched := matchedThreads[group.id]; matched {
@@ -412,22 +567,179 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 			continue
 		}
 		record := buildRecord(identity, nil, group, rest, threads, restEntries,
-			restRepliesByParent, restRelationshipsUnambiguous, graphEntries, restUsable, threadsUsable)
+			restReplyIndicesByRoot, restProofs, negativeProofsTrusted,
+			graphEntries, graphProofs, restUsable, threadsUsable,
+			restHeadConsistent, graphHeadConsistent, graphqlPRConsistent)
 		accountRecordLimitations(&result, record)
-		result.Records = append(result.Records, record)
+		result.records = append(result.records, record)
 		result.Counts.UnmatchedGraphQLThreads = saturatingAdd(result.Counts.UnmatchedGraphQLThreads, 1)
 		result.addIssue(IssueUnmatchedGraphQLThread, 1)
 	}
 	if ctx.Err() != nil {
-		result.addIssue(IssueCanceled, 1)
+		result.addIssue(contextIssue(ctx), 1)
 	}
-	sort.SliceStable(result.Records, func(i, j int) bool { return recordLess(result.Records[i], result.Records[j]) })
-	result.Counts.LogicalReviewRecords = int64(len(result.Records))
+	sort.SliceStable(result.records, func(i, j int) bool { return recordLess(result.records[i], result.records[j]) })
+	result.Counts.LogicalReviewRecords = int64(len(result.records))
 	if result.Counts.UnaccountedLogicalObservations > 0 {
 		result.addIssue(IssueUnidentifiedObservation, result.Counts.UnaccountedLogicalObservations)
 	}
 	result.finalize()
 	return result
+}
+
+func contextIssue(ctx context.Context) IssueCode {
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return IssueDeadline
+	}
+	return IssueCanceled
+}
+
+func withinInputBounds(result *Result, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
+	restUsable, threadsUsable bool) bool {
+	if result == nil {
+		return false
+	}
+	invalid := false
+	checkRawSentinel := func(raw, retained, actual, maximum int64, partial bool) bool {
+		if actual < 0 {
+			result.addIssue(IssueSourceCountInconsistent, 1)
+			return false
+		}
+		if actual > maximum {
+			return false
+		}
+		if raw < 0 || retained < 0 || retained > raw || raw < actual || retained < actual {
+			result.addIssue(IssueSourceCountInconsistent, 1)
+			return true
+		}
+		if raw <= maximum {
+			return true
+		}
+		if raw == maximum+1 && retained == maximum && actual == maximum && partial {
+			return true
+		}
+		result.addIssue(IssueSourceCountInconsistent, 1)
+		result.addIssue(IssueInputLimitExceeded, 1)
+		return true
+	}
+	if restUsable {
+		counts := rest.Counts()
+		actual := int64(rest.ObservationCount())
+		partial := rest.Coverage() == ports.CollectionCoveragePartial
+		if !checkRawSentinel(counts.RawCommentObservations, counts.RetainedObservations, actual,
+			MaximumRESTCommentObservations, partial) {
+			invalid = true
+		}
+	}
+	if threadsUsable {
+		counts := threads.Counts()
+		comments := int64(threads.CommentCount())
+		threadCount := int64(threads.ThreadCount())
+		partial := threads.Coverage() == ports.CollectionCoveragePartial
+		if !checkRawSentinel(counts.RawCommentObservations, counts.RetainedCommentObservations, comments,
+			MaximumGraphQLCommentObservations, partial) {
+			invalid = true
+		}
+		threadPartial := partial || threads.OuterCoverage() == ports.EnumerationCoveragePartial
+		if !checkRawSentinel(counts.RawThreadObservations, counts.RetainedThreadObservations, threadCount,
+			MaximumGraphQLThreadObservations, threadPartial) {
+			invalid = true
+		}
+		if threads.PRObservationCount() > MaximumGraphQLCommentObservations {
+			invalid = true
+		}
+	}
+	if invalid {
+		result.addIssue(IssueInputLimitExceeded, 1)
+		return false
+	}
+	return true
+}
+
+func sourceCountsConsistent(result *Result, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
+	restUsable, threadsUsable bool) bool {
+	consistent := true
+	if restUsable {
+		counts := rest.Counts()
+		actual := int64(rest.ObservationCount())
+		if !sourceMetricsWithinRaw(counts.RawCommentObservations,
+			counts.UsableObservations, counts.ExactDuplicateObservations, counts.ConflictedObservations,
+			counts.InvalidObservations, counts.UnusableObservations, counts.PartialIdentityObservations,
+			counts.KnownRoots, counts.KnownReplies, counts.UnknownRelationships) ||
+			counts.RawCommentObservations < 0 || counts.RetainedObservations < 0 ||
+			counts.RawCommentObservations < counts.RetainedObservations || counts.RawCommentObservations < actual ||
+			counts.RetainedObservations < actual {
+			consistent = false
+		}
+	}
+	if threadsUsable {
+		counts := threads.Counts()
+		commentCount, threadCount := int64(threads.CommentCount()), int64(threads.ThreadCount())
+		if !sourceMetricsWithinRaw(counts.RawCommentObservations,
+			counts.ExactDuplicateComments, counts.ConflictedComments, counts.InvalidCommentObservations,
+			counts.UnusableCommentObservations, counts.PartialCommentIdentities, counts.KnownRoots,
+			counts.KnownReplies, counts.UnknownRelationships) ||
+			!sourceMetricsWithinRaw(counts.RawThreadObservations,
+				counts.ExactDuplicateThreads, counts.ConflictedThreads, counts.InvalidThreadObservations,
+				counts.UnusableThreadObservations, counts.PartialThreadIdentities, counts.CompleteNestedConnections,
+				counts.IncompleteNestedConnections) ||
+			counts.RawCommentObservations < 0 || counts.RetainedCommentObservations < 0 ||
+			counts.RawCommentObservations < counts.RetainedCommentObservations || counts.RawCommentObservations < commentCount ||
+			counts.RetainedCommentObservations < commentCount || counts.RawThreadObservations < 0 ||
+			counts.RetainedThreadObservations < 0 || counts.RawThreadObservations < counts.RetainedThreadObservations ||
+			counts.RawThreadObservations < threadCount || counts.RetainedThreadObservations < threadCount {
+			consistent = false
+		}
+	}
+	if !consistent && result != nil {
+		result.addIssue(IssueSourceCountInconsistent, 1)
+	}
+	return consistent
+}
+
+func sourceMetricsWithinRaw(raw int64, metrics ...int64) bool {
+	if raw < 0 {
+		return false
+	}
+	for _, metric := range metrics {
+		if metric < 0 || metric > raw {
+			return false
+		}
+	}
+	return true
+}
+
+func accountUnprocessedSources(result *Result, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView, restUsable, threadsUsable bool) {
+	if result == nil {
+		return
+	}
+	if restUsable {
+		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
+			int64(max(0, rest.ObservationCount())))
+	}
+	if threadsUsable {
+		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
+			int64(max(0, threads.CommentCount()+threads.ThreadCount())))
+	}
+}
+
+func hasSourceCoverageGap(rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
+	restUsable, threadsUsable bool) bool {
+	if restUsable {
+		for _, issue := range rest.Issues() {
+			if issue.Impact == ports.CollectionIssueCoverageGap {
+				return true
+			}
+		}
+	}
+	if threadsUsable {
+		for _, issue := range threads.Issues() {
+			if issue.Impact == ports.CollectionIssueCoverageGap {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func accountRecordLimitations(result *Result, record LogicalReviewRecord) {
@@ -450,24 +762,24 @@ func (result *Result) addIssue(code IssueCode, count int64) {
 	if count < 0 {
 		count = 0
 	}
-	for index := range result.Issues {
-		if result.Issues[index].Code == code {
-			result.Issues[index].Count = saturatingAdd(result.Issues[index].Count, count)
+	for index := range result.issues {
+		if result.issues[index].Code == code {
+			result.issues[index].Count = saturatingAdd(result.issues[index].Count, count)
 			return
 		}
 	}
-	if len(result.Issues) >= maximumReconciliationIssues {
-		for index := range result.Issues {
-			if result.Issues[index].Code == IssueDiagnosticLimit {
-				result.Issues[index].Count = saturatingAdd(result.Issues[index].Count, count)
+	if len(result.issues) >= maximumReconciliationIssues {
+		for index := range result.issues {
+			if result.issues[index].Code == IssueDiagnosticLimit {
+				result.issues[index].Count = saturatingAdd(result.issues[index].Count, count)
 				return
 			}
 		}
-		result.Issues[len(result.Issues)-1] = Issue{Code: IssueDiagnosticLimit, Count: 1}
+		result.issues[len(result.issues)-1] = Issue{Code: IssueDiagnosticLimit, Count: 1}
 		result.Status = OutcomePartial
 		return
 	}
-	result.Issues = append(result.Issues, Issue{Code: code, Count: count})
+	result.issues = append(result.issues, Issue{Code: code, Count: count})
 	if result.Status == OutcomeComplete {
 		result.Status = OutcomePartial
 	}
@@ -493,18 +805,24 @@ func (result *Result) finalize() {
 		result.Status = OutcomePartial
 	}
 	if result.Status != OutcomeFatal {
-		for _, issue := range result.Issues {
+		for _, issue := range result.issues {
 			if issue.Code != 0 {
 				result.Status = OutcomePartial
 				break
 			}
 		}
 	}
-	sort.SliceStable(result.Issues, func(i, j int) bool { return result.Issues[i].Code < result.Issues[j].Code })
-	for index := range result.Records {
-		sort.SliceStable(result.Records[index].Limitations, func(i, j int) bool {
-			return result.Records[index].Limitations[i] < result.Records[index].Limitations[j]
+	sort.SliceStable(result.issues, func(i, j int) bool { return result.issues[i].Code < result.issues[j].Code })
+	for index := range result.records {
+		sort.SliceStable(result.records[index].Limitations, func(i, j int) bool {
+			return result.records[index].Limitations[i] < result.records[index].Limitations[j]
 		})
+	}
+	if result.release != nil {
+		result.release.records = result.records
+		result.release.issues = result.issues
+		result.records = nil
+		result.issues = nil
 	}
 }
 
@@ -607,8 +925,8 @@ func collectCounts(rest ports.ReviewCommentsView, threads ports.ReviewThreadsVie
 		counts := rest.Counts()
 		result.ExaminedRESTCommentObservations = max(counts.RawCommentObservations, int64(max(0, rest.ObservationCount())))
 		result.RetainedRESTCommentObservations = max(counts.RetainedObservations, int64(max(0, rest.ObservationCount())))
-		result.ExactDuplicates = saturatingAdd(result.ExactDuplicates, nonnegative(counts.ExactDuplicateObservations))
-		result.IdentityConflicts = saturatingAdd(result.IdentityConflicts, nonnegative(counts.ConflictedObservations))
+		result.SourceExactDuplicates = saturatingAdd(result.SourceExactDuplicates, nonnegative(counts.ExactDuplicateObservations))
+		result.SourceReportedConflicts = saturatingAdd(result.SourceReportedConflicts, nonnegative(counts.ConflictedObservations))
 		result.ObservedRESTRoots = nonnegative(counts.KnownRoots)
 	}
 	if threads != nil {
@@ -617,10 +935,11 @@ func collectCounts(rest ports.ReviewCommentsView, threads ports.ReviewThreadsVie
 		result.ExaminedGraphQLThreadObservations = max(counts.RawThreadObservations, int64(max(0, threads.ThreadCount())))
 		result.RetainedGraphQLCommentObservations = max(counts.RetainedCommentObservations, int64(max(0, threads.CommentCount())))
 		result.RetainedGraphQLThreadObservations = max(counts.RetainedThreadObservations, int64(max(0, threads.ThreadCount())))
-		result.ExactDuplicates = saturatingAdd(result.ExactDuplicates,
+		result.SourceExactDuplicates = saturatingAdd(result.SourceExactDuplicates,
 			saturatingAdd(nonnegative(counts.ExactDuplicateThreads), nonnegative(counts.ExactDuplicateComments)))
-		result.IdentityConflicts = saturatingAdd(result.IdentityConflicts,
+		result.SourceReportedConflicts = saturatingAdd(result.SourceReportedConflicts,
 			saturatingAdd(nonnegative(counts.ConflictedThreads), nonnegative(counts.ConflictedComments)))
+		result.ObservedGraphQLLogicalThreads = max(counts.RawThreadObservations, int64(max(0, threads.ThreadCount())))
 	}
 	result.RawCommentObservations = saturatingAdd(result.ExaminedRESTCommentObservations, result.ExaminedGraphQLCommentObservations)
 	return result
@@ -630,18 +949,32 @@ func preserveUnmaterializedConflicts(result *Result, rest ports.ReviewCommentsVi
 	if result == nil {
 		return
 	}
-	result.Counts.UnmaterializedConflictObservations = result.Counts.IdentityConflicts
+	result.Counts.UnmaterializedConflictObservations = saturatingAdd(result.Counts.IdentityConflicts, result.Counts.SourceReportedConflicts)
 	if rest != nil {
-		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, nonnegative(rest.Counts().KnownRoots))
+		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
+			int64(max(0, rest.ObservationCount())))
 	}
 	if threads != nil {
 		result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations,
-			nonnegative(threads.Counts().RetainedThreadObservations))
+			int64(max(0, threads.CommentCount()+threads.ThreadCount())))
 	}
 }
 
-func estimateReconciliationBytes(rest ports.ReviewCommentsView, threads ports.ReviewThreadsView, restUsable, threadsUsable bool) (int64, bool) {
-	bytes := int64(4096)
+func estimateReconciliationBytes(ctx context.Context, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
+	restUsable, threadsUsable bool) (int64, bool) {
+	const (
+		baseBytes               int64 = 4 << 10
+		mapEntryAndGrowthBytes  int64 = 512 // map bucket, overflow/growth overlap and indexed slice headers
+		temporaryCommentBytes   int64 = 256 // visited state, candidate/queue slots and bounded grouping scratch
+		recordLimitationBytes   int64 = 64 * int64(unsafe.Sizeof(IssueCode(0)))
+		maximumRepoPathBytes    int64 = 64 << 10
+		maximumHunkBytes        int64 = 64 << 10
+		maximumAuthorLoginBytes int64 = 4 << 10
+		maximumIDBytes          int64 = maximumOpaqueIdentityBytes
+	)
+	const recordBytes = int64(unsafe.Sizeof(LogicalReviewRecord{})) + recordLimitationBytes +
+		16*int64(unsafe.Sizeof(domain.Reason("")))
+	bytes := baseBytes
 	add := func(value int64) bool {
 		if value < 0 || bytes > math.MaxInt64-value {
 			return false
@@ -649,89 +982,121 @@ func estimateReconciliationBytes(rest ports.ReviewCommentsView, threads ports.Re
 		bytes += value
 		return true
 	}
+	addUnits := func(count, unit int64) bool {
+		if count < 0 || unit < 0 || count != 0 && unit > math.MaxInt64/count {
+			return false
+		}
+		return add(count * unit)
+	}
+	addString := func(value string, copies int64, maximum int64) bool {
+		length := int64(len(value))
+		if length > maximum || copies < 0 || copies != 0 && length > math.MaxInt64/copies {
+			return false
+		}
+		return add(length * copies)
+	}
 	if restUsable {
 		count := rest.ObservationCount()
-		if int64(count) > math.MaxInt64/512 || !add(int64(count)*512) {
+		if count < 0 || !addUnits(int64(count), int64(unsafe.Sizeof(restEntry{}))+mapEntryAndGrowthBytes*6+
+			temporaryCommentBytes+int64(unsafe.Sizeof(domain.ReplyCandidate{}))*2) ||
+			!addUnits(int64(count), recordBytes) {
 			return 0, false
 		}
 		for index := 0; index < count; index++ {
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			comment, ok := rest.ObservationAt(index)
 			if !ok {
 				return 0, false
 			}
 			for _, field := range []domain.Observation[string]{comment.RESTID, comment.NodeID, comment.ParentRESTID} {
-				if field.Known() && !add(int64(len(field.Value))) {
+				if field.Known() && !addString(field.Value, 3, maximumIDBytes) {
 					return 0, false
 				}
+			}
+			if comment.Anchor.Fields.Path.Known() && !addString(comment.Anchor.Fields.Path.Value.String(), 2, maximumRepoPathBytes) {
+				return 0, false
+			}
+			for _, field := range []domain.Observation[domain.SHA]{comment.Anchor.Fields.OriginalCommit, comment.Anchor.Fields.CommentCommit} {
+				if field.Known() && !addString(field.Value.String(), 2, 40) {
+					return 0, false
+				}
+			}
+			if comment.Anchor.DiffHunk.Known() && !addString(comment.Anchor.DiffHunk.Value, 1, maximumHunkBytes) {
+				return 0, false
 			}
 			if comment.Author.Known() {
-				if author, ok := comment.Author.Value.Value(); ok && !add(int64(len(author))) {
+				if author, ok := comment.Author.Value.Value(); ok && !addString(author, 1, maximumAuthorLoginBytes) {
 					return 0, false
 				}
-			}
-			for _, path := range []domain.Observation[domain.RepoPath]{comment.Anchor.Fields.Path} {
-				if path.Known() && !add(int64(len(path.Value.String()))) {
-					return 0, false
-				}
-			}
-			if comment.Anchor.DiffHunk.Known() && !add(int64(len(comment.Anchor.DiffHunk.Value))) {
-				return 0, false
 			}
 		}
 	}
 	if threadsUsable {
-		commentCount, threadCount := threads.CommentCount(), threads.ThreadCount()
-		prObservationCount := threads.PRObservationCount()
-		if int64(commentCount) > math.MaxInt64/512 || int64(threadCount) > math.MaxInt64/384 ||
-			int64(prObservationCount) > math.MaxInt64/128 ||
-			!add(int64(commentCount)*512) || !add(int64(threadCount)*384) {
-			return 0, false
-		}
-		if !add(int64(prObservationCount) * 128) {
+		commentCount, threadCount, prObservationCount := threads.CommentCount(), threads.ThreadCount(), threads.PRObservationCount()
+		if commentCount < 0 || threadCount < 0 || prObservationCount < 0 ||
+			!addUnits(int64(commentCount), int64(unsafe.Sizeof(graphEntry{}))+mapEntryAndGrowthBytes*8+
+				temporaryCommentBytes+int64(unsafe.Sizeof(domain.ReplyCandidate{}))*2+int64(unsafe.Sizeof(relationshipProof{}))) ||
+			!addUnits(int64(threadCount), int64(unsafe.Sizeof(graphThreadGroup{}))+mapEntryAndGrowthBytes*2) ||
+			!addUnits(int64(prObservationCount), 128) ||
+			!addUnits(int64(commentCount+threadCount), recordBytes) {
 			return 0, false
 		}
 		for index := 0; index < threadCount; index++ {
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			thread, ok := threads.ThreadAt(index)
 			if !ok {
 				return 0, false
 			}
-			if thread.NodeID.Known() && !add(int64(len(thread.NodeID.Value))) {
+			if thread.NodeID.Known() && !addString(thread.NodeID.Value, 3, maximumIDBytes) {
 				return 0, false
 			}
-			if thread.Path.Known() && !add(int64(len(thread.Path.Value.String()))) {
+			if thread.Path.Known() && !addString(thread.Path.Value.String(), 2, maximumRepoPathBytes) {
 				return 0, false
 			}
 			for _, field := range []domain.Observation[string]{thread.SubjectType, thread.DiffSide, thread.StartDiffSide} {
-				if field.Known() && !add(int64(len(field.Value))) {
+				if field.Known() && !addString(field.Value, 2, maximumIDBytes) {
 					return 0, false
 				}
 			}
 		}
 		for index := 0; index < commentCount; index++ {
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			comment, ok := threads.CommentAt(index)
 			if !ok {
 				return 0, false
 			}
 			for _, field := range []domain.Observation[string]{comment.ThreadID, comment.NodeID, comment.DatabaseID, comment.ReplyToNodeID} {
-				if field.Known() && !add(int64(len(field.Value))) {
+				if field.Known() && !addString(field.Value, 3, maximumIDBytes) {
 					return 0, false
 				}
 			}
 			if comment.Author.Known() {
-				if author, ok := comment.Author.Value.Value(); ok && !add(int64(len(author))) {
+				if author, ok := comment.Author.Value.Value(); ok && !addString(author, 1, maximumAuthorLoginBytes) {
 					return 0, false
 				}
 			}
 		}
 		for index := 0; index < prObservationCount; index++ {
+			if ctx.Err() != nil {
+				return 0, false
+			}
 			observation, ok := threads.PRObservationAt(index)
 			if !ok {
 				return 0, false
 			}
-			if observation.NodeID.Known() && !add(int64(len(observation.NodeID.Value))) {
+			if observation.NodeID.Known() && !addString(observation.NodeID.Value, 1, maximumIDBytes) {
 				return 0, false
 			}
 		}
+	}
+	if !addUnits(maximumReconciliationIssues, int64(unsafe.Sizeof(Issue{}))*2) {
+		return 0, false
 	}
 	return bytes, true
 }

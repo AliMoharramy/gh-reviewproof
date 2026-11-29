@@ -87,6 +87,23 @@ func TestHunkCorroborationUsesTheAnchorDiffSide(t *testing.T) {
 	}
 }
 
+func TestMalformedHunkRowsAndNumericGrammarRemainAmbiguous(t *testing.T) {
+	line, _ := NewSingleLineRange(12)
+	for name, hunk := range map[string]string{
+		"arbitrary backslash marker": "@@ -10,1 +12,1 @@\n-old\n+new\n\\unexpected marker",
+		"empty interior row":         "@@ -10,1 +12,1 @@\n-old\n\n+new",
+		"signed count":               "@@ -10,+1 +12,+1 @@\n-old\n+new",
+		"signed coordinate":          "@@ -10,1 +++12,1 @@\n-old\n+new",
+		"overflowing coordinate":     "@@ -9223372036854775807,2 +12,1 @@\n-old\n+new",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := CorroborateAnchorRange(line, SideRight, hunk); got != HunkAmbiguous {
+				t.Fatalf("malformed hunk consistency = %v; want ambiguous", got)
+			}
+		})
+	}
+}
+
 func TestAuthorReplyDecisionUsesPositiveEvidenceOnPartialCoverage(t *testing.T) {
 	rootTime := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
 	replyTime := rootTime.Add(time.Second)
