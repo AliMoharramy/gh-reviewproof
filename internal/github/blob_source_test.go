@@ -1523,17 +1523,29 @@ func TestC12RGitLFSPointersRemainVerifiedUnsupportedText(t *testing.T) {
 		hawser   = "https://hawser.github.com/spec/v1"
 		gitMedia = "http://git-media.io/v/2"
 	)
+	pointer := func(version string, oid byte) []byte {
+		return []byte("version " + version + "\noid sha256:" + strings.Repeat(string(oid), 64) + "\nsize 7\n")
+	}
+	canonical := pointer(current, 'a')
 	cases := []struct {
-		name string
-		body []byte
-		want bool
+		name         string
+		body         []byte
+		wantPointer  bool
+		wantLines    int64
+		wantTrailing bool
 	}{
-		{name: "canonical pointer", body: []byte("version " + current + "\noid sha256:" + strings.Repeat("a", 64) + "\nsize 7\n"), want: true},
-		{name: "legacy hawser pointer", body: []byte("version " + hawser + "\noid sha256:" + strings.Repeat("b", 64) + "\nsize 7\n"), want: true},
-		{name: "legacy git-media pointer", body: []byte("version " + gitMedia + "\noid sha256:" + strings.Repeat("c", 64) + "\nsize 7\n"), want: true},
-		{name: "known version with malformed metadata", body: []byte("version " + current + "\noid nope\nsize many\n"), want: true},
-		{name: "ambiguous current version prefix", body: []byte("version https://git-lfs.github.com/spec/v2\noid sha256:" + strings.Repeat("d", 64) + "\nsize 7\n"), want: true},
-		{name: "ordinary source mentioning Git LFS later", body: []byte("// Git LFS pointers use version " + current + "\nconst message = \"not a pointer\"\n"), want: false},
+		{name: "canonical pointer", body: canonical, wantPointer: true},
+		{name: "canonical pointer with initial LF", body: append([]byte{'\n'}, canonical...), wantPointer: true},
+		{name: "pointer preceded by spaces and tabs", body: append([]byte(" \t  "), canonical...), wantPointer: true},
+		{name: "pointer surrounded by whitespace", body: append(append([]byte(" \t\n"), canonical...), []byte("\n\t ")...), wantPointer: true},
+		{name: "legacy hawser pointer with leading whitespace", body: append([]byte("\n  "), pointer(hawser, 'b')...), wantPointer: true},
+		{name: "legacy git-media pointer with leading whitespace", body: append([]byte("\t "), pointer(gitMedia, 'c')...), wantPointer: true},
+		{name: "malformed known version with leading whitespace", body: []byte(" \tversion " + current + "\noid nope\nsize many\n"), wantPointer: true},
+		{name: "ambiguous version prefix with leading whitespace", body: []byte("\n\tversion https://git-lfs.github.com/spec/v2\noid sha256:" + strings.Repeat("d", 64) + "\nsize 7\n"), wantPointer: true},
+		{name: "ordinary source mentioning Git LFS later", body: []byte("// Git LFS pointers use version " + current + "\nconst message = \"not a pointer\"\n"), wantLines: 2, wantTrailing: true},
+		{name: "ordinary whitespace-only content", body: []byte(" \t\n \t"), wantLines: 2},
+		{name: "ordinary empty file", body: []byte{}, wantLines: 0},
+		{name: "ordinary LF text with leading whitespace", body: []byte(" \tleading\ncode\n"), wantLines: 2, wantTrailing: true},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -1549,18 +1561,27 @@ func TestC12RGitLFSPointersRemainVerifiedUnsupportedText(t *testing.T) {
 				t.Fatal("verified content should retain a file view")
 			}
 			defer view.Release()
-			if test.want {
+			if test.wantPointer {
 				requireBlobFailure(t, err, ports.BlobFailureLFSAmbiguity)
 				data, ok := view.ContentCopy()
-				if !ok || !bytes.Equal(data, test.body) || !view.VerifiedBlobSHA().Known() ||
+				verifiedSHA := view.VerifiedBlobSHA()
+				if !ok || !bytes.Equal(data, test.body) || !verifiedSHA.Known() || verifiedSHA.Value.String() != sha ||
 					view.ContentState() != ports.FileContentVerifiedUnsupportedText ||
 					view.LineCount().State != domain.ObservationUnsupported ||
 					view.TrailingNewline().State != domain.ObservationUnsupported {
-					t.Fatalf("LFS pointer evidence = bytes %t verified %v state %v lines %v trailing %v",
-						ok, view.VerifiedBlobSHA(), view.ContentState(), view.LineCount(), view.TrailingNewline())
+					t.Fatalf("LFS pointer evidence = bytes %t verified %v want %s state %v lines %v trailing %v",
+						ok, verifiedSHA, sha, view.ContentState(), view.LineCount(), view.TrailingNewline())
 				}
-			} else if err != nil || view.ContentState() != ports.FileContentVerifiedSupportedText {
-				t.Fatalf("ordinary source was rejected: state=%v error=%v", view.ContentState(), err)
+			} else {
+				data, ok := view.ContentCopy()
+				verifiedSHA := view.VerifiedBlobSHA()
+				if err != nil || !ok || !bytes.Equal(data, test.body) || !verifiedSHA.Known() || verifiedSHA.Value.String() != sha ||
+					view.ContentState() != ports.FileContentVerifiedSupportedText || !view.LineCount().Known() ||
+					view.LineCount().Value != test.wantLines || !view.TrailingNewline().Known() ||
+					view.TrailingNewline().Value != test.wantTrailing {
+					t.Fatalf("ordinary content facts = bytes %t verified %v want %s state %v lines %v trailing %v err=%v",
+						ok, verifiedSHA, sha, view.ContentState(), view.LineCount(), view.TrailingNewline(), err)
+				}
 			}
 			if calls != 3 {
 				t.Fatalf("pointer detection issued %d requests, want the three fixed routes", calls)

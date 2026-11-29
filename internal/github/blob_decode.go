@@ -950,6 +950,8 @@ func jsonUnicodeCodeUnit(data []byte, offset int) (uint16, bool) {
 }
 
 func looksLikeLFSPointer(data []byte) bool {
+	// Trim only this inspection view; the caller retains and hashes the original bytes.
+	data = bytes.TrimSpace(data)
 	for _, prefix := range lfsPointerVersionPrefixes {
 		if bytes.HasPrefix(data, prefix) {
 			return true
