@@ -798,7 +798,11 @@ func inspectSupportedText(ctx context.Context, data []byte) (int64, bool, ports.
 	if kind := blobContextFailure(ctx.Err()); kind != "" {
 		return 0, false, "", kind
 	}
-	if looksLikeLFSPointer(data) {
+	looksLikePointer, failure := looksLikeLFSPointer(ctx, data)
+	if failure != "" {
+		return 0, false, "", failure
+	}
+	if looksLikePointer {
 		return 0, false, ports.BlobFailureLFSAmbiguity, ""
 	}
 	validUTF8, failure := blobUTF8Valid(ctx, data)
@@ -949,15 +953,52 @@ func jsonUnicodeCodeUnit(data []byte, offset int) (uint16, bool) {
 	return value, true
 }
 
-func looksLikeLFSPointer(data []byte) bool {
+func looksLikeLFSPointer(ctx context.Context, data []byte) (bool, ports.BlobFailureKind) {
 	// Trim only this inspection view; the caller retains and hashes the original bytes.
 	data = bytes.TrimSpace(data)
-	for _, prefix := range lfsPointerVersionPrefixes {
-		if bytes.HasPrefix(data, prefix) {
-			return true
+	// Git LFS decodeKVData skips empty lines and permits extension records before version.
+	for len(data) > 0 {
+		if kind := blobContextFailure(ctx.Err()); kind != "" {
+			return false, kind
 		}
+		line := data
+		if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+			line = data[:newline]
+			data = data[newline+1:]
+		} else {
+			data = nil
+		}
+		line = bytes.TrimLeft(line, " \t")
+		if len(line) == 0 {
+			continue
+		}
+		for _, prefix := range lfsPointerVersionPrefixes {
+			if bytes.HasPrefix(line, prefix) {
+				return true, ""
+			}
+		}
+		if isLFSPointerExtensionPreamble(line) {
+			continue
+		}
+		return false, ""
 	}
-	return false
+	return false, ""
+}
+
+func isLFSPointerExtensionPreamble(line []byte) bool {
+	key := line
+	if separator := bytes.IndexByte(line, ' '); separator >= 0 {
+		key = line[:separator]
+	}
+	return len(key) >= len("ext-0-x") &&
+		bytes.HasPrefix(key, []byte("ext-")) &&
+		key[4] >= '0' && key[4] <= '9' &&
+		key[5] == '-' && isLFSPointerExtensionNameByte(key[6])
+}
+
+func isLFSPointerExtensionNameByte(value byte) bool {
+	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' ||
+		value >= '0' && value <= '9' || value == '_'
 }
 
 func zeroBytes(data []byte) {

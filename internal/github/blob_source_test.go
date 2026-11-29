@@ -1526,7 +1526,17 @@ func TestC12RGitLFSPointersRemainVerifiedUnsupportedText(t *testing.T) {
 	pointer := func(version string, oid byte) []byte {
 		return []byte("version " + version + "\noid sha256:" + strings.Repeat(string(oid), 64) + "\nsize 7\n")
 	}
+	extension := func(priority, name string, oid byte) []byte {
+		return []byte("ext-" + priority + "-" + name + " sha256:" + strings.Repeat(string(oid), 64) + "\n")
+	}
 	canonical := pointer(current, 'a')
+	extensionPrefixed := append(extension("1", "filter", 'e'), pointer(current, 'e')...)
+	multipleExtensions := append(extension("1", "filter", 'f'), extension("2", "transform", 'f')...)
+	multipleExtensions = append(multipleExtensions, pointer(current, 'f')...)
+	indentedExtensions := append(extension("1", "filter", '1'), []byte("\n\n  ")...)
+	indentedExtensions = append(indentedExtensions, extension("2", "transform", '2')...)
+	indentedExtensions = append(indentedExtensions, []byte("\n\n\t")...)
+	indentedExtensions = append(indentedExtensions, pointer(current, '1')...)
 	cases := []struct {
 		name         string
 		body         []byte
@@ -1535,14 +1545,25 @@ func TestC12RGitLFSPointersRemainVerifiedUnsupportedText(t *testing.T) {
 		wantTrailing bool
 	}{
 		{name: "canonical pointer", body: canonical, wantPointer: true},
+		{name: "pointer preceded by extension record", body: extensionPrefixed, wantPointer: true},
+		{name: "multiple extension records before version", body: multipleExtensions, wantPointer: true},
+		{name: "indented extension records and empty lines", body: indentedExtensions, wantPointer: true},
 		{name: "canonical pointer with initial LF", body: append([]byte{'\n'}, canonical...), wantPointer: true},
 		{name: "pointer preceded by spaces and tabs", body: append([]byte(" \t  "), canonical...), wantPointer: true},
 		{name: "pointer surrounded by whitespace", body: append(append([]byte(" \t\n"), canonical...), []byte("\n\t ")...), wantPointer: true},
 		{name: "legacy hawser pointer with leading whitespace", body: append([]byte("\n  "), pointer(hawser, 'b')...), wantPointer: true},
 		{name: "legacy git-media pointer with leading whitespace", body: append([]byte("\t "), pointer(gitMedia, 'c')...), wantPointer: true},
+		{name: "canonical hawser pointer", body: pointer(hawser, '2'), wantPointer: true},
+		{name: "canonical git-media pointer", body: pointer(gitMedia, '3'), wantPointer: true},
+		{name: "hawser pointer after extension", body: append(extension("3", "filter", '4'), pointer(hawser, '4')...), wantPointer: true},
+		{name: "git-media pointer after extension", body: append(extension("4", "filter", '5'), pointer(gitMedia, '5')...), wantPointer: true},
 		{name: "malformed known version with leading whitespace", body: []byte(" \tversion " + current + "\noid nope\nsize many\n"), wantPointer: true},
 		{name: "ambiguous version prefix with leading whitespace", body: []byte("\n\tversion https://git-lfs.github.com/spec/v2\noid sha256:" + strings.Repeat("d", 64) + "\nsize 7\n"), wantPointer: true},
+		{name: "malformed extension value before known version", body: []byte("ext-1-filter broken-value\nversion " + current + "\noid nope\nsize many\n"), wantPointer: true},
+		{name: "ambiguous version after extension", body: append(extension("5", "filter", '6'), []byte("version https://git-lfs.github.com/spec/v2\noid sha256:"+strings.Repeat("d", 64)+"\nsize 7\n")...), wantPointer: true},
 		{name: "ordinary source mentioning Git LFS later", body: []byte("// Git LFS pointers use version " + current + "\nconst message = \"not a pointer\"\n"), wantLines: 2, wantTrailing: true},
+		{name: "ordinary source mentioning extension metadata", body: []byte("// ext-1-filter sha256:" + strings.Repeat("e", 64) + " is metadata, not a pointer\nconst note = \"Git LFS\"\n"), wantLines: 2, wantTrailing: true},
+		{name: "ordinary extension-like preamble without version", body: []byte("ext-1-filter arbitrary metadata\nGit LFS is mentioned here\n"), wantLines: 2, wantTrailing: true},
 		{name: "ordinary whitespace-only content", body: []byte(" \t\n \t"), wantLines: 2},
 		{name: "ordinary empty file", body: []byte{}, wantLines: 0},
 		{name: "ordinary LF text with leading whitespace", body: []byte(" \tleading\ncode\n"), wantLines: 2, wantTrailing: true},
