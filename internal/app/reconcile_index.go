@@ -228,10 +228,11 @@ func indexGraphQL(ctx context.Context, result *Result, view ports.ReviewThreadsV
 		}
 		entries = append(entries, entry)
 	}
-	for _, indices := range threadIdentities {
+	for _, identity := range sortedIdentityGroupKeys(threadIdentities) {
 		if ctx.Err() != nil {
 			return entries, byNode, byDatabase, groups
 		}
+		indices := threadIdentities[identity]
 		if len(indices) > 1 {
 			first, ok := view.ThreadAt(indices[0])
 			if !ok {
@@ -270,10 +271,11 @@ func identityObservationUntrusted(state domain.ObservationState) bool {
 func markIdentityCollisions(ctx context.Context, result *Result, restView ports.ReviewCommentsView, rest []restEntry, restByID, restByNode map[string][]int,
 	graphView ports.ReviewThreadsView, graph []graphEntry, graphByNode, graphByDatabase map[string][]int,
 	graphThreads map[string]*graphThreadGroup) bool {
-	for _, indices := range restByID {
+	for _, identity := range sortedIdentityGroupKeys(restByID) {
 		if ctx.Err() != nil {
 			return false
 		}
+		indices := restByID[identity]
 		if len(indices) < 2 {
 			continue
 		}
@@ -339,10 +341,11 @@ func markIdentityCollisions(ctx context.Context, result *Result, restView ports.
 			}
 		}
 	}
-	for _, indices := range restByNode {
+	for _, identity := range sortedIdentityGroupKeys(restByNode) {
 		if ctx.Err() != nil {
 			return false
 		}
+		indices := restByNode[identity]
 		active, complete := activeRESTEntries(ctx, rest, indices)
 		if !complete {
 			return false
@@ -372,10 +375,11 @@ func markIdentityCollisions(ctx context.Context, result *Result, restView ports.
 			}
 		}
 	}
-	for _, indices := range graphByNode {
+	for _, identity := range sortedIdentityGroupKeys(graphByNode) {
 		if ctx.Err() != nil {
 			return false
 		}
+		indices := graphByNode[identity]
 		if len(indices) < 2 {
 			continue
 		}
@@ -447,10 +451,11 @@ func markIdentityCollisions(ctx context.Context, result *Result, restView ports.
 			}
 		}
 	}
-	for _, indices := range graphByDatabase {
+	for _, identity := range sortedIdentityGroupKeys(graphByDatabase) {
 		if ctx.Err() != nil {
 			return false
 		}
+		indices := graphByDatabase[identity]
 		active, complete := activeGraphEntries(ctx, graph, indices)
 		if !complete {
 			return false
@@ -459,10 +464,11 @@ func markIdentityCollisions(ctx context.Context, result *Result, restView ports.
 			return false
 		}
 	}
-	for _, indices := range graphByDatabase {
+	for _, identity := range sortedIdentityGroupKeys(graphByDatabase) {
 		if ctx.Err() != nil {
 			return false
 		}
+		indices := graphByDatabase[identity]
 		active, complete := activeGraphEntries(ctx, graph, indices)
 		if !complete {
 			return false

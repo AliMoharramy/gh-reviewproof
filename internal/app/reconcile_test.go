@@ -2019,6 +2019,176 @@ func TestJoinRootsChecksCancellationBeforeCompletingJoin(t *testing.T) {
 	}
 }
 
+func TestNumericToNodeConflictInvalidatesOverlappingIdentityVersions(t *testing.T) {
+	permutations := [][3]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	for restOrderIndex, restOrder := range permutations {
+		for graphOrderIndex, graphOrder := range permutations {
+			t.Run(strconv.Itoa(restOrderIndex)+"/"+strconv.Itoa(graphOrderIndex), func(t *testing.T) {
+				identity := testIdentity(t, true)
+				rest, threads := completeViews(identity)
+				rootREST := restRoot("10", "opaque:root", "root-author", 10)
+				commentC := restReply("11", "opaque:comment-c", "10", "other-author", 11)
+				nodeOnlyB := restReply("", "opaque:reply-b", "10", "review-author", 12)
+				nodeOnlyB.RESTID = domain.MissingObservation[string]()
+				restRows := []ports.ReviewCommentObservation{rootREST, commentC, nodeOnlyB}
+				for _, index := range restOrder {
+					rest.items = append(rest.items, restRows[index])
+				}
+
+				threads.threads = []ports.ReviewThreadObservation{
+					thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false)),
+				}
+				threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+				rootGraph := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+				replyBKnownNumeric := graphqlReply("thread:1", "opaque:reply-b", "opaque:root", "review-author", 12)
+				replyBUnavailableNumeric := replyBKnownNumeric
+				replyBUnavailableNumeric.DatabaseID = domain.MissingObservation[string]()
+				graphRows := []ports.ReviewThreadCommentObservation{rootGraph, replyBKnownNumeric, replyBUnavailableNumeric}
+				for _, index := range graphOrder {
+					threads.comments = append(threads.comments, graphRows[index])
+				}
+
+				result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+				defer result.Release()
+				if len(result.Records()) != 1 || result.Counts.IdentityConflicts != 1 || !result.HasIssue(IssueIdentityConflict) ||
+					result.Records()[0].Platform.AuthorReplyObserved.Known() {
+					t.Fatalf("numeric-to-node conflict failed to invalidate every overlapping identity version: records=%#v counts=%#v issues=%#v",
+						result.Records(), result.Counts, result.Issues())
+				}
+			})
+		}
+	}
+}
+
+func TestNumericIdentityConflictPreservesIndependentSameThreadReply(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, threads := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{
+		restRoot("10", "opaque:root", "root-author", 10),
+		restReply("11", "opaque:comment-c", "10", "other-author", 11),
+		restReply("", "opaque:reply-b", "10", "review-author", 12),
+	}
+	// The overlapping exact identity is conflicted through its known numeric
+	// corroboration, while the unrelated GraphQL reply remains independently valid.
+	rest.items[2].RESTID = domain.MissingObservation[string]()
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	knownNumeric := graphqlReply("thread:1", "opaque:reply-b", "opaque:root", "review-author", 12)
+	missingNumeric := knownNumeric
+	missingNumeric.DatabaseID = domain.MissingObservation[string]()
+	threads.comments = []ports.ReviewThreadCommentObservation{
+		graphqlRoot("thread:1", "opaque:root", "root-author", 10),
+		knownNumeric,
+		missingNumeric,
+		graphqlReply("thread:1", "opaque:reply-independent", "opaque:root", "review-author", 13),
+	}
+	threads.comments[3].DatabaseID = domain.KnownObservation("12")
+	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Counts.IdentityConflicts != 1 || !result.HasIssue(IssueIdentityConflict) {
+		t.Fatalf("conflict accounting changed or independent thread evidence was lost: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+	if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+		t.Fatalf("the unaffected reply in the conflicted thread did not retain its positive proof: value=%v known=%v issues=%#v",
+			value, known, result.Issues())
+	}
+}
+
+func TestConflictedIntermediateIdentityBlocksDescendantReplyProof(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, threads := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{
+		restRoot("10", "opaque:root", "root-author", 10),
+		restReply("11", "opaque:comment-c", "10", "other-author", 11),
+		restReply("", "opaque:reply-b", "10", "review-author", 12),
+	}
+	rest.items[2].RESTID = domain.MissingObservation[string]()
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	knownNumeric := graphqlReply("thread:1", "opaque:reply-b", "opaque:root", "review-author", 12)
+	missingNumeric := knownNumeric
+	missingNumeric.DatabaseID = domain.MissingObservation[string]()
+	threads.comments = []ports.ReviewThreadCommentObservation{
+		graphqlRoot("thread:1", "opaque:root", "root-author", 10),
+		knownNumeric,
+		missingNumeric,
+		graphqlReply("thread:1", "opaque:reply-child", "opaque:reply-b", "review-author", 13),
+	}
+	threads.comments[3].DatabaseID = domain.KnownObservation("12")
+	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Counts.IdentityConflicts != 1 || !result.HasIssue(IssueIdentityConflict) ||
+		result.Records()[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("descendant reply bypassed a conflicted intermediate identity: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+}
+
+func TestOverlappingNumericConflictsPropagateOncePerExactIdentityGroup(t *testing.T) {
+	const groupSize = 128
+	entriesREST := make([]restEntry, groupSize)
+	entriesGraph := make([]graphEntry, groupSize)
+	restByID, restByNode := make(map[string][]int, groupSize), make(map[string][]int, groupSize)
+	graphByNode, graphByDatabase := map[string][]int{"opaque:shared-graph": make([]int, 0, groupSize)},
+		make(map[string][]int, groupSize)
+	for index := 0; index < groupSize; index++ {
+		numericID := strconv.Itoa(index + 1)
+		restNodeID := "opaque:rest-" + numericID
+		entriesREST[index] = restEntry{index: index, restID: numericID, nodeID: restNodeID,
+			validRESTID: true, validNodeID: true, relation: ports.ReviewCommentRelationRoot,
+			restIDObservation: domain.KnownObservation(numericID)}
+		entriesGraph[index] = graphEntry{index: index, threadIndex: 0, threadID: "thread:1",
+			nodeID: "opaque:shared-graph", databaseID: numericID, nodeValid: true,
+			threadValid: true, databaseValid: true, parentObservation: domain.UnknownObservation[string]()}
+		restByID[numericID] = []int{index}
+		restByNode[restNodeID] = []int{index}
+		graphByNode["opaque:shared-graph"] = append(graphByNode["opaque:shared-graph"], index)
+		graphByDatabase[numericID] = []int{index}
+	}
+	result := Result{Status: OutcomeComplete}
+	ctx := &cancelAfterErrChecks{cancelAt: 1 << 30}
+	if !detectCrossSourceIdentityConflicts(ctx, &result, entriesREST, restByID, restByNode,
+		entriesGraph, graphByNode, graphByDatabase, map[string]*graphThreadGroup{"thread:1": {id: "thread:1"}}) {
+		t.Fatal("identity conflict propagation did not complete")
+	}
+	if ctx.checks > 48*groupSize {
+		t.Fatalf("overlapping duplicate-heavy groups repeated exact-node fanout: context checkpoints=%d group size=%d",
+			ctx.checks, groupSize)
+	}
+	for index, entry := range entriesGraph {
+		if !entry.identityConflict || !entry.identityBad {
+			t.Fatalf("conflict %d was not propagated to its exact identity group: %#v", index, entry)
+		}
+	}
+	if result.Counts.IdentityConflicts != groupSize {
+		t.Fatalf("overlapping numeric conflict units were counted more or less than once: got=%d want=%d",
+			result.Counts.IdentityConflicts, groupSize)
+	}
+}
+
+func TestCancellationDuringNumericIdentityPropagationStopsBoundedly(t *testing.T) {
+	const groupSize = 32
+	restEntries := make([]restEntry, groupSize)
+	graphEntries := make([]graphEntry, groupSize)
+	indices := make([]int, groupSize)
+	for index := 0; index < groupSize; index++ {
+		indices[index] = index
+		restEntries[index] = restEntry{index: index, nodeID: "opaque:shared", validNodeID: true}
+		graphEntries[index] = graphEntry{index: index, threadID: "thread:1", nodeID: "opaque:shared", nodeValid: true}
+	}
+	ctx := &cancelAfterErrChecks{cancelAt: 12}
+	complete := propagateNumericIdentityConflicts(ctx, restEntries,
+		map[string][]int{"opaque:shared": indices}, graphEntries,
+		map[string][]int{"opaque:shared": indices},
+		map[string]*graphThreadGroup{"thread:1": {id: "thread:1"}}, map[string]struct{}{"opaque:shared": {}})
+	if complete || ctx.checks != ctx.cancelAt {
+		t.Fatalf("identity propagation did not stop at cancellation: complete=%v checkpoints=%d", complete, ctx.checks)
+	}
+}
+
 type cancelAfterErrChecks struct {
 	checks   int
 	cancelAt int

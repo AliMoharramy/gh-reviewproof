@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"sort"
 	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
@@ -436,6 +437,15 @@ type crossSourceCommentFacts struct {
 	observationConflict  bool
 }
 
+func sortedIdentityGroupKeys(groups map[string][]int) []string {
+	keys := make([]string, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 // detectCrossSourceIdentityConflicts compares accumulated facts for every exact
 // comment-node group. It never chooses a representative, so an unavailable
 // first row cannot conceal later known evidence and excluded rows still
@@ -450,10 +460,12 @@ func detectCrossSourceIdentityConflicts(ctx context.Context, result *Result, res
 	if !ok {
 		return false
 	}
-	for nodeID, restIndices := range restByNode {
+	conflictedNodeIDs := make(map[string]struct{})
+	for _, nodeID := range sortedIdentityGroupKeys(restByNode) {
 		if ctx.Err() != nil {
 			return false
 		}
+		restIndices := restByNode[nodeID]
 		graphIndices := graphByNode[nodeID]
 		if len(graphIndices) == 0 {
 			continue
@@ -492,10 +504,11 @@ func detectCrossSourceIdentityConflicts(ctx context.Context, result *Result, res
 	// Numeric IDs are only corroboration. When both providers report the same
 	// numeric ID for different exact node IDs, preserve the contradiction on both
 	// affected groups without treating the numeric value as a join key.
-	for numericID, restIndices := range restByID {
+	for _, numericID := range sortedIdentityGroupKeys(restByID) {
 		if ctx.Err() != nil {
 			return false
 		}
+		restIndices := restByID[numericID]
 		graphIndices := graphByDatabase[numericID]
 		if len(graphIndices) == 0 {
 			continue
@@ -512,6 +525,70 @@ func detectCrossSourceIdentityConflicts(ctx context.Context, result *Result, res
 		if !markCrossSourceGroupConflict(ctx, result, restEntries, restIndices, graphEntries, graphIndices, groups,
 			identityConflict, false, false) {
 			return false
+		}
+		if identityConflict {
+			for _, index := range restIndices {
+				if ctx.Err() != nil {
+					return false
+				}
+				if index >= 0 && index < len(restEntries) && restEntries[index].validNodeID {
+					conflictedNodeIDs[restEntries[index].nodeID] = struct{}{}
+				}
+			}
+			for _, index := range graphIndices {
+				if ctx.Err() != nil {
+					return false
+				}
+				if index >= 0 && index < len(graphEntries) && graphEntries[index].nodeValid {
+					conflictedNodeIDs[graphEntries[index].nodeID] = struct{}{}
+				}
+			}
+		}
+	}
+	return propagateNumericIdentityConflicts(ctx, restEntries, restByNode, graphEntries,
+		graphByNode, groups, conflictedNodeIDs)
+}
+
+// propagateNumericIdentityConflicts spreads proven numeric corroboration
+// contradictions to every observation in the involved exact-node groups.
+// Collecting identities first keeps overlapping groups to one bounded fanout
+// pass; missing numeric values inherit a contradiction only after known values
+// established it.
+func propagateNumericIdentityConflicts(ctx context.Context, restEntries []restEntry,
+	restByNode map[string][]int, graphEntries []graphEntry, graphByNode map[string][]int,
+	groups map[string]*graphThreadGroup, nodeIDs map[string]struct{}) bool {
+	orderedNodeIDs := make([]string, 0, len(nodeIDs))
+	for nodeID := range nodeIDs {
+		if ctx.Err() != nil {
+			return false
+		}
+		orderedNodeIDs = append(orderedNodeIDs, nodeID)
+	}
+	sort.Strings(orderedNodeIDs)
+	for _, nodeID := range orderedNodeIDs {
+		if ctx.Err() != nil {
+			return false
+		}
+		for _, index := range restByNode[nodeID] {
+			if ctx.Err() != nil {
+				return false
+			}
+			if index >= 0 && index < len(restEntries) {
+				entry := &restEntries[index]
+				entry.identityBad, entry.identityConflict, entry.identityCollisionCounted = true, true, true
+			}
+		}
+		for _, index := range graphByNode[nodeID] {
+			if ctx.Err() != nil {
+				return false
+			}
+			if index >= 0 && index < len(graphEntries) {
+				entry := &graphEntries[index]
+				entry.identityBad, entry.identityConflict, entry.identityCollisionCounted = true, true, true
+				if group := groups[entry.threadID]; group != nil {
+					group.identityConflict = true
+				}
+			}
 		}
 	}
 	return ctx.Err() == nil
