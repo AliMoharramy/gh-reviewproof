@@ -179,10 +179,11 @@ func (ComparisonFileObservation) Format(state fmt.State, _ rune) {
 // includes a 301st sentinel when the upstream list exceeds the retention cap.
 // Retained counts stored nonduplicate row observations (including partial
 // observations); invalid counts malformed rows or required metadata; duplicates
-// count exact same-path repeats omitted from storage; conflicted counts
-// examined rows with contradictory field or same-path metadata, each row at
-// most once. Rows beyond the sentinel are not examined or included in any
-// count.
+// count exact same-path repeats omitted from storage; conflicted counts examined
+// rows with contradictory fields or membership in a contradictory same-path
+// group, each row at most once. A later group contradiction includes earlier
+// compatible and duplicate rows in that group. Rows beyond the sentinel are not
+// examined or included in any count.
 type ComparisonFileCounts struct {
 	Examined   int64
 	Retained   int64

@@ -35,14 +35,38 @@ func comparisonSourceForTest(t *testing.T, budget *InvocationBudget, roundTrip t
 
 func comparisonAPIResponse(files string) []byte {
 	return []byte(fmt.Sprintf(
-		`{"base":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"ahead","ahead_by":1,"behind_by":0,"files":%s}`,
+		`{"base_commit":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"ahead","ahead_by":1,"behind_by":0,"files":%s}`,
 		testOwnerSHA, testOwnerSHA, files))
 }
 
 func comparisonAPIResponseWithStatus(base, mergeBase, status string, aheadBy, behindBy int64, files string) []byte {
 	return []byte(fmt.Sprintf(
-		`{"base":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"%s","ahead_by":%d,"behind_by":%d,"files":%s}`,
+		`{"base_commit":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"%s","ahead_by":%d,"behind_by":%d,"files":%s}`,
 		base, mergeBase, status, aheadBy, behindBy, files))
+}
+
+func TestComparisonUsesGitHubBaseCommitWireField(t *testing.T) {
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	body := fmt.Sprintf(
+		`{"url":"https://api.github.com/repos/Owner/Repo_Name/compare/%s...%s","html_url":"https://github.com/Owner/Repo_Name/compare/%s...%s","permalink_url":"https://github.com/Owner/Repo_Name/commit/%s","diff_url":"https://github.com/Owner/Repo_Name/compare/%s...%s.diff","patch_url":"https://github.com/Owner/Repo_Name/compare/%s...%s.patch","base_commit":{"sha":"%s","url":"https://api.github.com/repos/Owner/Repo_Name/commits/%s","node_id":"synthetic-base-node","commit":{"message":"synthetic base metadata"}},"merge_base_commit":{"sha":"%s","url":"https://api.github.com/repos/Owner/Repo_Name/commits/%s"},"status":"ahead","ahead_by":1,"behind_by":0,"total_commits":1,"commits":[{"sha":"%s","commit":{"message":"synthetic head metadata"}}],"files":[],"synthetic_future_metadata":{"value":"ignored"}}`,
+		testOwnerSHA, testHeadSHA, testOwnerSHA, testHeadSHA, testHeadSHA,
+		testOwnerSHA, testHeadSHA, testOwnerSHA, testHeadSHA,
+		testOwnerSHA, testOwnerSHA, testOwnerSHA, testOwnerSHA, testHeadSHA)
+	source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, []byte(body)), nil
+	})
+	view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+	if err != nil {
+		t.Fatalf("Compare() error = %v, want a verified result for the GitHub base_commit field", err)
+	}
+	if got := view.ReturnedBase(); !got.Known() || got.Value != original {
+		t.Fatalf("returned base = %#v, want %s", got, original)
+	}
+	if got := view.Relationship(); got != ports.VerifiedRelationshipAncestor {
+		t.Fatalf("relationship = %v, want verified ancestor", got)
+	}
+	view.Release()
 }
 
 func comparisonFileJSON(filename, status string, additions, deletions, changes int64) []byte {
@@ -232,7 +256,7 @@ func TestComparisonMissingNullAndMalformedFileListsStayDistinct(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			body := fmt.Sprintf(`{"base":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"ahead","ahead_by":1,"behind_by":0%s}`,
+			body := fmt.Sprintf(`{"base_commit":{"sha":"%s"},"merge_base_commit":{"sha":"%s"},"status":"ahead","ahead_by":1,"behind_by":0%s}`,
 				testOwnerSHA, testOwnerSHA, test.files)
 			source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
 				return successResponse(request, []byte(body)), nil
@@ -288,7 +312,7 @@ func TestComparisonDeduplicatesExactRowsAndMarksContradictions(t *testing.T) {
 		t.Fatal("contradictory rows did not produce a typed limitation")
 	}
 	counts := view.Counts()
-	if counts.Examined != 3 || counts.Retained != 2 || counts.Duplicates != 1 || counts.Conflicted != 2 || view.FileCount() != 2 {
+	if counts.Examined != 3 || counts.Retained != 2 || counts.Duplicates != 1 || counts.Conflicted != 3 || view.FileCount() != 2 {
 		t.Fatalf("counts = %+v; rows = %d", counts, view.FileCount())
 	}
 	for index := 0; index < view.FileCount(); index++ {
@@ -298,6 +322,262 @@ func TestComparisonDeduplicatesExactRowsAndMarksContradictions(t *testing.T) {
 		}
 	}
 	view.Release()
+}
+
+func TestComparisonSamePathConflictPropagatesAcrossObservationPermutations(t *testing.T) {
+	rows := []string{
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch A"}`,
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1}`,
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch B"}`,
+	}
+	permutations := [][]int{
+		{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+	}
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	for permutationIndex, permutation := range permutations {
+		t.Run(fmt.Sprint(permutationIndex+1), func(t *testing.T) {
+			ordered := make([]string, 0, len(rows))
+			for _, index := range permutation {
+				ordered = append(ordered, rows[index])
+			}
+			source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				return successResponse(request, comparisonAPIResponse("["+strings.Join(ordered, ",")+"]")), nil
+			})
+			view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+			if comparisonError, ok := ports.ComparisonErrorOf(err); !ok || comparisonError.Kind() != ports.ComparisonFailureInvalidResponse {
+				t.Fatalf("Compare() error = %v, want same-path conflict", err)
+			}
+			if got, want := view.Counts(), (ports.ComparisonFileCounts{Examined: 3, Retained: 3, Conflicted: 3}); got != want {
+				t.Fatalf("counts = %+v, want %+v", got, want)
+			}
+			missingPatchSeen := false
+			knownPatches := make(map[string]bool, 2)
+			for index := 0; index < view.FileCount(); index++ {
+				file, _ := view.FileAt(index)
+				if !file.Conflicted {
+					t.Fatalf("same-path row %d was not included in the conflicted group: %#v", index, file)
+				}
+				if file.Patch.State == domain.ObservationMissing {
+					missingPatchSeen = true
+				}
+				if file.Patch.Known() {
+					knownPatches[file.Patch.Value] = true
+				}
+			}
+			if !missingPatchSeen {
+				t.Fatal("missing optional patch state was not preserved")
+			}
+			if !knownPatches["patch A"] || !knownPatches["patch B"] {
+				t.Fatalf("conflict propagation erased valid patch facts: %v", knownPatches)
+			}
+			view.Release()
+		})
+	}
+}
+
+func TestComparisonSamePathContradictionsCoverAllKnownMetadata(t *testing.T) {
+	tests := []struct {
+		name  string
+		first string
+		other string
+	}{
+		{
+			name:  "status",
+			first: `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1}`,
+			other: `{"filename":"same.go","status":"added","additions":1,"deletions":0,"changes":1}`,
+		},
+		{
+			name:  "numeric metadata",
+			first: `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1}`,
+			other: `{"filename":"same.go","status":"modified","additions":2,"deletions":0,"changes":2}`,
+		},
+		{
+			name:  "blob SHA",
+			first: `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1,"sha":"` + testHeadSHA + `"}`,
+			other: `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1,"sha":"` + testOwnerSHA + `"}`,
+		},
+		{
+			name:  "previous filename",
+			first: `{"filename":"same.go","previous_filename":"old-a.go","status":"renamed","additions":0,"deletions":0,"changes":0}`,
+			other: `{"filename":"same.go","previous_filename":"old-b.go","status":"renamed","additions":0,"deletions":0,"changes":0}`,
+		},
+	}
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				return successResponse(request, comparisonAPIResponse("["+test.first+","+test.other+"]")), nil
+			})
+			view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+			if comparisonError, ok := ports.ComparisonErrorOf(err); !ok || comparisonError.Kind() != ports.ComparisonFailureInvalidResponse {
+				t.Fatalf("Compare() error = %v, want same-path conflict", err)
+			}
+			if got, want := view.Counts().Conflicted, int64(2); got != want {
+				t.Fatalf("conflicted count = %d, want %d", got, want)
+			}
+			for index := 0; index < view.FileCount(); index++ {
+				file, _ := view.FileAt(index)
+				if !file.Conflicted {
+					t.Fatalf("contradictory metadata row %d was not marked: %#v", index, file)
+				}
+			}
+			view.Release()
+		})
+	}
+}
+
+func TestComparisonUnavailableOptionalMetadataDoesNotCreateConflict(t *testing.T) {
+	limitedPatch := strings.Repeat("x", (2<<20)+1)
+	rows := []map[string]any{
+		{"filename": "same.go", "status": "modified", "additions": 1, "deletions": 0, "changes": 1, "patch": "observed patch"},
+		{"filename": "same.go", "status": "modified", "additions": 1, "deletions": 0, "changes": 1, "patch": nil},
+		{"filename": "same.go", "status": "modified", "additions": 1, "deletions": 0, "changes": 1, "patch": limitedPatch},
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, comparisonAPIResponse(string(encoded))), nil
+	})
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+	if comparisonError, ok := ports.ComparisonErrorOf(err); !ok || comparisonError.Kind() != ports.ComparisonFailureResourceLimit {
+		t.Fatalf("Compare() error = %v, want the independent patch resource limit", err)
+	}
+	if got, want := view.Counts(), (ports.ComparisonFileCounts{Examined: 3, Retained: 3}); got != want {
+		t.Fatalf("optional absence became a conflict: counts=%+v want=%+v", got, want)
+	}
+	for index, wantState := range []domain.ObservationState{domain.ObservationValid, domain.ObservationNull, domain.ObservationLimited} {
+		file, _ := view.FileAt(index)
+		if file.Conflicted || file.Patch.State != wantState {
+			t.Fatalf("optional patch row %d = %#v, want unconflicted patch state %v", index, file, wantState)
+		}
+	}
+	view.Release()
+}
+
+func TestComparisonSamePathConflictLeavesUnrelatedGroupValid(t *testing.T) {
+	files := `[{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch A"},` +
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1},` +
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch B"},` +
+		`{"filename":"other.go","status":"modified","additions":1,"deletions":0,"changes":1}]`
+	source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, comparisonAPIResponse(files)), nil
+	})
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+	if err == nil {
+		t.Fatal("same-path contradiction was not reported")
+	}
+	if got, want := view.Counts().Conflicted, int64(3); got != want {
+		t.Fatalf("conflicted count = %d, want %d", got, want)
+	}
+	for index := 0; index < view.FileCount(); index++ {
+		file, _ := view.FileAt(index)
+		if !file.Filename.Known() {
+			t.Fatalf("file %d has no filename: %#v", index, file)
+		}
+		if file.Filename.Value.String() == "other.go" && file.Conflicted {
+			t.Fatalf("unrelated path inherited a conflict: %#v", file)
+		}
+		if file.Filename.Value.String() == "other.go" && !file.Status.Known() {
+			t.Fatalf("unrelated valid file metadata was lost: %#v", file)
+		}
+		if file.Filename.Value.String() == "main.go" && !file.Conflicted {
+			t.Fatalf("same-path row did not inherit conflict: %#v", file)
+		}
+	}
+	view.Release()
+}
+
+func TestComparisonDuplicateConflictAccountingIsOrderIndependent(t *testing.T) {
+	first := `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch A"}`
+	contradictory := `{"filename":"same.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch B"}`
+	permutations := [][]string{{first, first, contradictory}, {first, contradictory, first}, {contradictory, first, first}}
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	for permutationIndex, rows := range permutations {
+		t.Run(fmt.Sprint(permutationIndex+1), func(t *testing.T) {
+			source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				return successResponse(request, comparisonAPIResponse("["+strings.Join(rows, ",")+"]")), nil
+			})
+			view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+			if err == nil {
+				t.Fatal("contradictory duplicate group was not reported")
+			}
+			if got, want := view.Counts(), (ports.ComparisonFileCounts{Examined: 3, Retained: 2, Duplicates: 1, Conflicted: 3}); got != want {
+				t.Fatalf("counts = %+v, want %+v", got, want)
+			}
+			for index := 0; index < view.FileCount(); index++ {
+				file, _ := view.FileAt(index)
+				if !file.Conflicted {
+					t.Fatalf("retained duplicate-group row %d is not conflicted: %#v", index, file)
+				}
+			}
+			var conflictIssueCount int64
+			for _, issue := range view.Issues() {
+				if issue.Code == ports.ComparisonIssueConflictedFileEntry {
+					conflictIssueCount = issue.Count
+				}
+			}
+			if conflictIssueCount != 3 {
+				t.Fatalf("same-path conflict issue count = %d, want one per examined row", conflictIssueCount)
+			}
+			view.Release()
+		})
+	}
+}
+
+func TestComparisonThreeHundredFirstSentinelPropagatesGroupConflict(t *testing.T) {
+	var files strings.Builder
+	files.WriteByte('[')
+	rows := []string{
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch A"}`,
+		`{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1}`,
+	}
+	for index := 0; index < 298; index++ {
+		rows = append(rows, string(comparisonFileJSON(fmt.Sprintf("other/%03d.go", index), "modified", 1, 0, 1)))
+	}
+	rows = append(rows, `{"filename":"main.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"patch B"}`)
+	files.WriteString(strings.Join(rows, ","))
+	files.WriteByte(']')
+	budget := testBudget(t)
+	source := comparisonSourceForTest(t, budget, func(request *http.Request) (*http.Response, error) {
+		return successResponse(request, comparisonAPIResponse(files.String())), nil
+	})
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	head, _ := domain.ParseSHA(testHeadSHA)
+	view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+	if comparisonError, ok := ports.ComparisonErrorOf(err); !ok || comparisonError.Kind() != ports.ComparisonFailureResourceLimit {
+		t.Fatalf("Compare() error = %v, want sentinel resource limit", err)
+	}
+	if got, want := view.Counts(), (ports.ComparisonFileCounts{Examined: 301, Retained: 300, Conflicted: 3}); got != want {
+		t.Fatalf("sentinel counts = %+v, want %+v", got, want)
+	}
+	if view.FileCount() != 300 || view.FileListObservation().State != domain.ObservationLimited {
+		t.Fatalf("sentinel changed retained size/state: count=%d state=%v", view.FileCount(), view.FileListObservation().State)
+	}
+	for index := 0; index < 2; index++ {
+		file, _ := view.FileAt(index)
+		if !file.Conflicted {
+			t.Fatalf("sentinel contradiction did not reach retained row %d: %#v", index, file)
+		}
+	}
+	for index := 2; index < view.FileCount(); index++ {
+		file, _ := view.FileAt(index)
+		if file.Conflicted {
+			t.Fatalf("sentinel conflict escaped its path group at row %d: %#v", index, file)
+		}
+	}
+	view.Release()
+	if got := budget.RetainedPayloads().Used(); got != 0 {
+		t.Fatalf("sentinel view release left %d budget bytes", got)
+	}
 }
 
 func TestComparisonRequiredCountsAndReturnedSHAsFailClosed(t *testing.T) {
@@ -319,15 +599,27 @@ func TestComparisonRequiredCountsAndReturnedSHAsFailClosed(t *testing.T) {
 		{name: "duplicate behind_by", field: "behind_by", mutate: func(body string) string {
 			return strings.Replace(body, `"behind_by":0`, `"behind_by":0,"behind_by":0`, 1)
 		}, state: domain.ObservationConflicted, want: ports.VerifiedRelationshipUnknown},
-		{name: "base mismatch", field: "base", mutate: func(body string) string {
-			return strings.Replace(body, `"sha":"`+testOwnerSHA+`"`, `"sha":"`+testHeadSHA+`"`, 1)
+		{name: "missing base_commit with legacy alias ignored", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base":{"sha":"`+testOwnerSHA+`"}`, 1)
+		}, state: domain.ObservationMissing, want: ports.VerifiedRelationshipUnknown},
+		{name: "null base_commit", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base_commit":null`, 1)
+		}, state: domain.ObservationNull, want: ports.VerifiedRelationshipUnknown},
+		{name: "invalid base_commit SHA", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base_commit":{"sha":"0123456"}`, 1)
+		}, state: domain.ObservationInvalid, want: ports.VerifiedRelationshipUnknown},
+		{name: "mismatched base_commit SHA", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base_commit":{"sha":"`+testHeadSHA+`"}`, 1)
 		}, state: domain.ObservationValid, want: ports.VerifiedRelationshipUnknown},
 		{name: "merge base mismatch", field: "merge_base", mutate: func(body string) string {
 			return strings.Replace(body, `"merge_base_commit":{"sha":"`+testOwnerSHA+`"}`, `"merge_base_commit":{"sha":"`+testHeadSHA+`"}`, 1)
 		}, state: domain.ObservationValid, want: ports.VerifiedRelationshipUnknown},
-		{name: "abbreviated base SHA", field: "base", mutate: func(body string) string {
-			return strings.Replace(body, `"sha":"`+testOwnerSHA+`"`, `"sha":"0123456"`, 1)
-		}, state: domain.ObservationInvalid, want: ports.VerifiedRelationshipUnknown},
+		{name: "duplicate base_commit fields", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base_commit":{"sha":"`+testOwnerSHA+`"},"base_commit":{"sha":"`+testOwnerSHA+`"}`, 1)
+		}, state: domain.ObservationConflicted, want: ports.VerifiedRelationshipUnknown},
+		{name: "duplicate nested base_commit sha fields", field: "base_commit", mutate: func(body string) string {
+			return strings.Replace(body, `"base_commit":{"sha":"`+testOwnerSHA+`"}`, `"base_commit":{"sha":"`+testOwnerSHA+`","sha":"`+testHeadSHA+`"}`, 1)
+		}, state: domain.ObservationConflicted, want: ports.VerifiedRelationshipUnknown},
 		{name: "duplicate status", field: "status", mutate: func(body string) string {
 			return strings.Replace(body, `"status":"ahead"`, `"status":"ahead","status":"ahead"`, 1)
 		}, state: domain.ObservationConflicted, want: ports.VerifiedRelationshipUnknown},
@@ -342,7 +634,13 @@ func TestComparisonRequiredCountsAndReturnedSHAsFailClosed(t *testing.T) {
 			})
 			original, _ := domain.ParseSHA(testOwnerSHA)
 			head, _ := domain.ParseSHA(testHeadSHA)
-			view, _ := source.Compare(context.Background(), comparisonRepository(t), original, head)
+			view, err := source.Compare(context.Background(), comparisonRepository(t), original, head)
+			if test.field == "base_commit" {
+				comparisonError, ok := ports.ComparisonErrorOf(err)
+				if !ok || comparisonError.Kind() != ports.ComparisonFailureInvalidResponse {
+					t.Fatalf("Compare() error = %v, want invalid response for base_commit case %q", err, test.name)
+				}
+			}
 			if got := view.Relationship(); got != test.want {
 				t.Fatalf("relationship = %v, want %v", got, test.want)
 			}
@@ -352,7 +650,7 @@ func TestComparisonRequiredCountsAndReturnedSHAsFailClosed(t *testing.T) {
 				gotState = view.AheadBy().State
 			case "behind_by":
 				gotState = view.BehindBy().State
-			case "base":
+			case "base_commit":
 				gotState = view.ReturnedBase().State
 			case "merge_base":
 				gotState = view.MergeBase().State
@@ -600,7 +898,7 @@ func TestComparisonPatchLimitIsPerPatchAndSharedBudgetCoversCombinedPayload(t *t
 }
 
 func TestComparisonDuplicateRequiredFieldsAndAbsentPathsNeverCreateDeletionFacts(t *testing.T) {
-	body := `{"base":{"sha":"` + testOwnerSHA + `","sha":"` + testHeadSHA + `"},` +
+	body := `{"base_commit":{"sha":"` + testOwnerSHA + `","sha":"` + testHeadSHA + `"},` +
 		`"merge_base_commit":{"sha":"` + testOwnerSHA + `"},"status":"ahead","ahead_by":1,"behind_by":0,"files":[]}`
 	source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
 		return successResponse(request, []byte(body)), nil
@@ -674,6 +972,27 @@ func TestComparisonErrorsAreTypedSanitizedAndNeverConfirm404Absence(t *testing.T
 			}
 		})
 	}
+}
+
+func TestComparisonEqualFullSHAsRemainIdenticalAfterAcquisitionFailure(t *testing.T) {
+	original, _ := domain.ParseSHA(testOwnerSHA)
+	source := comparisonSourceForTest(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("hidden comparison")),
+			Request:    request,
+		}, nil
+	})
+	view, err := source.Compare(context.Background(), comparisonRepository(t), original, original)
+	comparisonError, ok := ports.ComparisonErrorOf(err)
+	if !ok || comparisonError.Kind() != ports.ComparisonFailureNotFoundOrHidden {
+		t.Fatalf("Compare() error = %v, want sanitized not-found-or-hidden", err)
+	}
+	if got := view.Relationship(); got != ports.VerifiedRelationshipIdentical {
+		t.Fatalf("equal requested SHAs lost their identity proof after acquisition failure: %v", got)
+	}
+	view.Release()
 }
 
 func TestComparisonRejectsInvalidInputsWithoutRequestAndIgnoresPaginationLinks(t *testing.T) {

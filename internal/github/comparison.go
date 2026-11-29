@@ -28,7 +28,7 @@ const (
 
 var (
 	comparisonResponseFields = map[string]struct{}{
-		"base": {}, "merge_base_commit": {}, "status": {}, "ahead_by": {}, "behind_by": {}, "files": {},
+		"base_commit": {}, "merge_base_commit": {}, "status": {}, "ahead_by": {}, "behind_by": {}, "files": {},
 	}
 	comparisonSHAFields  = map[string]struct{}{"sha": {}}
 	comparisonFileFields = map[string]struct{}{
@@ -169,7 +169,7 @@ func (adapter *ComparisonAdapter) decodeComparisonResponse(
 		return view, ports.NewComparisonError(ports.ComparisonFailureInvalidResponse)
 	}
 
-	view.base = parseComparisonSHAObject(fields["base"])
+	view.base = parseComparisonSHAObject(fields["base_commit"])
 	view.mergeBase = parseComparisonSHAObject(fields["merge_base_commit"])
 	view.status = parseComparisonStatus(fields["status"])
 	view.aheadBy = parseComparisonCount(fields["ahead_by"])
@@ -207,6 +207,64 @@ type comparisonJSONField struct {
 	raw        json.RawMessage
 	seen       bool
 	conflicted bool
+}
+
+type comparisonFileGroup struct {
+	indices                 []int
+	exactMetadata           map[ports.ComparisonFileObservation]struct{}
+	duplicateRows           int64
+	duplicateConflictedRows int64
+	conflicted              bool
+	known                   comparisonFileKnownFacts
+}
+
+type comparisonFileKnownFacts struct {
+	previousFilename domain.Observation[domain.RepoPath]
+	status           domain.Observation[ports.ComparisonFileStatus]
+	additions        domain.Observation[int64]
+	deletions        domain.Observation[int64]
+	changes          domain.Observation[int64]
+	patch            domain.Observation[string]
+	blobSHA          domain.Observation[domain.SHA]
+}
+
+func (facts *comparisonFileKnownFacts) contradicts(file ports.ComparisonFileObservation) bool {
+	return comparisonKnownValuesDiffer(facts.previousFilename, file.PreviousFilename) ||
+		comparisonKnownValuesDiffer(facts.status, file.Status) ||
+		comparisonKnownValuesDiffer(facts.additions, file.Additions) ||
+		comparisonKnownValuesDiffer(facts.deletions, file.Deletions) ||
+		comparisonKnownValuesDiffer(facts.changes, file.Changes) ||
+		comparisonKnownValuesDiffer(facts.patch, file.Patch) ||
+		comparisonKnownValuesDiffer(facts.blobSHA, file.BlobSHA)
+}
+
+func (facts *comparisonFileKnownFacts) remember(file ports.ComparisonFileObservation) {
+	if !facts.previousFilename.Known() && file.PreviousFilename.Known() {
+		facts.previousFilename = file.PreviousFilename
+	}
+	if !facts.status.Known() && file.Status.Known() {
+		facts.status = file.Status
+	}
+	if !facts.additions.Known() && file.Additions.Known() {
+		facts.additions = file.Additions
+	}
+	if !facts.deletions.Known() && file.Deletions.Known() {
+		facts.deletions = file.Deletions
+	}
+	if !facts.changes.Known() && file.Changes.Known() {
+		facts.changes = file.Changes
+	}
+	if !facts.patch.Known() && file.Patch.Known() {
+		facts.patch = file.Patch
+	}
+	if !facts.blobSHA.Known() && file.BlobSHA.Known() {
+		facts.blobSHA = file.BlobSHA
+	}
+}
+
+func comparisonFileMetadataKey(file ports.ComparisonFileObservation) ports.ComparisonFileObservation {
+	file.Conflicted = false
+	return file
 }
 
 // decodeComparisonObject retains only selected field slices. Each RawMessage
@@ -377,7 +435,7 @@ func parseComparisonString(field comparisonJSONField) domain.Observation[string]
 }
 
 func (view *githubComparisonView) recordResponseFieldIssues(fields map[string]comparisonJSONField) {
-	for _, key := range []string{"base", "merge_base_commit", "status", "ahead_by", "behind_by"} {
+	for _, key := range []string{"base_commit", "merge_base_commit", "status", "ahead_by", "behind_by"} {
 		if fields[key].conflicted {
 			view.addIssue(ports.ComparisonIssueConflictedResponseField, 1)
 			view.setFailure(ports.ComparisonFailureInvalidResponse)
@@ -485,7 +543,7 @@ func (view *githubComparisonView) parseFiles(ctx context.Context, field comparis
 		return ports.ComparisonFailureInvalidResponse
 	}
 	view.files = make([]ports.ComparisonFileObservation, 0, maximumComparisonFiles)
-	byPath := make(map[string][]int, maximumComparisonFiles)
+	groups := make(map[string]*comparisonFileGroup, maximumComparisonFiles)
 	oversized := false
 	for decoder.More() && view.counts.Examined < maximumComparisonFilesExamined {
 		if err := ctx.Err(); err != nil {
@@ -507,10 +565,10 @@ func (view *githubComparisonView) parseFiles(ctx context.Context, field comparis
 			view.counts.Invalid++
 		}
 		if view.counts.Examined <= maximumComparisonFiles {
-			view.retainFile(file, byPath)
+			view.retainFile(file, groups)
 		} else {
 			oversized = true
-			view.recordFileWithoutRetention(file, byPath)
+			view.recordFileWithoutRetention(file, groups)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -724,93 +782,102 @@ func comparisonFileCountsConsistent(additions, deletions, changes domain.Observa
 	return additions.Value+deletions.Value == changes.Value
 }
 
-func (view *githubComparisonView) retainFile(file ports.ComparisonFileObservation, byPath map[string][]int) {
+func (view *githubComparisonView) retainFile(file ports.ComparisonFileObservation, groups map[string]*comparisonFileGroup) {
 	if file.Filename.Known() {
 		path := file.Filename.Value.String()
-		for _, index := range byPath[path] {
-			previous := view.files[index]
-			if sameComparisonFileMetadata(previous, file) {
-				view.counts.Duplicates++
-				view.addIssue(ports.ComparisonIssueDuplicateFileEntry, 1)
-				return
-			}
+		group := groups[path]
+		if group == nil {
+			group = &comparisonFileGroup{exactMetadata: make(map[ports.ComparisonFileObservation]struct{})}
+			groups[path] = group
 		}
-		conflicted := false
-		for _, index := range byPath[path] {
-			if comparisonFilesContradict(view.files[index], file) {
-				view.markFileConflicted(index)
-				conflicted = true
-			}
+		key := comparisonFileMetadataKey(file)
+		if _, duplicate := group.exactMetadata[key]; duplicate {
+			view.recordDuplicateFile(group, &file)
+			return
 		}
-		if conflicted {
-			if !file.Conflicted {
-				view.counts.Conflicted++
-			}
-			file.Conflicted = true
-			view.addIssue(ports.ComparisonIssueConflictedFileEntry, 1)
-			view.setFailure(ports.ComparisonFailureInvalidResponse)
+		if !group.conflicted && group.known.contradicts(file) {
+			view.conflictComparisonFileGroup(group)
+		}
+		if group.conflicted {
+			view.markComparisonFileGroupObservation(&file)
+		} else {
+			group.known.remember(file)
 		}
 		index := len(view.files)
 		view.files = append(view.files, file)
-		byPath[path] = append(byPath[path], index)
+		group.indices = append(group.indices, index)
+		group.exactMetadata[key] = struct{}{}
 	} else {
 		view.files = append(view.files, file)
 	}
 	view.counts.Retained++
 }
 
-func (view *githubComparisonView) recordFileWithoutRetention(file ports.ComparisonFileObservation, byPath map[string][]int) {
+func (view *githubComparisonView) recordFileWithoutRetention(file ports.ComparisonFileObservation, groups map[string]*comparisonFileGroup) {
 	if !file.Filename.Known() {
 		return
 	}
-	path := file.Filename.Value.String()
-	for _, index := range byPath[path] {
-		previous := view.files[index]
-		if sameComparisonFileMetadata(previous, file) {
-			view.counts.Duplicates++
-			view.addIssue(ports.ComparisonIssueDuplicateFileEntry, 1)
-			return
-		}
+	group := groups[file.Filename.Value.String()]
+	if group == nil {
+		return
 	}
-	conflicted := false
-	for _, index := range byPath[path] {
-		if comparisonFilesContradict(view.files[index], file) {
-			view.markFileConflicted(index)
-			conflicted = true
-		}
+	key := comparisonFileMetadataKey(file)
+	if _, duplicate := group.exactMetadata[key]; duplicate {
+		view.recordDuplicateFile(group, &file)
+		return
 	}
-	if conflicted {
-		if !file.Conflicted {
-			view.counts.Conflicted++
-		}
-		view.addIssue(ports.ComparisonIssueConflictedFileEntry, 1)
-		view.setFailure(ports.ComparisonFailureInvalidResponse)
+	if !group.conflicted && group.known.contradicts(file) {
+		view.conflictComparisonFileGroup(group)
+	}
+	if group.conflicted {
+		view.markComparisonFileGroupObservation(&file)
 	}
 }
 
-func (view *githubComparisonView) markFileConflicted(index int) {
-	if index < 0 || index >= len(view.files) || view.files[index].Conflicted {
+func (view *githubComparisonView) recordDuplicateFile(group *comparisonFileGroup, file *ports.ComparisonFileObservation) {
+	view.counts.Duplicates++
+	group.duplicateRows++
+	if file.Conflicted {
+		group.duplicateConflictedRows++
+	}
+	if group.conflicted {
+		view.markComparisonFileGroupObservation(file)
+	}
+	view.addIssue(ports.ComparisonIssueDuplicateFileEntry, 1)
+}
+
+func (view *githubComparisonView) conflictComparisonFileGroup(group *comparisonFileGroup) {
+	if group == nil || group.conflicted {
 		return
 	}
-	view.files[index].Conflicted = true
-	view.counts.Conflicted++
-	view.addIssue(ports.ComparisonIssueConflictedFileEntry, 1)
+	group.conflicted = true
+	for _, index := range group.indices {
+		if index < 0 || index >= len(view.files) {
+			continue
+		}
+		if !view.files[index].Conflicted {
+			view.files[index].Conflicted = true
+			view.counts.Conflicted++
+		}
+	}
+	unconflictedDuplicates := group.duplicateRows - group.duplicateConflictedRows
+	if unconflictedDuplicates > 0 {
+		view.counts.Conflicted += unconflictedDuplicates
+	}
+	view.addIssue(ports.ComparisonIssueConflictedFileEntry, int64(len(group.indices))+group.duplicateRows)
 	view.setFailure(ports.ComparisonFailureInvalidResponse)
 }
 
-func sameComparisonFileMetadata(left, right ports.ComparisonFileObservation) bool {
-	left.Conflicted, right.Conflicted = false, false
-	return left == right
-}
-
-func comparisonFilesContradict(left, right ports.ComparisonFileObservation) bool {
-	return comparisonKnownValuesDiffer(left.PreviousFilename, right.PreviousFilename) ||
-		comparisonKnownValuesDiffer(left.Status, right.Status) ||
-		comparisonKnownValuesDiffer(left.Additions, right.Additions) ||
-		comparisonKnownValuesDiffer(left.Deletions, right.Deletions) ||
-		comparisonKnownValuesDiffer(left.Changes, right.Changes) ||
-		comparisonKnownValuesDiffer(left.Patch, right.Patch) ||
-		comparisonKnownValuesDiffer(left.BlobSHA, right.BlobSHA)
+func (view *githubComparisonView) markComparisonFileGroupObservation(file *ports.ComparisonFileObservation) {
+	if file == nil {
+		return
+	}
+	if !file.Conflicted {
+		file.Conflicted = true
+		view.counts.Conflicted++
+	}
+	view.addIssue(ports.ComparisonIssueConflictedFileEntry, 1)
+	view.setFailure(ports.ComparisonFailureInvalidResponse)
 }
 
 func comparisonKnownValuesDiffer[T comparable](left, right domain.Observation[T]) bool {
