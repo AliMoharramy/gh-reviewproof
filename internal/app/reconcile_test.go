@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -567,7 +568,7 @@ func TestCancellationDuringRecordMaterializationPreservesEarlierRecords(t *testi
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	rest.onRead = func(reads, _ int) {
-		if reads == 3*roots+4 {
+		if reads == 3*roots+8 {
 			cancel()
 		}
 	}
@@ -785,16 +786,19 @@ func TestTypedFatalSourceCannotReturnContentRecords(t *testing.T) {
 }
 
 func TestGraphQLUnavailableReplyIdentityCannotProveAuthorReply(t *testing.T) {
-	states := map[string]domain.Observation[string]{
-		"missing":     domain.MissingObservation[string](),
-		"null":        domain.NullObservation[string](),
-		"invalid":     domain.InvalidObservation[string](),
-		"limited":     domain.LimitedObservation[string](),
-		"error":       domain.ErrorAffectedObservation[string](),
-		"unsupported": domain.UnsupportedObservation[string](),
-		"conflicted":  domain.ConflictedObservation[string](),
+	states := map[string]struct {
+		nodeID           domain.Observation[string]
+		identityConflict bool
+	}{
+		"missing":     {nodeID: domain.MissingObservation[string]()},
+		"null":        {nodeID: domain.NullObservation[string]()},
+		"invalid":     {nodeID: domain.InvalidObservation[string]()},
+		"limited":     {nodeID: domain.LimitedObservation[string]()},
+		"error":       {nodeID: domain.ErrorAffectedObservation[string]()},
+		"unsupported": {nodeID: domain.UnsupportedObservation[string]()},
+		"conflicted":  {nodeID: domain.ConflictedObservation[string](), identityConflict: true},
 	}
-	for name, nodeID := range states {
+	for name, testCase := range states {
 		t.Run(name, func(t *testing.T) {
 			identity := testIdentity(t, true)
 			rest, threads := completeViews(identity)
@@ -802,16 +806,26 @@ func TestGraphQLUnavailableReplyIdentityCannotProveAuthorReply(t *testing.T) {
 			threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
 			threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
 			reply := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11)
-			reply.NodeID = nodeID
+			reply.NodeID = testCase.nodeID
 			threads.comments = []ports.ReviewThreadCommentObservation{
 				graphqlRoot("thread:1", "opaque:root", "root-author", 10), reply,
 			}
 			result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
 			defer result.Release()
 			if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() ||
-				!containsIssueCode(result.Records()[0].Limitations, IssueAuthorReplyUnknown) ||
-				!containsIssueCode(result.Records()[0].Limitations, IssueParentConflict) {
+				!containsIssueCode(result.Records()[0].Limitations, IssueAuthorReplyUnknown) {
 				t.Fatalf("unavailable reply identity produced a definitive author reply: %#v", result.Records())
+			}
+			if testCase.identityConflict {
+				if !containsIssueCode(result.Records()[0].Limitations, IssueIdentityConflict) ||
+					!containsIssueCode(result.Records()[0].Limitations, IssueParentConflict) {
+					t.Fatalf("explicit identity contradiction was not reported as a conflict: %#v", result.Records()[0].Limitations)
+				}
+			} else if result.HasIssue(IssueIdentityConflict) || result.HasIssue(IssueParentConflict) ||
+				!containsIssueCode(result.Records()[0].Limitations, IssueIdentityEvidenceUnknown) ||
+				!containsIssueCode(result.Records()[0].Limitations, IssueParentUnknown) {
+				t.Fatalf("unavailable identity was fabricated as a contradiction: %#v issues=%#v",
+					result.Records()[0].Limitations, result.Issues())
 			}
 		})
 	}
@@ -1304,21 +1318,57 @@ func TestAnchorRawCoordinatesMustAgreeWithNormalizedRange(t *testing.T) {
 	}
 }
 
-func TestInvalidGraphQLPRIdentityCannotAuthorizeSourceFacts(t *testing.T) {
+func TestUnavailableGraphQLPRIdentityCannotAuthorizeSourceFacts(t *testing.T) {
+	states := []struct {
+		name  string
+		value domain.Observation[string]
+	}{
+		{name: "missing", value: domain.MissingObservation[string]()},
+		{name: "null", value: domain.NullObservation[string]()},
+		{name: "unknown", value: domain.UnknownObservation[string]()},
+		{name: "invalid", value: domain.InvalidObservation[string]()},
+		{name: "limited", value: domain.LimitedObservation[string]()},
+		{name: "error affected", value: domain.ErrorAffectedObservation[string]()},
+		{name: "unsupported", value: domain.UnsupportedObservation[string]()},
+		{name: "malformed value", value: domain.KnownObservation("bad\x00id")},
+	}
+	for _, testCase := range states {
+		t.Run(testCase.name, func(t *testing.T) {
+			identity := testIdentity(t, true)
+			_, threads := completeViews(identity)
+			threads.prObservations[0].NodeID = testCase.value
+			threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+			threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+			threads.comments = []ports.ReviewThreadCommentObservation{
+				graphqlRoot("thread:1", "opaque:root", "root-author", 10),
+				graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11),
+			}
+			result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
+			defer result.Release()
+			if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() ||
+				result.Records()[0].Platform.Resolved.Known() || result.HasIssue(IssueGraphQLPRIdentityConflict) ||
+				!result.HasIssue(IssueProvenanceMissing) {
+				t.Fatalf("unavailable GraphQL PR identity was fabricated as a conflict or authorized source facts: %#v issues=%#v",
+					result.Records(), result.Issues())
+			}
+		})
+	}
+}
+
+func TestUnavailableGraphQLPRHeadIsMissingProvenanceNotMismatch(t *testing.T) {
 	identity := testIdentity(t, true)
 	_, threads := completeViews(identity)
-	threads.prObservations[0].NodeID = domain.InvalidObservation[string]()
+	threads.prObservations[0].HeadSHA = domain.MissingObservation[domain.SHA]()
 	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
 	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
-	threads.comments = []ports.ReviewThreadCommentObservation{
-		graphqlRoot("thread:1", "opaque:root", "root-author", 10),
-		graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11),
-	}
+	threads.comments = []ports.ReviewThreadCommentObservation{graphqlRoot("thread:1", "opaque:root", "root-author", 10)}
 	result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
 	defer result.Release()
-	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() ||
-		result.Records()[0].Platform.Resolved.Known() || !result.HasIssue(IssueGraphQLPRIdentityConflict) {
-		t.Fatalf("invalid GraphQL PR identity authorized source facts: %#v", result)
+	if len(result.Records()) != 1 || result.HasIssue(IssueHeadInconsistent) || !result.HasIssue(IssueProvenanceMissing) ||
+		!containsIssueCode(result.Records()[0].Limitations, IssueProvenanceMissing) ||
+		result.Records()[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("unavailable GraphQL PR head was fabricated as a mismatch or authorized source facts: records=%#v issues=%#v",
+			result.Records(), result.Issues())
 	}
 }
 
@@ -1562,6 +1612,442 @@ func graphqlReply(threadID, nodeID, parentNodeID, author string, second int) por
 		DatabaseID: domain.KnownObservation("11"), Author: domain.KnownObservation(login),
 		CreatedAt: domain.KnownObservation(at), ReplyToNodeID: domain.KnownObservation(parentNodeID),
 	}
+}
+
+func TestCrossSourceMissingFirstGraphVersionCannotHideContradiction(t *testing.T) {
+	permutations := [][2]int{{0, 1}, {1, 0}}
+	cases := []struct {
+		name  string
+		issue IssueCode
+		setup func(*fakeCommentsView, *fakeThreadsView)
+	}{
+		{
+			name:  "author",
+			issue: IssueObservationConflict,
+			setup: func(rest *fakeCommentsView, threads *fakeThreadsView) {
+				rest.items = []ports.ReviewCommentObservation{
+					restRoot("10", "opaque:root", "root-author", 10),
+					restReply("11", "opaque:reply", "10", "other-author", 11),
+				}
+				missing := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				missing.Author = domain.MissingObservation[ports.AuthorLogin]()
+				known := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				threads.comments = []ports.ReviewThreadCommentObservation{
+					graphqlRoot("thread:1", "opaque:root", "root-author", 10), missing, known,
+				}
+			},
+		},
+		{
+			name:  "chronology",
+			issue: IssueObservationConflict,
+			setup: func(rest *fakeCommentsView, threads *fakeThreadsView) {
+				rest.items = []ports.ReviewCommentObservation{
+					restRoot("10", "opaque:root", "root-author", 10),
+					restReply("11", "opaque:reply", "10", "review-author", 11),
+				}
+				missing := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				missing.CreatedAt = domain.MissingObservation[time.Time]()
+				known := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 13)
+				threads.comments = []ports.ReviewThreadCommentObservation{
+					graphqlRoot("thread:1", "opaque:root", "root-author", 10), missing, known,
+				}
+			},
+		},
+		{
+			name:  "parent",
+			issue: IssueParentConflict,
+			setup: func(rest *fakeCommentsView, threads *fakeThreadsView) {
+				rest.items = []ports.ReviewCommentObservation{
+					restRoot("12", "opaque:other-parent", "root-author", 9),
+					restReply("11", "opaque:reply", "12", "review-author", 11),
+				}
+				missing := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				missing.ReplyToNodeID = domain.MissingObservation[string]()
+				known := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				threads.comments = []ports.ReviewThreadCommentObservation{
+					graphqlRoot("thread:1", "opaque:root", "root-author", 10), missing, known,
+				}
+			},
+		},
+		{
+			name:  "numeric identity",
+			issue: IssueIdentityConflict,
+			setup: func(rest *fakeCommentsView, threads *fakeThreadsView) {
+				rest.items = []ports.ReviewCommentObservation{
+					restRoot("10", "opaque:root", "root-author", 10),
+					restReply("11", "opaque:reply", "10", "review-author", 11),
+				}
+				missing := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				missing.DatabaseID = domain.MissingObservation[string]()
+				known := graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 12)
+				known.DatabaseID = domain.KnownObservation("12")
+				threads.comments = []ports.ReviewThreadCommentObservation{
+					graphqlRoot("thread:1", "opaque:root", "root-author", 10), missing, known,
+				}
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		for _, permutation := range permutations {
+			t.Run(testCase.name+"/"+strconv.Itoa(permutation[0])+strconv.Itoa(permutation[1]), func(t *testing.T) {
+				identity := testIdentity(t, true)
+				rest, threads := completeViews(identity)
+				threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+				threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+				testCase.setup(rest, threads)
+				first, second := threads.comments[1], threads.comments[2]
+				threads.comments[1], threads.comments[2] =
+					[]ports.ReviewThreadCommentObservation{first, second}[permutation[0]],
+					[]ports.ReviewThreadCommentObservation{first, second}[permutation[1]]
+				result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+				defer result.Release()
+				var threadRecord *LogicalReviewRecord
+				for index := range result.Records() {
+					if result.Records()[index].Identity.ThreadID.Known() && result.Records()[index].Identity.ThreadID.Value == "thread:1" {
+						threadRecord = &result.Records()[index]
+						break
+					}
+				}
+				if threadRecord == nil || threadRecord.Platform.AuthorReplyObserved.Known() || !result.HasIssue(testCase.issue) {
+					t.Fatalf("cross-source %s contradiction did not block the affected positive proof: record=%#v issues=%#v",
+						testCase.name, threadRecord, result.Issues())
+				}
+			})
+		}
+	}
+}
+
+func TestRetainedCountGreaterThanAccessibleRowsBlocksKnownFalse(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, threads := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{restRoot("10", "opaque:root", "root-author", 10)}
+	rest.countsSet = true
+	rest.counts = ports.ReviewCommentCounts{RawCommentObservations: 2, RetainedObservations: 2, KnownRoots: 1}
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	threads.comments = []ports.ReviewThreadCommentObservation{graphqlRoot("thread:1", "opaque:root", "root-author", 10)}
+	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() ||
+		!result.HasIssue(IssueSourceCountInconsistent) {
+		t.Fatalf("reported retained rows unavailable in the view authorized a negative proof: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+}
+
+func TestRetainedCountMismatchPreservesReportedAndAccessibleCounts(t *testing.T) {
+	cases := []struct {
+		name       string
+		reported   int64
+		accessible int
+	}{
+		{name: "reported greater", reported: 2, accessible: 1},
+		{name: "accessible greater", reported: 0, accessible: 1},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			identity := testIdentity(t, true)
+			rest, threads := completeViews(identity)
+			for index := 0; index < testCase.accessible; index++ {
+				rest.items = append(rest.items, restRoot(strconv.Itoa(index+10), "opaque:root:"+strconv.Itoa(index), "root-author", index+10))
+			}
+			rest.countsSet = true
+			rest.counts = ports.ReviewCommentCounts{RawCommentObservations: 2,
+				RetainedObservations: testCase.reported, KnownRoots: int64(testCase.accessible)}
+			result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+			defer result.Release()
+			if !result.HasIssue(IssueSourceCountInconsistent) || len(result.Records()) != testCase.accessible {
+				t.Fatalf("retained-count discrepancy discarded evidence or went unreported: counts=%#v records=%d issues=%#v",
+					result.Counts, len(result.Records()), result.Issues())
+			}
+			assertCountField(t, result.Counts, "SourceReportedRetainedRESTCommentObservations", testCase.reported)
+			assertCountField(t, result.Counts, "SourceReportedRawRESTCommentObservations", 2)
+			assertCountField(t, result.Counts, "AccessibleRESTCommentObservations", int64(testCase.accessible))
+			assertCountField(t, result.Counts, "RetainedRESTCommentObservations", int64(testCase.accessible))
+			assertCountField(t, result.Counts, "UnexplainedRetainedCountDiscrepancies", absCountDelta(testCase.reported, int64(testCase.accessible)))
+		})
+	}
+}
+
+func TestRetainedCountMismatchDoesNotSuppressIndependentPositiveProof(t *testing.T) {
+	identity := testIdentity(t, true)
+	_, threads := completeViews(identity)
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	threads.comments = []ports.ReviewThreadCommentObservation{
+		graphqlRoot("thread:1", "opaque:root", "root-author", 10),
+		graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11),
+	}
+	threads.countsSet = true
+	threads.counts = ports.ReviewThreadCounts{RawThreadObservations: 1, RawCommentObservations: 2,
+		RetainedThreadObservations: 1, RetainedCommentObservations: 1}
+	result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || !result.HasIssue(IssueSourceCountInconsistent) {
+		t.Fatalf("count mismatch discarded the independently acquired record: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+	assertCountField(t, result.Counts, "SourceReportedRawGraphQLCommentObservations", 2)
+	assertCountField(t, result.Counts, "SourceReportedRetainedGraphQLCommentObservations", 1)
+	assertCountField(t, result.Counts, "AccessibleGraphQLCommentObservations", 2)
+	assertCountField(t, result.Counts, "SourceReportedRawGraphQLThreadObservations", 1)
+	assertCountField(t, result.Counts, "SourceReportedRetainedGraphQLThreadObservations", 1)
+	assertCountField(t, result.Counts, "AccessibleGraphQLThreadObservations", 1)
+	assertCountField(t, result.Counts, "UnexplainedRetainedCountDiscrepancies", 1)
+	if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+		t.Fatalf("independently valid positive reply proof was suppressed by an unrelated count discrepancy: %v, %v",
+			value, known)
+	}
+}
+
+func TestRESTPositiveReplySurvivesUnrelatedCountDiscrepancy(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, _ := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{
+		restRoot("10", "opaque:root", "root-author", 10),
+		restReply("11", "opaque:reply", "10", "review-author", 11),
+	}
+	rest.countsSet = true
+	rest.counts = ports.ReviewCommentCounts{RawCommentObservations: 3, RetainedObservations: 3, KnownRoots: 1, KnownReplies: 1}
+	result := Reconcile(context.Background(), identity, rest, nil, nil, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || !result.HasIssue(IssueSourceCountInconsistent) {
+		t.Fatalf("count discrepancy discarded acquired REST evidence or went unreported: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+	if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+		t.Fatalf("independently valid REST positive proof was suppressed by an unrelated count discrepancy: %v, %v",
+			value, known)
+	}
+}
+
+func TestRESTPositiveReplySurvivesUnrelatedBrokenBranch(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, _ := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{
+		restRoot("10", "opaque:root", "root-author", 10),
+		restReply("11", "opaque:reply", "10", "review-author", 11),
+		restReply("12", "opaque:unrelated", "99", "other-author", 12),
+	}
+	result := Reconcile(context.Background(), identity, rest, nil, nil, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || !result.HasIssue(IssueParentUnknown) {
+		t.Fatalf("unrelated REST relationship gap was discarded or unreported: records=%#v issues=%#v",
+			result.Records(), result.Issues())
+	}
+	if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+		t.Fatalf("unrelated REST relationship gap suppressed an independent positive proof: %v, %v",
+			value, known)
+	}
+}
+
+func TestOptionalGraphNumericIdentityAvailabilityDoesNotCreateConflict(t *testing.T) {
+	unavailable := []struct {
+		name  string
+		value domain.Observation[string]
+	}{
+		{name: "missing", value: domain.MissingObservation[string]()},
+		{name: "unknown", value: domain.UnknownObservation[string]()},
+		{name: "null", value: domain.NullObservation[string]()},
+		{name: "invalid", value: domain.InvalidObservation[string]()},
+		{name: "limited", value: domain.LimitedObservation[string]()},
+		{name: "error affected", value: domain.ErrorAffectedObservation[string]()},
+		{name: "unsupported", value: domain.UnsupportedObservation[string]()},
+	}
+	for _, testCase := range unavailable {
+		t.Run(testCase.name, func(t *testing.T) {
+			identity := testIdentity(t, true)
+			rest, threads := completeViews(identity)
+			rest.items = []ports.ReviewCommentObservation{restRoot("10", "opaque:root", "root-author", 10)}
+			threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+			threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+			root := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+			root.DatabaseID = testCase.value
+			threads.comments = []ports.ReviewThreadCommentObservation{
+				root, graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11),
+			}
+			result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+			defer result.Release()
+			if len(result.Records()) != 1 || result.HasIssue(IssueIdentityConflict) {
+				t.Fatalf("unavailable optional numeric corroboration became an identity contradiction: counts=%#v records=%#v issues=%#v",
+					result.Counts, result.Records(), result.Issues())
+			}
+			if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+				t.Fatalf("exact node identity and valid chronology failed to preserve a positive reply proof: %v, %v issues=%#v",
+					value, known, result.Issues())
+			}
+		})
+	}
+}
+
+func TestOptionalGraphNumericIdentityPreservesExactOutcomeAcrossOrderings(t *testing.T) {
+	unavailable := []domain.Observation[string]{
+		domain.MissingObservation[string](), domain.UnknownObservation[string](), domain.NullObservation[string](),
+		domain.InvalidObservation[string](), domain.LimitedObservation[string](),
+		domain.ErrorAffectedObservation[string](), domain.UnsupportedObservation[string](),
+	}
+	for stateIndex, state := range unavailable {
+		for _, unavailableFirst := range []bool{false, true} {
+			t.Run(strconv.Itoa(stateIndex)+"/unavailable-first="+strconv.FormatBool(unavailableFirst), func(t *testing.T) {
+				identity := testIdentity(t, true)
+				rest, threads := completeViews(identity)
+				rest.items = []ports.ReviewCommentObservation{restRoot("10", "opaque:root", "root-author", 10)}
+				threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+				threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+				known := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+				unavailableRoot := known
+				unavailableRoot.DatabaseID = state
+				versions := []ports.ReviewThreadCommentObservation{known, unavailableRoot}
+				if unavailableFirst {
+					versions[0], versions[1] = versions[1], versions[0]
+				}
+				threads.comments = append(versions,
+					graphqlReply("thread:1", "opaque:reply", "opaque:root", "review-author", 11))
+				result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+				defer result.Release()
+				if len(result.Records()) != 1 || result.Records()[0].Identity.Kind != RecordMatched ||
+					result.HasIssue(IssueIdentityConflict) || result.HasIssue(IssueParentConflict) {
+					t.Fatalf("optional numeric availability altered root matching or fabricated a conflict: records=%#v issues=%#v",
+						result.Records(), result.Issues())
+				}
+				if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+					t.Fatalf("optional numeric availability changed a valid positive proof: %v, %v issues=%#v",
+						value, known, result.Issues())
+				}
+			})
+		}
+	}
+}
+
+func TestOptionalNumericCorroborationComparisonIsOrderInvariant(t *testing.T) {
+	unavailable := []domain.Observation[string]{
+		domain.MissingObservation[string](), domain.UnknownObservation[string](), domain.NullObservation[string](),
+		domain.InvalidObservation[string](), domain.LimitedObservation[string](),
+		domain.ErrorAffectedObservation[string](), domain.UnsupportedObservation[string](),
+	}
+	known := domain.KnownObservation("10")
+	for index, value := range unavailable {
+		if conflictingObservation(known, value, func(left, right string) bool {
+			return domain.CanonicalDecimalIdentity(left) == domain.CanonicalDecimalIdentity(right)
+		}) || conflictingObservation(value, known, func(left, right string) bool {
+			return domain.CanonicalDecimalIdentity(left) == domain.CanonicalDecimalIdentity(right)
+		}) {
+			t.Fatalf("unavailable numeric corroboration at state index %d became a contradiction in one ordering", index)
+		}
+	}
+}
+
+func TestCrossSourceConflictDoesNotSuppressIndependentPositiveInSameThread(t *testing.T) {
+	identity := testIdentity(t, true)
+	rest, threads := completeViews(identity)
+	rest.items = []ports.ReviewCommentObservation{
+		restRoot("10", "opaque:root", "root-author", 10),
+		restReply("11", "opaque:reply:conflicted", "10", "other-author", 11),
+	}
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	missingAuthor := graphqlReply("thread:1", "opaque:reply:conflicted", "opaque:root", "review-author", 12)
+	missingAuthor.Author = domain.MissingObservation[ports.AuthorLogin]()
+	threads.comments = []ports.ReviewThreadCommentObservation{
+		graphqlRoot("thread:1", "opaque:root", "root-author", 10),
+		missingAuthor,
+		graphqlReply("thread:1", "opaque:reply:conflicted", "opaque:root", "review-author", 12),
+		graphqlReply("thread:1", "opaque:reply:independent", "opaque:root", "review-author", 13),
+	}
+	threads.comments[3].DatabaseID = domain.KnownObservation("13")
+	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || !result.HasIssue(IssueObservationConflict) {
+		t.Fatalf("the relevant contradiction was not preserved: records=%#v issues=%#v", result.Records(), result.Issues())
+	}
+	if value, known := result.Records()[0].Platform.AuthorReplyObserved.Value(); !known || !value {
+		t.Fatalf("a clean independently valid positive proof was suppressed by another reply conflict: %v, %v record=%#v issues=%#v",
+			value, known, result.Records()[0], result.Issues())
+	}
+}
+
+func TestUnavailableRequiredIdentityIsUnknownRatherThanConflict(t *testing.T) {
+	identity := testIdentity(t, true)
+	_, threads := completeViews(identity)
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	root := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+	root.NodeID = domain.MissingObservation[string]()
+	threads.comments = []ports.ReviewThreadCommentObservation{root}
+	result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if result.HasIssue(IssueIdentityConflict) || !result.HasIssue(IssueIdentityEvidenceUnknown) ||
+		len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() {
+		t.Fatalf("unavailable required identity was mislabeled or authorized a proof: counts=%#v records=%#v issues=%#v",
+			result.Counts, result.Records(), result.Issues())
+	}
+}
+
+func TestDuplicateHeavyIdentityGroupHasLinearObservationReads(t *testing.T) {
+	identity := testIdentity(t, true)
+	_, threads := completeViews(identity)
+	threads.threads = []ports.ReviewThreadObservation{thread("thread:1", domain.KnownObservation(false), domain.KnownObservation(false))}
+	threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+	const duplicates = MaximumGraphQLCommentObservations
+	root := graphqlRoot("thread:1", "opaque:root", "root-author", 10)
+	threads.comments = make([]ports.ReviewThreadCommentObservation, duplicates)
+	for index := range threads.comments {
+		threads.comments[index] = root
+	}
+	result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Counts.ExactDuplicates != duplicates-1 {
+		t.Fatalf("duplicate identity group lost or multiplied evidence: counts=%#v records=%d", result.Counts, len(result.Records()))
+	}
+	if threads.commentReads > duplicates*4 {
+		t.Fatalf("duplicate-heavy grouping performed superlinear source reads: reads=%d observations=%d",
+			threads.commentReads, duplicates)
+	}
+}
+
+func TestJoinRootsChecksCancellationBeforeCompletingJoin(t *testing.T) {
+	ctx := &cancelAfterErrChecks{cancelAt: 4}
+	result := Result{Status: OutcomeComplete}
+	root := &restRootGroup{key: "rest:10", id: "10", nodeID: "opaque:root"}
+	graph := []graphEntry{{threadID: "thread:1", nodeID: "opaque:root", nodeValid: true}}
+	group := &graphThreadGroup{id: "thread:1", rootKnown: true, rootNodeID: "opaque:root", rootIndex: 0}
+	matchedREST, matchedThreads, complete := joinRoots(ctx, &result, nil, []*restRootGroup{root}, graph,
+		map[string][]int{"opaque:root": {0}}, nil, map[string]*graphThreadGroup{"thread:1": group}, true)
+	if complete || len(matchedREST) != 0 || len(matchedThreads) != 0 {
+		t.Fatalf("cancelled join returned partial matches: complete=%v REST=%#v GraphQL=%#v", complete, matchedREST, matchedThreads)
+	}
+}
+
+type cancelAfterErrChecks struct {
+	checks   int
+	cancelAt int
+}
+
+func (*cancelAfterErrChecks) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (*cancelAfterErrChecks) Done() <-chan struct{}       { return nil }
+func (ctx *cancelAfterErrChecks) Err() error {
+	ctx.checks++
+	if ctx.checks >= ctx.cancelAt {
+		return context.Canceled
+	}
+	return nil
+}
+func (*cancelAfterErrChecks) Value(any) any { return nil }
+
+func assertCountField(t *testing.T, counts Counts, name string, want int64) {
+	t.Helper()
+	field := reflect.ValueOf(counts).FieldByName(name)
+	if !field.IsValid() || field.Kind() != reflect.Int64 || field.Int() != want {
+		t.Fatalf("count %s = %v; want %d", name, field, want)
+	}
+}
+
+func absCountDelta(left, right int64) int64 {
+	if left > right {
+		return left - right
+	}
+	return right - left
 }
 
 var _ ports.ReviewCommentsView = (*fakeCommentsView)(nil)

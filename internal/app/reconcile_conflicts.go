@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
@@ -18,7 +19,7 @@ func compareRESTObservations(left, right ports.ReviewCommentObservation) (identi
 		left.Relation != right.Relation {
 		relationshipConflict = true
 	}
-	if conflictingObservation(left.ParentRESTID, right.ParentRESTID, func(a, b string) bool {
+	if conflictingParentObservation(left.ParentRESTID, right.ParentRESTID, func(a, b string) bool {
 		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
 	}) {
 		relationshipConflict = true
@@ -52,7 +53,7 @@ func compareGraphComments(left, right ports.ReviewThreadCommentObservation) (ide
 		}) {
 		identityConflict = true
 	}
-	if conflictingObservation(left.ReplyToNodeID, right.ReplyToNodeID, func(a, b string) bool { return a == b }) {
+	if conflictingParentObservation(left.ReplyToNodeID, right.ReplyToNodeID, func(a, b string) bool { return a == b }) {
 		relationshipConflict = true
 	}
 	authorChronologyConflict = conflictingObservation(left.Author, right.Author, sameAuthorLogin) ||
@@ -68,17 +69,37 @@ func conflictingObservation[T any](left, right domain.Observation[T], equal func
 	if left.Known() && right.Known() {
 		return !equal(left.Value, right.Value)
 	}
-	if left.Known() {
-		return stateContradictsKnownValue(right.State)
-	}
-	if right.Known() {
-		return stateContradictsKnownValue(left.State)
-	}
 	return false
+}
+
+// Parent null is an explicit root observation. Other unavailable field states
+// provide no relationship fact and cannot contradict a known parent edge.
+func conflictingParentObservation[T any](left, right domain.Observation[T], equal func(T, T) bool) bool {
+	if conflictingObservation(left, right, equal) {
+		return true
+	}
+	return left.Known() && right.State == domain.ObservationNull ||
+		right.Known() && left.State == domain.ObservationNull
 }
 
 func mergeConflictSummary[T any](left, right domain.Observation[T], equal func(T, T) bool) domain.Observation[T] {
 	if conflictingObservation(left, right, equal) {
+		return domain.ConflictedObservation[T]()
+	}
+	if left.Known() {
+		return left
+	}
+	if right.Known() {
+		return right
+	}
+	if observationStatePriority(right.State) > observationStatePriority(left.State) {
+		return right
+	}
+	return left
+}
+
+func mergeParentConflictSummary[T any](left, right domain.Observation[T], equal func(T, T) bool) domain.Observation[T] {
+	if conflictingParentObservation(left, right, equal) {
 		return domain.ConflictedObservation[T]()
 	}
 	if left.Known() {
@@ -98,7 +119,7 @@ func summarizeRESTObservation(left, right ports.ReviewCommentObservation) ports.
 		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
 	})
 	left.NodeID = mergeConflictSummary(left.NodeID, right.NodeID, func(a, b string) bool { return a == b })
-	left.ParentRESTID = mergeConflictSummary(left.ParentRESTID, right.ParentRESTID, func(a, b string) bool {
+	left.ParentRESTID = mergeParentConflictSummary(left.ParentRESTID, right.ParentRESTID, func(a, b string) bool {
 		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
 	})
 	left.Author = mergeConflictSummary(left.Author, right.Author, sameAuthorLogin)
@@ -130,21 +151,11 @@ func summarizeGraphComment(left, right ports.ReviewThreadCommentObservation) por
 	left.DatabaseID = mergeConflictSummary(left.DatabaseID, right.DatabaseID, func(a, b string) bool {
 		return domain.CanonicalDecimalIdentity(a) == domain.CanonicalDecimalIdentity(b)
 	})
-	left.ReplyToNodeID = mergeConflictSummary(left.ReplyToNodeID, right.ReplyToNodeID, func(a, b string) bool { return a == b })
+	left.ReplyToNodeID = mergeParentConflictSummary(left.ReplyToNodeID, right.ReplyToNodeID, func(a, b string) bool { return a == b })
 	left.Author = mergeConflictSummary(left.Author, right.Author, sameAuthorLogin)
 	left.CreatedAt = mergeConflictSummary(left.CreatedAt, right.CreatedAt, func(a, b time.Time) bool { return a.Equal(b) })
 	left.IdentityConflicted = left.IdentityConflicted || right.IdentityConflicted
 	return left
-}
-
-func stateContradictsKnownValue(state domain.ObservationState) bool {
-	switch state {
-	case domain.ObservationNull, domain.ObservationInvalid, domain.ObservationLimited,
-		domain.ObservationErrorAffected, domain.ObservationUnsupported, domain.ObservationConflicted:
-		return true
-	default:
-		return false
-	}
 }
 
 func sameAuthorLogin(left, right ports.AuthorLogin) bool {
@@ -153,28 +164,31 @@ func sameAuthorLogin(left, right ports.AuthorLogin) bool {
 	return leftOK && rightOK && sameGitHubLogin(leftValue, rightValue)
 }
 
-func sameRESTLogicalIdentity(entries []restEntry, indices []int) bool {
+func sameRESTLogicalIdentity(ctx context.Context, entries []restEntry, indices []int) (bool, bool) {
 	if len(indices) == 0 {
-		return false
+		return false, ctx.Err() == nil
 	}
 	knownRESTID := ""
 	for _, index := range indices {
+		if ctx.Err() != nil {
+			return false, false
+		}
 		if index < 0 || index >= len(entries) {
-			return false
+			return false, true
 		}
 		entry := entries[index]
-		if entry.identityBad || entry.relationshipConflict {
-			return false
+		if entry.identityConflict {
+			return false, true
 		}
 		if !entry.validRESTID {
 			continue
 		}
 		if knownRESTID != "" && entry.restID != knownRESTID {
-			return false
+			return false, true
 		}
 		knownRESTID = entry.restID
 	}
-	return true
+	return true, ctx.Err() == nil
 }
 
 // sameGitHubLogin follows GitHub login semantics narrowly: ASCII letters are

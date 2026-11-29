@@ -552,6 +552,87 @@ func TestReconciliationAdmissionSharesInvocationBudgetAndDetachesResults(t *test
 	}
 }
 
+func TestNeutralWrappersPreserveMissingFirstCrossSourceChronologyConflict(t *testing.T) {
+	identity := reviewAuthorPRIdentity(t)
+	budget := testBudget(t)
+	started := fixedCommentClock()
+	restCollection, err := newReviewCommentsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restCollection.Release()
+	restCollection.state.coverage = ReviewCommentsComplete
+	restCollection.state.captureFinishedAt = started.Add(time.Second)
+	restCollection.state.publicPRHead = identity.HeadSHA()
+	restCollection.state.publicPRObservedAt = identity.ObservedAt()
+	reviewAuthor, _ := ports.NewAuthorLogin("review-author")
+	rootAuthor, _ := ports.NewAuthorLogin("root-author")
+	otherTime := started.Add(2 * time.Second)
+	conflictingTime := started.Add(3 * time.Second)
+	restCollection.state.observations = []ReviewCommentObservation{
+		{restID: CommentField[string]{state: CommentFieldValid, value: "10"},
+			nodeID:   CommentField[string]{state: CommentFieldValid, value: "opaque:root"},
+			relation: ReviewCommentRoot, author: CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: rootAuthor},
+			createdAt: CommentField[time.Time]{state: CommentFieldValid, value: started}},
+		{restID: CommentField[string]{state: CommentFieldValid, value: "11"},
+			nodeID:       CommentField[string]{state: CommentFieldValid, value: "opaque:reply"},
+			parentRESTID: CommentField[string]{state: CommentFieldValid, value: "10"}, relation: ReviewCommentReply,
+			author:    CommentField[ports.AuthorLogin]{state: CommentFieldValid, value: reviewAuthor},
+			createdAt: CommentField[time.Time]{state: CommentFieldValid, value: otherTime}},
+	}
+	restCollection.state.counts = ReviewCommentCounts{RawCommentElements: 2, RetainedRecords: 2, KnownRoots: 1, KnownReplies: 1}
+
+	threadCollection, err := newReviewThreadsCollection(identity, started, budget.RetainedPayloads())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer threadCollection.Release()
+	threadCollection.state.coverage = ThreadCollectionComplete
+	threadCollection.state.outerCoverage = ThreadEnumerationComplete
+	threadCollection.state.captureFinishedAt = started.Add(time.Second)
+	threadCollection.state.pinnedHead = identity.HeadSHA()
+	threadCollection.state.pinnedObservedAt = identity.ObservedAt()
+	threadCollection.state.threads = []ReviewThreadObservation{{identityGroup: 0,
+		nodeID: ThreadField[string]{state: ThreadFieldValid, value: "thread:1"}}}
+	threadCollection.state.threadGroups = []threadConnectionState{{coverage: ThreadEnumerationComplete}}
+	threadCollection.state.nestedCoverage = []ThreadEnumerationCoverage{ThreadEnumerationComplete}
+	threadCollection.state.comments = []ReviewThreadCommentObservation{
+		{threadIndex: 0, nodeID: ThreadField[string]{state: ThreadFieldValid, value: "opaque:root"},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "10"},
+			authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: rootAuthor},
+			createdAt:     ThreadField[time.Time]{state: ThreadFieldValid, value: started},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldNull}},
+		{threadIndex: 0, nodeID: ThreadField[string]{state: ThreadFieldValid, value: "opaque:reply"},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "11"},
+			authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: reviewAuthor},
+			createdAt:     ThreadField[time.Time]{state: ThreadFieldMissing},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldValid, value: "opaque:root"}},
+		{threadIndex: 0, nodeID: ThreadField[string]{state: ThreadFieldValid, value: "opaque:reply"},
+			databaseID:    ThreadField[string]{state: ThreadFieldValid, value: "11"},
+			authorLogin:   ThreadField[ports.AuthorLogin]{state: ThreadFieldValid, value: reviewAuthor},
+			createdAt:     ThreadField[time.Time]{state: ThreadFieldValid, value: conflictingTime},
+			replyToNodeID: ThreadField[string]{state: ThreadFieldValid, value: "opaque:root"}},
+	}
+	threadCollection.state.prObservations = []ThreadPRObservation{{page: 1,
+		nodeID:  ThreadField[string]{state: ThreadFieldValid, value: "PR_node"},
+		headSHA: ThreadField[domain.SHA]{state: ThreadFieldValid, value: identity.HeadSHA()}}}
+	threadCollection.state.counts = ThreadAcquisitionCounts{RawThreadElements: 1, RawCommentElements: 3,
+		RetainedThreads: 1, RetainedComments: 3, KnownRoots: 1, KnownReplies: 2, CompleteNestedConnections: 1}
+
+	restView := newGitHubReviewCommentsView(identity, restCollection)
+	threadView := newGitHubReviewThreadsView(identity, threadCollection)
+	defer restView.Release()
+	defer threadView.Release()
+	source := &IdentitySource{client: &Client{budget: budget}}
+	result := app.Reconcile(context.Background(), identity, restView, nil, threadView, nil, source.ReconciliationAdmission())
+	defer result.Release()
+	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() ||
+		!result.HasIssue(app.IssueObservationConflict) {
+		t.Fatalf("neutral wrapper views hid a cross-source chronology conflict: records=%#v issues=%#v",
+			result.Records(), result.Issues())
+	}
+}
+
 func reviewAuthorPRIdentity(t *testing.T) ports.PRIdentity {
 	t.Helper()
 	target := testPublicPRIdentity(t).Target()

@@ -2,10 +2,16 @@ package app
 
 import (
 	"context"
+	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
+
+type activeIdentitySelection struct {
+	first int
+	count int
+}
 
 func addSourceIssues(result *Result, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
 	restUsable, threadsUsable bool) {
@@ -65,13 +71,18 @@ func validateRESTRelationships(ctx context.Context, result *Result, view ports.R
 		return false, proofs
 	}
 	unambiguous := true
-	byID := make(map[string][]int)
+	byID := make(map[string]activeIdentitySelection)
 	for index, entry := range entries {
 		if ctx.Err() != nil {
 			return false, proofs
 		}
 		if entry.validRESTID && !entry.duplicate {
-			byID[entry.restID] = append(byID[entry.restID], index)
+			group := byID[entry.restID]
+			if group.count == 0 {
+				group.first = index
+				group.count = 1
+			}
+			byID[entry.restID] = group
 		}
 	}
 	state := make([]uint8, len(entries))
@@ -85,11 +96,16 @@ func validateRESTRelationships(ctx context.Context, result *Result, view ports.R
 			continue
 		}
 		if entry.relation == ports.ReviewCommentRelationRoot {
-			if entry.identityBad || !entry.validRESTID && !entry.validNodeID || entry.relationshipConflict {
+			if entry.identityConflict || entry.relationshipConflict {
 				unambiguous = false
 				result.addIssue(IssueParentConflict, 1)
 				result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, 1)
 				proofs[index] = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
+			} else if entry.identityBad || !entry.validRESTID && !entry.validNodeID {
+				unambiguous = false
+				result.addIssue(IssueParentUnknown, 1)
+				result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, 1)
+				proofs[index] = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 			} else {
 				proofs[index] = relationshipProof{known: true, linked: true, rootIndex: index}
 			}
@@ -127,16 +143,21 @@ func validateRESTRelationships(ctx context.Context, result *Result, view ports.R
 			state[current] = 1
 			path = append(path, current)
 			currentEntry := entries[current]
-			if currentEntry.identityBad || currentEntry.relationshipConflict ||
-				!currentEntry.validRESTID && !currentEntry.validNodeID {
+			if currentEntry.identityConflict || currentEntry.relationshipConflict {
 				outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
+				break
+			}
+			if currentEntry.identityBad || currentEntry.relationshipUnknown ||
+				!currentEntry.validRESTID && !currentEntry.validNodeID {
+				outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				break
 			}
 			if currentEntry.relation != ports.ReviewCommentRelationReply || !currentEntry.validParentID {
 				outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				break
 			}
-			parentIndex, parentCount := uniqueActiveRESTEntry(entries, byID[currentEntry.parentID])
+			parentGroup := byID[currentEntry.parentID]
+			parentIndex, parentCount := parentGroup.first, parentGroup.count
 			if parentCount == 0 {
 				outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				break
@@ -146,8 +167,12 @@ func validateRESTRelationships(ctx context.Context, result *Result, view ports.R
 				break
 			}
 			parent := entries[parentIndex]
-			if parent.identityBad || parent.relationshipConflict || !parent.validRESTID && !parent.validNodeID {
+			if parent.identityConflict || parent.relationshipConflict {
 				outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
+				break
+			}
+			if parent.identityBad || parent.relationshipUnknown || !parent.validRESTID && !parent.validNodeID {
+				outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				break
 			}
 			if parent.relation == ports.ReviewCommentRelationRoot {
@@ -206,17 +231,49 @@ func validateGraphRelationships(ctx context.Context, result *Result, view ports.
 	state := make([]uint8, len(entries))
 	positions := make([]int, len(entries))
 	path := make([]int, 0, len(entries))
+	crossThreadNode := make(map[string]bool)
+	nodeOwner := make(map[string]string)
+	for nodeID, indices := range globalNodeIndex {
+		if ctx.Err() != nil {
+			return proofs
+		}
+		owner := ""
+		for _, index := range indices {
+			if ctx.Err() != nil {
+				return proofs
+			}
+			if index < 0 || index >= len(entries) || entries[index].duplicate || !entries[index].threadValid {
+				continue
+			}
+			if owner == "" {
+				owner = entries[index].threadID
+			} else if owner != entries[index].threadID {
+				crossThreadNode[nodeID] = true
+				break
+			}
+		}
+		if owner != "" {
+			nodeOwner[nodeID] = owner
+		}
+	}
 	for _, group := range groups {
 		if ctx.Err() != nil {
 			return proofs
 		}
-		local := make(map[string][]int)
+		local := make(map[string]activeIdentitySelection)
 		for _, index := range group.commentIndexes {
 			if ctx.Err() != nil {
 				return proofs
 			}
 			if index >= 0 && index < len(entries) && entries[index].nodeValid && !entries[index].duplicate {
-				local[entries[index].nodeID] = append(local[entries[index].nodeID], index)
+				selection := local[entries[index].nodeID]
+				if selection.count == 0 {
+					selection.first = index
+					selection.count = 1
+				} else if entries[selection.first].identityConflict || entries[index].identityConflict {
+					selection.count = 2
+				}
+				local[entries[index].nodeID] = selection
 			}
 		}
 		for _, index := range group.commentIndexes {
@@ -226,23 +283,26 @@ func validateGraphRelationships(ctx context.Context, result *Result, view ports.
 			if index < 0 || index >= len(entries) || entries[index].duplicate {
 				continue
 			}
-			comment, ok := view.CommentAt(entries[index].index)
+			_, ok := view.CommentAt(entries[index].index)
 			if !ok {
 				proofs[index] = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				result.addIssue(IssueParentUnknown, 1)
 				result.Counts.UnaccountedLogicalObservations = saturatingAdd(result.Counts.UnaccountedLogicalObservations, 1)
 				continue
 			}
-			if comment.ReplyToNodeID.State == domain.ObservationNull {
-				if group.rootKnown && index == group.rootIndex && !entries[index].identityBad && group.provenanceTrusted {
-					proofs[index] = relationshipProof{known: true, linked: true, rootIndex: index}
-				} else {
+			if entries[index].parentObservation.State == domain.ObservationNull {
+				if group.rootKnown && entries[index].nodeID == group.rootNodeID && !entries[index].identityBad &&
+					!entries[index].identityConflict && !entries[index].relationshipConflict && group.provenanceTrusted {
+					proofs[index] = relationshipProof{known: true, linked: true, rootIndex: group.rootIndex}
+				} else if entries[index].identityConflict || entries[index].relationshipConflict || group.rootConflict {
 					proofs[index] = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
+				} else {
+					proofs[index] = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 				}
 				continue
 			}
 			proofs[index] = resolveGraphRelationship(ctx, index, group, entries, view,
-				local, globalNodeIndex, state, positions, path, proofs)
+				local, nodeOwner, crossThreadNode, state, positions, path, proofs)
 			if !proofs[index].known {
 				issue := proofs[index].issue
 				if issue == 0 {
@@ -257,9 +317,10 @@ func validateGraphRelationships(ctx context.Context, result *Result, view ports.
 }
 
 func resolveGraphRelationship(ctx context.Context, start int, group *graphThreadGroup,
-	entries []graphEntry, view ports.ReviewThreadsView, local, global map[string][]int,
+	entries []graphEntry, view ports.ReviewThreadsView, local map[string]activeIdentitySelection,
+	nodeOwner map[string]string, crossThreadNode map[string]bool,
 	state []uint8, positions []int, path []int, proofs []relationshipProof) relationshipProof {
-	if start < 0 || start >= len(entries) || group == nil || group.identityConflict || group.rootConflict {
+	if start < 0 || start >= len(entries) || group == nil || group.threadIdentityConflict || group.rootConflict {
 		return relationshipProof{issue: IssueParentConflict, rootIndex: -1}
 	}
 	path = path[:0]
@@ -285,22 +346,29 @@ func resolveGraphRelationship(ctx context.Context, start int, group *graphThread
 		state[current] = 1
 		path = append(path, current)
 		entry := entries[current]
-		if entry.identityBad || !entry.nodeValid {
+		if entry.identityConflict || entry.relationshipConflict {
 			outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
 			break
 		}
-		comment, ok := view.CommentAt(entry.index)
+		if entry.identityBad || entry.relationshipUnknown || !entry.nodeValid {
+			outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
+			break
+		}
+		_, ok := view.CommentAt(entry.index)
 		if !ok {
 			outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 			break
 		}
-		if !entry.parentValid || comment.ReplyToNodeID.State != domain.ObservationValid {
+		if !entry.parentValid || entry.parentObservation.State != domain.ObservationValid {
 			outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 			break
 		}
-		parentIndex, parentCount := uniqueActiveGraphEntry(entries, local[entry.parentNodeID])
+		parentSelection := local[entry.parentNodeID]
+		parentIndex, parentCount := parentSelection.first, parentSelection.count
 		if entry.parentNodeID == group.rootNodeID {
-			if parentCount == 1 && parentIndex == group.rootIndex && !entries[group.rootIndex].identityBad {
+			if parentCount == 1 && entries[parentIndex].nodeID == group.rootNodeID &&
+				!entries[parentIndex].identityBad && !entries[parentIndex].identityConflict &&
+				!entries[parentIndex].relationshipConflict {
 				outcome = relationshipProof{known: true, linked: true, rootIndex: group.rootIndex}
 			} else {
 				outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
@@ -308,7 +376,8 @@ func resolveGraphRelationship(ctx context.Context, start int, group *graphThread
 			break
 		}
 		if parentCount == 0 {
-			if hasOtherThreadNode(group, entries, global[entry.parentNodeID]) {
+			if crossThreadNode[entry.parentNodeID] || nodeOwner[entry.parentNodeID] != "" &&
+				nodeOwner[entry.parentNodeID] != group.id {
 				outcome = relationshipProof{issue: IssueCrossThreadParent, rootIndex: -1}
 			} else {
 				outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
@@ -320,17 +389,21 @@ func resolveGraphRelationship(ctx context.Context, start int, group *graphThread
 			break
 		}
 		parentEntry := entries[parentIndex]
-		if parentEntry.identityBad || !parentEntry.nodeValid {
+		if parentEntry.identityConflict || parentEntry.relationshipConflict {
 			outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
 			break
 		}
-		parent, found := view.CommentAt(parentEntry.index)
+		if parentEntry.identityBad || parentEntry.relationshipUnknown || !parentEntry.nodeValid {
+			outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
+			break
+		}
+		_, found := view.CommentAt(parentEntry.index)
 		if !found {
 			outcome = relationshipProof{issue: IssueParentUnknown, rootIndex: -1}
 			break
 		}
-		if parent.ReplyToNodeID.State == domain.ObservationNull {
-			if parentIndex == group.rootIndex && parentEntry.nodeID == group.rootNodeID {
+		if parentEntry.parentObservation.State == domain.ObservationNull {
+			if group.rootKnown && parentEntry.nodeID == group.rootNodeID {
 				outcome = relationshipProof{known: true, linked: true, rootIndex: group.rootIndex}
 			} else {
 				outcome = relationshipProof{issue: IssueParentConflict, rootIndex: -1}
@@ -348,161 +421,318 @@ func resolveGraphRelationship(ctx context.Context, start int, group *graphThread
 	return outcome
 }
 
-func detectCrossSourceIdentityConflicts(ctx context.Context, result *Result, restView ports.ReviewCommentsView, restEntries []restEntry,
-	restByID map[string][]int, graphView ports.ReviewThreadsView, graphEntries []graphEntry,
+type crossSourceCommentFacts struct {
+	author               domain.Observation[ports.AuthorLogin]
+	createdAt            domain.Observation[time.Time]
+	numericID            domain.Observation[string]
+	restParentID         domain.Observation[string]
+	graphParentNodeID    domain.Observation[string]
+	restRoot             bool
+	restReply            bool
+	graphRoot            bool
+	graphReply           bool
+	identityConflict     bool
+	relationshipConflict bool
+	observationConflict  bool
+}
+
+// detectCrossSourceIdentityConflicts compares accumulated facts for every exact
+// comment-node group. It never chooses a representative, so an unavailable
+// first row cannot conceal later known evidence and excluded rows still
+// participate in conflict validation.
+func detectCrossSourceIdentityConflicts(ctx context.Context, result *Result, restEntries []restEntry,
+	restByID, restByNode map[string][]int, graphEntries []graphEntry,
 	graphByNode, graphByDatabase map[string][]int, groups map[string]*graphThreadGroup) bool {
-	if result == nil || restView == nil || graphView == nil {
+	if result == nil {
 		return true
 	}
-	// Pick one already-validated representative per exact provider identity.
-	// markIdentityCollisions has summarized every version in these groups, so
-	// cross-source validation never expands duplicate-heavy keys into a Cartesian
-	// product.
-	graphNodeRepresentative := make(map[string]int, len(graphByNode))
-	for nodeID, indices := range graphByNode {
+	restParentNodes, ok := restNodeFactsByNumericID(ctx, restEntries, restByID)
+	if !ok {
+		return false
+	}
+	for nodeID, restIndices := range restByNode {
 		if ctx.Err() != nil {
 			return false
 		}
-		for _, index := range indices {
-			if index >= 0 && index < len(graphEntries) && !graphEntries[index].duplicate &&
-				!graphEntries[index].identityBad {
-				graphNodeRepresentative[nodeID] = index
-				break
+		graphIndices := graphByNode[nodeID]
+		if len(graphIndices) == 0 {
+			continue
+		}
+		restFacts, complete := summarizeRESTCrossSourceFacts(ctx, restEntries, restIndices)
+		if !complete {
+			return false
+		}
+		graphFacts, complete := summarizeGraphCrossSourceFacts(ctx, graphEntries, graphIndices)
+		if !complete {
+			return false
+		}
+		identityConflict := restFacts.identityConflict || graphFacts.identityConflict ||
+			crossFactConflict(restFacts.numericID, graphFacts.numericID, func(left, right string) bool { return left == right })
+		observationConflict := restFacts.observationConflict || graphFacts.observationConflict ||
+			crossFactConflict(restFacts.author, graphFacts.author, sameAuthorLogin) ||
+			crossFactConflict(restFacts.createdAt, graphFacts.createdAt, func(left, right time.Time) bool { return left.Equal(right) })
+		relationshipConflict := restFacts.relationshipConflict || graphFacts.relationshipConflict ||
+			restFacts.restRoot && graphFacts.graphReply || restFacts.restReply && graphFacts.graphRoot ||
+			restFacts.restRoot && restFacts.restReply || graphFacts.graphRoot && graphFacts.graphReply ||
+			restFacts.restParentID.State == domain.ObservationConflicted ||
+			graphFacts.graphParentNodeID.State == domain.ObservationConflicted
+		if restFacts.restReply && restFacts.restParentID.Known() {
+			parentNode := restParentNodes[restFacts.restParentID.Value]
+			if parentNode.State == domain.ObservationConflicted ||
+				parentNode.Known() && graphFacts.graphParentNodeID.Known() &&
+					parentNode.Value != graphFacts.graphParentNodeID.Value {
+				relationshipConflict = true
 			}
+		}
+		if !markCrossSourceGroupConflict(ctx, result, restEntries, restIndices, graphEntries, graphIndices, groups,
+			identityConflict, relationshipConflict, observationConflict) {
+			return false
 		}
 	}
-	graphDatabaseRepresentative := make(map[string]int, len(graphByDatabase))
-	for databaseID, indices := range graphByDatabase {
+	// Numeric IDs are only corroboration. When both providers report the same
+	// numeric ID for different exact node IDs, preserve the contradiction on both
+	// affected groups without treating the numeric value as a join key.
+	for numericID, restIndices := range restByID {
 		if ctx.Err() != nil {
 			return false
 		}
-		for _, index := range indices {
-			if index >= 0 && index < len(graphEntries) && !graphEntries[index].duplicate &&
-				!graphEntries[index].identityBad && graphEntries[index].databaseValid {
-				graphDatabaseRepresentative[databaseID] = index
-				break
-			}
+		graphIndices := graphByDatabase[numericID]
+		if len(graphIndices) == 0 {
+			continue
 		}
-	}
-	restParentNodeRepresentative := make(map[string]string, len(restByID))
-	for restID, indices := range restByID {
-		if ctx.Err() != nil {
+		restNodeID, complete := restNodeIDForEntries(ctx, restEntries, restIndices)
+		if !complete {
 			return false
 		}
-		for _, index := range indices {
-			if index >= 0 && index < len(restEntries) && !restEntries[index].duplicate &&
-				!restEntries[index].identityBad && !restEntries[index].relationshipConflict && restEntries[index].validNodeID {
-				restParentNodeRepresentative[restID] = restEntries[index].nodeID
-				break
-			}
-		}
-	}
-	for restIndex := range restEntries {
-		if ctx.Err() != nil {
+		graphNodeID, complete := graphNodeIDForEntries(ctx, graphEntries, graphIndices)
+		if !complete {
 			return false
 		}
-		restEntry := restEntries[restIndex]
-		if restEntry.duplicate || restEntry.identityBad || restEntry.relationshipConflict {
-			continue
-		}
-		var restComment ports.ReviewCommentObservation
-		var restOK bool
-		if restEntry.validNodeID || restEntry.validRESTID {
-			restComment, restOK = restView.ObservationAt(restEntry.index)
-		}
-		if !restOK {
-			continue
-		}
-		if restEntry.validRESTID {
-			if graphIndex, ok := graphDatabaseRepresentative[restEntry.restID]; ok && restEntry.validNodeID &&
-				graphEntries[graphIndex].nodeValid && restEntry.nodeID != graphEntries[graphIndex].nodeID {
-				markCrossSourceConflict(result, restEntries, restIndex, graphEntries, graphIndex, groups, false)
-			}
-		}
-		if !restEntry.validNodeID {
-			continue
-		}
-		graphIndex, matched := graphNodeRepresentative[restEntry.nodeID]
-		if !matched {
-			continue
-		}
-		graphEntry := graphEntries[graphIndex]
-		graphComment, ok := graphView.CommentAt(graphEntry.index)
-		if !ok {
-			continue
-		}
-		if restEntry.validRESTID && graphEntry.databaseValid && restEntry.restID != graphEntry.databaseID {
-			markCrossSourceConflict(result, restEntries, restIndex, graphEntries, graphIndex, groups, false)
-		}
-		authorConflict := restComment.Author.Known() && graphComment.Author.Known() &&
-			!sameAuthorLogin(restComment.Author.Value, graphComment.Author.Value)
-		timeConflict := restComment.CreatedAt.Known() && graphComment.CreatedAt.Known() &&
-			!restComment.CreatedAt.Value.Equal(graphComment.CreatedAt.Value)
-		if authorConflict || timeConflict {
-			newObservation := !restEntries[restIndex].observationCounted && !graphEntries[graphIndex].observationCounted
-			restEntries[restIndex].observationConflict = true
-			restEntries[restIndex].authorChronologyConflict = true
-			restEntries[restIndex].observationCounted = true
-			graphEntries[graphIndex].observationConflict = true
-			graphEntries[graphIndex].authorChronologyConflict = true
-			graphEntries[graphIndex].observationCounted = true
-			if group := groups[graphEntry.threadID]; group != nil {
-				group.observationConflict = true
-			}
-			if newObservation {
-				result.addIssue(IssueObservationConflict, 1)
-			}
-		}
-		rootReplyContradiction := restEntry.relation == ports.ReviewCommentRelationRoot && graphEntry.parentValid ||
-			restEntry.relation == ports.ReviewCommentRelationReply && restEntry.validParentID && graphComment.ReplyToNodeID.State == domain.ObservationNull
-		if rootReplyContradiction {
-			markCrossSourceConflict(result, restEntries, restIndex, graphEntries, graphIndex, groups, true)
-			continue
-		}
-		if restEntry.relation != ports.ReviewCommentRelationReply || !restEntry.validParentID || !graphComment.ReplyToNodeID.Known() {
-			continue
-		}
-		if parentNodeID, found := restParentNodeRepresentative[restEntry.parentID]; found &&
-			validOpaqueIdentity(parentNodeID) && validOpaqueIdentity(graphComment.ReplyToNodeID.Value) &&
-			parentNodeID != graphComment.ReplyToNodeID.Value {
-			markCrossSourceConflict(result, restEntries, restIndex, graphEntries, graphIndex, groups, false)
-			result.addIssue(IssueParentConflict, 1)
+		identityConflict := crossFactConflict(restNodeID, graphNodeID, func(left, right string) bool { return left == right })
+		if !markCrossSourceGroupConflict(ctx, result, restEntries, restIndices, graphEntries, graphIndices, groups,
+			identityConflict, false, false) {
+			return false
 		}
 	}
 	return ctx.Err() == nil
 }
 
-func markCrossSourceConflict(result *Result, restEntries []restEntry, restIndex int,
-	graphEntries []graphEntry, graphIndex int, groups map[string]*graphThreadGroup, rootReplyConflict bool) {
-	if restIndex < 0 || restIndex >= len(restEntries) || graphIndex < 0 || graphIndex >= len(graphEntries) {
-		return
+func summarizeRESTCrossSourceFacts(ctx context.Context, entries []restEntry,
+	indices []int) (crossSourceCommentFacts, bool) {
+	facts := crossSourceCommentFacts{
+		author:    domain.UnknownObservation[ports.AuthorLogin](),
+		createdAt: domain.UnknownObservation[time.Time](), numericID: domain.UnknownObservation[string](),
+		restParentID: domain.UnknownObservation[string](), graphParentNodeID: domain.UnknownObservation[string](),
 	}
-	newConflict := !restEntries[restIndex].identityCollisionCounted && !graphEntries[graphIndex].identityCollisionCounted
-	restEntries[restIndex].identityBad = true
-	restEntries[restIndex].identityCollisionCounted = true
-	graphEntries[graphIndex].identityBad = true
-	graphEntries[graphIndex].identityCollisionCounted = true
-	group := groups[graphEntries[graphIndex].threadID]
-	if group != nil {
-		group.relationshipConflict = true
-		if rootReplyConflict {
-			group.rootConflict = true
+	for _, index := range indices {
+		if ctx.Err() != nil {
+			return facts, false
 		}
-	}
-	if newConflict {
-		result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
-		result.addIssue(IssueIdentityConflict, 1)
-		if rootReplyConflict {
-			result.addIssue(IssueParentConflict, 1)
+		if index < 0 || index >= len(entries) {
+			continue
 		}
+		entry := entries[index]
+		facts.author = mergeConflictSummary(facts.author, entry.author, sameAuthorLogin)
+		facts.createdAt = mergeConflictSummary(facts.createdAt, entry.createdAt, func(left, right time.Time) bool { return left.Equal(right) })
+		if entry.validRESTID {
+			facts.numericID = mergeConflictSummary(facts.numericID, domain.KnownObservation(entry.restID), func(left, right string) bool { return left == right })
+		}
+		facts.restParentID = mergeParentConflictSummary(facts.restParentID,
+			normalizeRESTNumericObservation(entry.parentObservation), func(left, right string) bool { return left == right })
+		facts.restRoot = facts.restRoot || entry.relation == ports.ReviewCommentRelationRoot
+		facts.restReply = facts.restReply || entry.relation == ports.ReviewCommentRelationReply
+		facts.identityConflict = facts.identityConflict || entry.identityConflict
+		facts.relationshipConflict = facts.relationshipConflict || entry.relationshipConflict
+		facts.observationConflict = facts.observationConflict || entry.observationConflict || entry.authorChronologyConflict
 	}
+	return facts, ctx.Err() == nil
 }
 
-func hasOtherThreadNode(group *graphThreadGroup, entries []graphEntry, indices []int) bool {
+func summarizeGraphCrossSourceFacts(ctx context.Context, entries []graphEntry,
+	indices []int) (crossSourceCommentFacts, bool) {
+	facts := crossSourceCommentFacts{
+		author:    domain.UnknownObservation[ports.AuthorLogin](),
+		createdAt: domain.UnknownObservation[time.Time](), numericID: domain.UnknownObservation[string](),
+		restParentID: domain.UnknownObservation[string](), graphParentNodeID: domain.UnknownObservation[string](),
+	}
 	for _, index := range indices {
-		if index >= 0 && index < len(entries) && entries[index].threadID != group.id {
-			return true
+		if ctx.Err() != nil {
+			return facts, false
+		}
+		if index < 0 || index >= len(entries) {
+			continue
+		}
+		entry := entries[index]
+		facts.author = mergeConflictSummary(facts.author, entry.author, sameAuthorLogin)
+		facts.createdAt = mergeConflictSummary(facts.createdAt, entry.createdAt, func(left, right time.Time) bool { return left.Equal(right) })
+		if entry.databaseValid {
+			facts.numericID = mergeConflictSummary(facts.numericID, domain.KnownObservation(entry.databaseID), func(left, right string) bool { return left == right })
+		}
+		parent := entry.parentObservation
+		if parent.Known() && !validOpaqueIdentity(parent.Value) {
+			parent = domain.InvalidObservation[string]()
+		}
+		facts.graphParentNodeID = mergeParentConflictSummary(facts.graphParentNodeID, parent, func(left, right string) bool { return left == right })
+		facts.graphRoot = facts.graphRoot || parent.State == domain.ObservationNull
+		facts.graphReply = facts.graphReply || entry.parentValid
+		facts.identityConflict = facts.identityConflict || entry.identityConflict
+		facts.relationshipConflict = facts.relationshipConflict || entry.relationshipConflict
+		facts.observationConflict = facts.observationConflict || entry.observationConflict || entry.authorChronologyConflict
+	}
+	return facts, ctx.Err() == nil
+}
+
+func normalizeRESTNumericObservation(observation domain.Observation[string]) domain.Observation[string] {
+	if observation.State == domain.ObservationConflicted {
+		return domain.ConflictedObservation[string]()
+	}
+	if !observation.Known() {
+		return observation
+	}
+	if !domain.ValidDecimalIdentity(observation.Value) || len(observation.Value) > maximumOpaqueIdentityBytes {
+		return domain.InvalidObservation[string]()
+	}
+	return domain.KnownObservation(domain.CanonicalDecimalIdentity(observation.Value))
+}
+
+func crossFactConflict[T any](left, right domain.Observation[T], equal func(T, T) bool) bool {
+	if left.State == domain.ObservationConflicted || right.State == domain.ObservationConflicted {
+		return true
+	}
+	return left.Known() && right.Known() && !equal(left.Value, right.Value)
+}
+
+func restNodeFactsByNumericID(ctx context.Context, entries []restEntry, byID map[string][]int) (map[string]domain.Observation[string], bool) {
+	facts := make(map[string]domain.Observation[string], len(byID))
+	for numericID, indices := range byID {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		fact, complete := restNodeIDForEntries(ctx, entries, indices)
+		if !complete {
+			return nil, false
+		}
+		facts[numericID] = fact
+	}
+	return facts, ctx.Err() == nil
+}
+
+func restNodeIDForEntries(ctx context.Context, entries []restEntry,
+	indices []int) (domain.Observation[string], bool) {
+	fact := domain.UnknownObservation[string]()
+	for _, index := range indices {
+		if ctx.Err() != nil {
+			return fact, false
+		}
+		if index < 0 || index >= len(entries) {
+			continue
+		}
+		entry := entries[index]
+		if entry.identityConflict {
+			fact = domain.ConflictedObservation[string]()
+			continue
+		}
+		if entry.validNodeID {
+			fact = mergeConflictSummary(fact, domain.KnownObservation(entry.nodeID), func(left, right string) bool { return left == right })
 		}
 	}
-	return false
+	return fact, ctx.Err() == nil
+}
+
+func graphNodeIDForEntries(ctx context.Context, entries []graphEntry,
+	indices []int) (domain.Observation[string], bool) {
+	fact := domain.UnknownObservation[string]()
+	for _, index := range indices {
+		if ctx.Err() != nil {
+			return fact, false
+		}
+		if index < 0 || index >= len(entries) {
+			continue
+		}
+		entry := entries[index]
+		if entry.identityConflict {
+			fact = domain.ConflictedObservation[string]()
+			continue
+		}
+		if entry.nodeValid {
+			fact = mergeConflictSummary(fact, domain.KnownObservation(entry.nodeID), func(left, right string) bool { return left == right })
+		}
+	}
+	return fact, ctx.Err() == nil
+}
+
+func markCrossSourceGroupConflict(ctx context.Context, result *Result, restEntries []restEntry, restIndices []int,
+	graphEntries []graphEntry, graphIndices []int, groups map[string]*graphThreadGroup,
+	identityConflict, relationshipConflict, observationConflict bool) bool {
+	newIdentity, newRelationship, newObservation := identityConflict, relationshipConflict, observationConflict
+	for _, index := range restIndices {
+		if ctx.Err() != nil {
+			return false
+		}
+		if index < 0 || index >= len(restEntries) {
+			continue
+		}
+		entry := &restEntries[index]
+		if identityConflict {
+			if entry.identityCollisionCounted {
+				newIdentity = false
+			}
+			entry.identityBad, entry.identityConflict, entry.identityCollisionCounted = true, true, true
+		}
+		if relationshipConflict {
+			if entry.relationshipCounted {
+				newRelationship = false
+			}
+			entry.relationshipConflict, entry.relationshipCounted = true, true
+		}
+		if observationConflict {
+			if entry.observationCounted {
+				newObservation = false
+			}
+			entry.observationConflict, entry.authorChronologyConflict, entry.observationCounted = true, true, true
+		}
+	}
+	for _, index := range graphIndices {
+		if ctx.Err() != nil {
+			return false
+		}
+		if index < 0 || index >= len(graphEntries) {
+			continue
+		}
+		entry := &graphEntries[index]
+		if identityConflict {
+			if entry.identityCollisionCounted {
+				newIdentity = false
+			}
+			entry.identityBad, entry.identityConflict, entry.identityCollisionCounted = true, true, true
+		}
+		if relationshipConflict {
+			if entry.relationshipCounted {
+				newRelationship = false
+			}
+			entry.relationshipConflict, entry.relationshipCounted = true, true
+		}
+		if observationConflict {
+			if entry.observationCounted {
+				newObservation = false
+			}
+			entry.observationConflict, entry.authorChronologyConflict, entry.observationCounted = true, true, true
+		}
+		if group := groups[entry.threadID]; group != nil {
+			group.identityConflict = group.identityConflict || identityConflict
+			group.relationshipConflict = group.relationshipConflict || relationshipConflict
+			group.observationConflict = group.observationConflict || observationConflict
+		}
+	}
+	if identityConflict && newIdentity {
+		result.Counts.IdentityConflicts = saturatingAdd(result.Counts.IdentityConflicts, 1)
+		result.addIssue(IssueIdentityConflict, 1)
+	}
+	if relationshipConflict && newRelationship {
+		result.addIssue(IssueParentConflict, 1)
+	}
+	if observationConflict && newObservation {
+		result.addIssue(IssueObservationConflict, 1)
+	}
+	return ctx.Err() == nil
 }

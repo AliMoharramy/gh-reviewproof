@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -8,17 +9,19 @@ import (
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
-func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup *graphThreadGroup,
+func buildRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restRootGroup, graphGroup *graphThreadGroup,
 	rest ports.ReviewCommentsView, threads ports.ReviewThreadsView, restEntries []restEntry,
 	restReplyIndicesByRoot map[int][]int, restProofs []relationshipProof, restRelationshipsUnambiguous bool,
 	graphEntries []graphEntry, graphProofs []relationshipProof,
-	restUsable, threadsUsable, restHeadConsistent, graphHeadConsistent, graphqlPRConsistent bool) LogicalReviewRecord {
+	restUsable, threadsUsable, restHeadConsistent, graphHeadConsistent, graphqlPRConsistent,
+	restHeadMismatch, graphHeadMismatch bool) LogicalReviewRecord {
 	record := LogicalReviewRecord{}
 	matched := restRoot != nil && graphGroup != nil && restRoot.matched && graphGroup.matched
 	switch {
-	case restRoot != nil && restRoot.conflict:
+	case restRoot != nil && (restRoot.conflict || restRoot.identityUnknown):
 		record.Identity.Kind = RecordAmbiguous
-	case graphGroup != nil && (graphGroup.identityConflict || graphGroup.rootConflict):
+	case graphGroup != nil && (graphGroup.threadIdentityConflict || graphGroup.rootConflict ||
+		graphGroup.rootIdentityConflict || graphGroup.rootIdentityUnknown):
 		record.Identity.Kind = RecordAmbiguous
 	case matched:
 		record.Identity.Kind = RecordMatched
@@ -35,18 +38,28 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 	graphAnchor := domain.AnchorObservation{}
 	hunk := domain.UnknownObservation[string]()
 	if restRoot != nil {
-		restAnchor, hunk = restAnchorForGroup(rest, restEntries, restRoot)
+		restAnchor, hunk = restAnchorForGroup(ctx, rest, restEntries, restRoot)
+		if ctx.Err() != nil {
+			return record
+		}
 		for _, index := range restRoot.indices {
+			if ctx.Err() != nil {
+				return record
+			}
 			if index < 0 || index >= len(restEntries) {
 				continue
 			}
 			entry := restEntries[index]
 			if entry.validRESTID || entry.validNodeID {
-				rootIdentityTrusted = !entry.identityBad && !restRoot.conflict && restHeadConsistent
+				rootIdentityTrusted = !entry.identityBad && !restRoot.conflict && !restRoot.identityUnknown &&
+					!restRoot.relationshipConflict && restHeadConsistent
 				break
 			}
 		}
-		record.Identity.RESTID = restIdentityForGroup(rest, restEntries, restRoot)
+		record.Identity.RESTID = restIdentityForGroup(ctx, rest, restEntries, restRoot)
+		if ctx.Err() != nil {
+			return record
+		}
 		if restRoot.nodeConflict {
 			record.Identity.RESTNodeID = domain.ConflictedObservation[string]()
 		} else if restRoot.nodeID != "" {
@@ -57,7 +70,10 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 		record.Coverage.RESTEnumeration = collectionDomainCoverage(rest.Coverage())
 	}
 	if graphGroup != nil {
-		graphAnchor = graphAnchorForGroup(threads, graphGroup)
+		graphAnchor = graphAnchorForGroup(ctx, threads, graphGroup)
+		if ctx.Err() != nil {
+			return record
+		}
 		threadID := graphGroup.id
 		if !validOpaqueIdentity(threadID) {
 			record.Identity.ThreadID = domain.InvalidObservation[string]()
@@ -69,14 +85,19 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 		} else if graphGroup.rootKnown {
 			record.Identity.RootNodeID = domain.KnownObservation(strings.Clone(graphGroup.rootNodeID))
 		}
-		if graphGroup.rootKnown && !graphGroup.identityConflict && !graphGroup.rootConflict && graphGroup.provenanceTrusted && graphqlPRConsistent {
+		if graphGroup.rootKnown && !graphGroup.threadIdentityConflict && !graphGroup.rootConflict &&
+			!graphGroup.rootIdentityConflict && !graphGroup.rootIdentityUnknown &&
+			!graphGroup.rootRelationshipConflict && graphGroup.provenanceTrusted && graphqlPRConsistent {
 			rootIdentityTrusted = restRoot == nil || matched
 		}
 		if restRoot == nil || !matched {
 			record.Coverage.RESTEnumeration = domain.CoverageUnknown
 		}
 		record.Coverage.GraphQLOuter = enumerationDomainCoverage(threads.OuterCoverage())
-		record.Coverage.GraphQLNested = nestedCoverageForGroup(threads, graphGroup)
+		record.Coverage.GraphQLNested = nestedCoverageForGroup(ctx, threads, graphGroup)
+		if ctx.Err() != nil {
+			return record
+		}
 	}
 	if restRoot == nil {
 		record.Identity.RESTID = domain.UnknownObservation[string]()
@@ -90,16 +111,24 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 		record.Coverage.GraphQLNested = domain.CoverageUnknown
 	}
 	if matched {
-		rootIdentityTrusted = rootIdentityTrusted && graphGroup.rootKnown && !graphGroup.identityConflict &&
-			!graphGroup.rootConflict && graphGroup.provenanceTrusted && graphqlPRConsistent
+		rootIdentityTrusted = rootIdentityTrusted && graphGroup.rootKnown && !graphGroup.threadIdentityConflict &&
+			!graphGroup.rootConflict && !graphGroup.rootIdentityConflict && !graphGroup.rootIdentityUnknown &&
+			!graphGroup.rootRelationshipConflict && graphGroup.provenanceTrusted && graphqlPRConsistent
 	}
 
-	record.Platform = platformForGroup(threads, graphGroup)
+	record.Platform = platformForGroup(ctx, threads, graphGroup)
+	if ctx.Err() != nil {
+		return record
+	}
 	if graphGroup != nil && !graphGroup.provenanceTrusted {
 		record.addLimitation(graphGroup.provenanceIssue)
 	}
-	if restRoot != nil && !restHeadConsistent || graphGroup != nil && !graphHeadConsistent {
+	if restRoot != nil && restHeadMismatch || graphGroup != nil && graphHeadMismatch {
 		record.addLimitation(IssueHeadInconsistent)
+	}
+	if restRoot != nil && !restHeadConsistent && !restHeadMismatch ||
+		graphGroup != nil && !graphHeadConsistent && !graphHeadMismatch {
+		record.addLimitation(IssueProvenanceMissing)
 	}
 	if restRoot != nil && graphGroup != nil &&
 		!ports.SameIdentityAttempt(rest.Provenance().Identity, threads.Provenance().Identity) {
@@ -111,38 +140,61 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 	record.Coverage.HeadConsistent = anchorProvenanceConsistent
 	record.Anchor = domain.ReconcileAnchor(restAnchor, graphAnchor, hunk, identity.HeadSHA(),
 		anchorProvenanceConsistent, rootIdentityTrusted)
-	if restRoot != nil && !restAnchorIndependentlySufficient(rest, restEntries, restRoot) {
+	if restRoot != nil && !restAnchorIndependentlySufficient(ctx, rest, restEntries, restRoot) {
+		if ctx.Err() != nil {
+			return record
+		}
 		record.Anchor.StructuralEligible = false
 	}
 	for _, reason := range record.Anchor.Limitations {
+		if ctx.Err() != nil {
+			return record
+		}
 		if reason == domain.ReasonIdentityConflict {
 			record.addLimitation(IssueAnchorConflict)
 			break
 		}
 	}
-	if restRoot != nil && restRoot.conflict || graphGroup != nil && (graphGroup.identityConflict || graphGroup.rootConflict) {
+	if restRoot != nil && restRoot.conflict || graphGroup != nil &&
+		(graphGroup.threadIdentityConflict || graphGroup.rootConflict || graphGroup.rootIdentityConflict) {
 		record.addLimitation(IssueIdentityConflict)
+	}
+	if restRoot != nil && restRoot.identityUnknown || graphGroup != nil &&
+		(graphGroup.identityUnknown || graphGroup.rootIdentityUnknown) {
+		record.addLimitation(IssueIdentityEvidenceUnknown)
 	}
 	if restRoot != nil && restRoot.observationConflict || graphGroup != nil && graphGroup.observationConflict {
 		record.addLimitation(IssueObservationConflict)
 	}
-	if graphGroup != nil && graphGroup.relationshipConflict {
+	if restRoot != nil && restRoot.relationshipConflict || graphGroup != nil &&
+		(graphGroup.relationshipConflict || graphGroup.rootRelationshipConflict) {
 		record.addLimitation(IssueParentConflict)
 	}
 	if restRoot != nil && restRoot.matched && graphGroup != nil && graphGroup.matched && !record.Anchor.StructuralEligible {
 		record.addLimitation(IssueAnchorConflict)
 	}
 
-	reply, replyCoverage := authorReplyForRecord(identity, restRoot, graphGroup, rest, threads,
+	reply, replyCoverage := authorReplyForRecord(ctx, identity, restRoot, graphGroup, rest, threads,
 		restEntries, restReplyIndicesByRoot, restProofs, restRelationshipsUnambiguous, restHeadConsistent,
 		graphEntries, graphProofs, graphHeadConsistent && graphqlPRConsistent, rootIdentityTrusted)
+	if ctx.Err() != nil {
+		return record
+	}
 	if graphGroup != nil {
 		for _, index := range graphGroup.commentIndexes {
+			if ctx.Err() != nil {
+				return record
+			}
 			if index < 0 || index >= len(graphEntries) || index >= len(graphProofs) {
 				continue
 			}
-			if graphEntries[index].identityBad {
+			if graphEntries[index].identityConflict {
 				record.addLimitation(IssueIdentityConflict)
+			} else if graphEntries[index].identityBad {
+				record.addLimitation(IssueIdentityEvidenceUnknown)
+			}
+			if graphEntries[index].relationshipConflict {
+				record.addLimitation(IssueParentConflict)
 			}
 			if graphEntries[index].observationConflict || graphEntries[index].authorChronologyConflict {
 				record.addLimitation(IssueObservationConflict)
@@ -160,12 +212,15 @@ func buildRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup 
 	return record
 }
 
-func restAnchorIndependentlySufficient(view ports.ReviewCommentsView, entries []restEntry,
+func restAnchorIndependentlySufficient(ctx context.Context, view ports.ReviewCommentsView, entries []restEntry,
 	group *restRootGroup) bool {
 	if view == nil || group == nil {
 		return false
 	}
 	for _, index := range group.indices {
+		if ctx.Err() != nil {
+			return false
+		}
 		if index < 0 || index >= len(entries) || entries[index].duplicate {
 			continue
 		}
@@ -188,12 +243,16 @@ func restAnchorIndependentlySufficient(view ports.ReviewCommentsView, entries []
 	return false
 }
 
-func restIdentityForGroup(view ports.ReviewCommentsView, entries []restEntry, group *restRootGroup) domain.Observation[string] {
+func restIdentityForGroup(ctx context.Context, view ports.ReviewCommentsView, entries []restEntry,
+	group *restRootGroup) domain.Observation[string] {
 	if view == nil || group == nil || len(group.indices) == 0 {
 		return domain.UnknownObservation[string]()
 	}
 	result := domain.UnknownObservation[string]()
 	for _, entryIndex := range group.indices {
+		if ctx.Err() != nil {
+			return domain.UnknownObservation[string]()
+		}
 		if entryIndex < 0 || entryIndex >= len(entries) {
 			continue
 		}
@@ -217,11 +276,15 @@ func restIdentityForGroup(view ports.ReviewCommentsView, entries []restEntry, gr
 	return cloneStringObservation(result)
 }
 
-func restAnchorForGroup(view ports.ReviewCommentsView, entries []restEntry, group *restRootGroup) (domain.AnchorObservation, domain.Observation[string]) {
+func restAnchorForGroup(ctx context.Context, view ports.ReviewCommentsView, entries []restEntry,
+	group *restRootGroup) (domain.AnchorObservation, domain.Observation[string]) {
 	anchor := domain.AnchorObservation{}
 	hunk := domain.UnknownObservation[string]()
 	first := true
 	for _, index := range group.indices {
+		if ctx.Err() != nil {
+			return domain.AnchorObservation{}, domain.UnknownObservation[string]()
+		}
 		if index < 0 || index >= len(entries) || entries[index].duplicate {
 			continue
 		}
@@ -247,13 +310,16 @@ func restAnchorForGroup(view ports.ReviewCommentsView, entries []restEntry, grou
 	return cloneAnchorObservation(anchor), cloneStringObservation(hunk)
 }
 
-func graphAnchorForGroup(view ports.ReviewThreadsView, group *graphThreadGroup) domain.AnchorObservation {
+func graphAnchorForGroup(ctx context.Context, view ports.ReviewThreadsView, group *graphThreadGroup) domain.AnchorObservation {
 	anchor := domain.AnchorObservation{}
 	if view == nil || group == nil {
 		return anchor
 	}
 	first := true
 	for _, index := range group.threadIndexes {
+		if ctx.Err() != nil {
+			return domain.AnchorObservation{}
+		}
 		thread, ok := view.ThreadAt(index)
 		if !ok {
 			continue
@@ -481,14 +547,17 @@ func cloneIntObservation(observation domain.Observation[int64]) domain.Observati
 	return observation
 }
 
-func platformForGroup(view ports.ReviewThreadsView, group *graphThreadGroup) domain.PlatformState {
+func platformForGroup(ctx context.Context, view ports.ReviewThreadsView, group *graphThreadGroup) domain.PlatformState {
 	platform := domain.PlatformState{}
-	if view == nil || group == nil || group.identityConflict || !group.provenanceTrusted {
+	if view == nil || group == nil || group.threadIdentityConflict || !group.provenanceTrusted {
 		return platform
 	}
 	resolved := domain.UnknownObservation[bool]()
 	outdated := domain.UnknownObservation[bool]()
 	for _, index := range group.threadIndexes {
+		if ctx.Err() != nil {
+			return domain.PlatformState{}
+		}
 		thread, ok := view.ThreadAt(index)
 		if !ok {
 			continue
@@ -542,13 +611,17 @@ func enumerationDomainCoverage(coverage ports.EnumerationCoverage) domain.Covera
 	}
 }
 
-func nestedCoverageForGroup(view ports.ReviewThreadsView, group *graphThreadGroup) domain.CoverageState {
+func nestedCoverageForGroup(ctx context.Context, view ports.ReviewThreadsView,
+	group *graphThreadGroup) domain.CoverageState {
 	if view == nil || group == nil || len(group.threadIndexes) == 0 {
 		return domain.CoverageUnknown
 	}
 	complete := true
 	partial := false
 	for _, index := range group.threadIndexes {
+		if ctx.Err() != nil {
+			return domain.CoverageUnknown
+		}
 		switch view.NestedCoverage(index) {
 		case ports.EnumerationCoverageComplete:
 		case ports.EnumerationCoveragePartial:
@@ -567,7 +640,7 @@ func nestedCoverageForGroup(view ports.ReviewThreadsView, group *graphThreadGrou
 	return domain.CoverageUnknown
 }
 
-func authorReplyForRecord(identity ports.PRIdentity, restRoot *restRootGroup, graphGroup *graphThreadGroup,
+func authorReplyForRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restRootGroup, graphGroup *graphThreadGroup,
 	rest ports.ReviewCommentsView, threads ports.ReviewThreadsView, restEntries []restEntry,
 	restReplyIndicesByRoot map[int][]int, restProofs []relationshipProof, restRelationshipsUnambiguous, restSourceTrusted bool,
 	graphEntries []graphEntry, graphProofs []relationshipProof, graphSourceTrusted, rootIdentityTrusted bool) (domain.BoolObservation, domain.CoverageState) {
@@ -584,27 +657,42 @@ func authorReplyForRecord(identity ports.PRIdentity, restRoot *restRootGroup, gr
 	restRelationsUnambiguous, graphRelationsUnambiguous := restRelationshipsUnambiguous, true
 	relevantComplete := restRoot != nil && graphGroup != nil && rest != nil && threads != nil &&
 		rest.Coverage() == ports.CollectionCoverageComplete && threads.Coverage() == ports.CollectionCoverageComplete &&
-		threads.OuterCoverage() == ports.EnumerationCoverageComplete && nestedCoverageForGroup(threads, graphGroup) == domain.CoverageComplete &&
+		threads.OuterCoverage() == ports.EnumerationCoverageComplete && nestedCoverageForGroup(ctx, threads, graphGroup) == domain.CoverageComplete &&
 		graphGroup.provenanceTrusted && restSourceTrusted && graphSourceTrusted
+	if ctx.Err() != nil {
+		return domain.UnknownBool(), domain.CoverageUnknown
+	}
 	positiveSeen := false
 	if restRoot != nil && rest != nil {
-		author, createdAt := restRootReplyFacts(rest, restEntries, restRoot)
+		author, createdAt := restRootReplyFacts(ctx, rest, restEntries, restRoot)
+		if ctx.Err() != nil {
+			return domain.UnknownBool(), domain.CoverageUnknown
+		}
 		rootAuthor = mergeAuthorObservation(rootAuthor, author)
 		rootCreatedAt = mergeDomainObservation(rootCreatedAt, createdAt)
 	}
 	if graphGroup != nil && threads != nil {
-		author, createdAt := graphRootReplyFacts(threads, graphGroup, graphEntries)
+		author, createdAt := graphRootReplyFacts(ctx, threads, graphGroup, graphEntries)
+		if ctx.Err() != nil {
+			return domain.UnknownBool(), domain.CoverageUnknown
+		}
 		rootAuthor = mergeAuthorObservation(rootAuthor, author)
 		rootCreatedAt = mergeDomainObservation(rootCreatedAt, createdAt)
 	}
 	if restRoot != nil && rest != nil {
-		restCandidates, positive := restReplyCandidates(identity, rest, restEntries, restRoot,
+		restCandidates, positive := restReplyCandidates(ctx, identity, rest, restEntries, restRoot,
 			restReplyIndicesByRoot[firstRESTRootEntry(restRoot)], restProofs, rootCreatedAt, restSourceTrusted)
+		if ctx.Err() != nil {
+			return domain.UnknownBool(), domain.CoverageUnknown
+		}
 		candidates = append(candidates, restCandidates...)
 		positiveSeen = positiveSeen || positive
 	}
 	if graphGroup != nil && threads != nil {
-		graphCandidates, unambiguous, positive := graphReplyCandidates(identity, threads, graphGroup, graphEntries, graphProofs, rootCreatedAt, graphSourceTrusted)
+		graphCandidates, unambiguous, positive := graphReplyCandidates(ctx, identity, threads, graphGroup, graphEntries, graphProofs, rootCreatedAt, graphSourceTrusted)
+		if ctx.Err() != nil {
+			return domain.UnknownBool(), domain.CoverageUnknown
+		}
 		candidates = append(candidates, graphCandidates...)
 		graphRelationsUnambiguous = unambiguous
 		positiveSeen = positiveSeen || positive
@@ -626,9 +714,13 @@ func authorReplyForRecord(identity ports.PRIdentity, restRoot *restRootGroup, gr
 	return reply, coverage
 }
 
-func restRootReplyFacts(view ports.ReviewCommentsView, entries []restEntry, root *restRootGroup) (domain.Observation[ports.AuthorLogin], domain.Observation[time.Time]) {
+func restRootReplyFacts(ctx context.Context, view ports.ReviewCommentsView, entries []restEntry,
+	root *restRootGroup) (domain.Observation[ports.AuthorLogin], domain.Observation[time.Time]) {
 	author, createdAt := domain.UnknownObservation[ports.AuthorLogin](), domain.UnknownObservation[time.Time]()
 	for _, index := range root.indices {
+		if ctx.Err() != nil {
+			return domain.UnknownObservation[ports.AuthorLogin](), domain.UnknownObservation[time.Time]()
+		}
 		if index < 0 || index >= len(entries) {
 			continue
 		}
@@ -641,17 +733,21 @@ func restRootReplyFacts(view ports.ReviewCommentsView, entries []restEntry, root
 	return author, createdAt
 }
 
-func graphRootReplyFacts(view ports.ReviewThreadsView, group *graphThreadGroup, entries []graphEntry) (domain.Observation[ports.AuthorLogin], domain.Observation[time.Time]) {
+func graphRootReplyFacts(ctx context.Context, view ports.ReviewThreadsView, group *graphThreadGroup,
+	entries []graphEntry) (domain.Observation[ports.AuthorLogin], domain.Observation[time.Time]) {
 	author, createdAt := domain.UnknownObservation[ports.AuthorLogin](), domain.UnknownObservation[time.Time]()
 	if !group.rootKnown || group.rootIndex < 0 || group.rootIndex >= len(entries) {
 		return author, createdAt
 	}
 	for _, index := range group.commentIndexes {
+		if ctx.Err() != nil {
+			return domain.UnknownObservation[ports.AuthorLogin](), domain.UnknownObservation[time.Time]()
+		}
 		if index < 0 || index >= len(entries) || entries[index].duplicate || entries[index].nodeID != group.rootNodeID {
 			continue
 		}
 		comment, ok := view.CommentAt(entries[index].index)
-		if !ok || !compatibleGraphRootRelation(comment.ReplyToNodeID.State) {
+		if !ok || !compatibleGraphRootRelation(entries[index].parentObservation.State) {
 			continue
 		}
 		author = mergeAuthorObservation(author, comment.Author)
@@ -660,7 +756,7 @@ func graphRootReplyFacts(view ports.ReviewThreadsView, group *graphThreadGroup, 
 	return author, createdAt
 }
 
-func restReplyCandidates(identity ports.PRIdentity, view ports.ReviewCommentsView, entries []restEntry,
+func restReplyCandidates(ctx context.Context, identity ports.PRIdentity, view ports.ReviewCommentsView, entries []restEntry,
 	root *restRootGroup, replyIndices []int, proofs []relationshipProof,
 	rootTime domain.Observation[time.Time], sourceTrusted bool) ([]domain.ReplyCandidate, bool) {
 	candidates := make([]domain.ReplyCandidate, 0, len(replyIndices))
@@ -673,6 +769,9 @@ func restReplyCandidates(identity ports.PRIdentity, view ports.ReviewCommentsVie
 	}
 	positive := false
 	for _, entryIndex := range replyIndices {
+		if ctx.Err() != nil {
+			return candidates, positive
+		}
 		if entryIndex < 0 || entryIndex >= len(entries) || entries[entryIndex].duplicate {
 			continue
 		}
@@ -687,25 +786,31 @@ func restReplyCandidates(identity ports.PRIdentity, view ports.ReviewCommentsVie
 		}
 		identityKnown := entry.validRESTID || entry.validNodeID
 		candidate := domain.ReplyCandidate{LinkKnown: true, LinkedToRoot: true,
-			IdentityTrusted: sourceTrusted && identityKnown && !entry.identityBad && !entry.relationshipConflict && !root.conflict,
-			Conflicted:      entry.identityBad || entry.relationshipConflict || entry.observationConflict || entry.authorChronologyConflict || comment.Author.State == domain.ObservationConflicted,
-			AuthorMatches:   authorMatchesPR(identity, comment.Author),
-			RootCreatedAt:   rootTime, ReplyCreatedAt: comment.CreatedAt}
+			IdentityTrusted: sourceTrusted && identityKnown && !entry.identityBad && !entry.relationshipConflict &&
+				!root.conflict && !root.identityUnknown && !root.relationshipConflict,
+			Conflicted: entry.identityConflict || entry.relationshipConflict || entry.observationConflict ||
+				entry.authorChronologyConflict || root.conflict || root.relationshipConflict ||
+				comment.Author.State == domain.ObservationConflicted,
+			AuthorMatches: authorMatchesPR(identity, comment.Author),
+			RootCreatedAt: rootTime, ReplyCreatedAt: comment.CreatedAt}
 		candidates = append(candidates, candidate)
 		positive = positive || candidatePositive(candidate)
 	}
 	return candidates, positive
 }
 
-func graphReplyCandidates(identity ports.PRIdentity, view ports.ReviewThreadsView, group *graphThreadGroup,
+func graphReplyCandidates(ctx context.Context, identity ports.PRIdentity, view ports.ReviewThreadsView, group *graphThreadGroup,
 	entries []graphEntry, proofs []relationshipProof, rootTime domain.Observation[time.Time], sourceTrusted bool) ([]domain.ReplyCandidate, bool, bool) {
 	candidates := make([]domain.ReplyCandidate, 0, len(group.commentIndexes))
 	if view == nil || group == nil || !group.rootKnown || group.rootIndex < 0 || group.rootIndex >= len(entries) || len(proofs) != len(entries) {
 		return candidates, false, false
 	}
-	unambiguous, positive := !group.identityConflict && !group.rootConflict && !group.relationshipConflict &&
-		!group.observationConflict && group.provenanceTrusted && sourceTrusted, false
+	unambiguous, positive := !group.threadIdentityConflict && !group.rootConflict && !group.rootIdentityConflict &&
+		!group.rootIdentityUnknown && !group.rootRelationshipConflict && group.provenanceTrusted && sourceTrusted, false
 	for _, index := range group.commentIndexes {
+		if ctx.Err() != nil {
+			return candidates, false, positive
+		}
 		if index < 0 || index >= len(entries) || entries[index].duplicate || index == group.rootIndex {
 			continue
 		}
@@ -721,9 +826,12 @@ func graphReplyCandidates(identity ports.PRIdentity, view ports.ReviewThreadsVie
 		}
 		candidate := domain.ReplyCandidate{LinkKnown: known, LinkedToRoot: linked,
 			IdentityTrusted: known && entries[index].nodeValid && !entries[index].identityBad &&
-				!group.identityConflict && !group.rootConflict && !group.relationshipConflict && group.provenanceTrusted && sourceTrusted,
-			Conflicted: entries[index].identityBad || group.relationshipConflict || entries[index].observationConflict ||
-				entries[index].authorChronologyConflict || group.observationConflict || comment.Author.State == domain.ObservationConflicted,
+				!entries[index].identityConflict && !entries[index].relationshipConflict &&
+				!group.threadIdentityConflict && !group.rootConflict && !group.rootIdentityConflict &&
+				!group.rootIdentityUnknown && !group.rootRelationshipConflict && group.provenanceTrusted && sourceTrusted,
+			Conflicted: entries[index].identityConflict || entries[index].relationshipConflict ||
+				entries[index].observationConflict || entries[index].authorChronologyConflict ||
+				comment.Author.State == domain.ObservationConflicted,
 			AuthorMatches: authorMatchesPR(identity, comment.Author),
 			RootCreatedAt: rootTime, ReplyCreatedAt: comment.CreatedAt}
 		candidates = append(candidates, candidate)
