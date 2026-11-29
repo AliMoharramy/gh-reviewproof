@@ -333,8 +333,10 @@ func TestBlobAdapterDistinguishesPathAbsenceFromProviderNotFound(t *testing.T) {
 	}
 	defer notFoundView.Release()
 	requireBlobFailure(t, notFoundErr, ports.BlobFailureNotFoundOrHidden)
-	if notFoundView.IdentityState() != ports.FileIdentityUnavailable || notFoundView.IdentityState() == ports.FileIdentityPathAbsent {
-		t.Fatalf("provider 404 was misreported as exact path absence: %v", notFoundView.IdentityState())
+	if notFoundView.IdentityState() != ports.FileIdentityUnavailable || notFoundView.IdentityState() == ports.FileIdentityPathAbsent ||
+		notFoundView.TerminalEntry().State != domain.ObservationUnknown || notFoundView.TraversalCount() != 0 {
+		t.Fatalf("provider 404 was misreported as exact path absence: identity=%v terminal=%v traversals=%d",
+			notFoundView.IdentityState(), notFoundView.TerminalEntry(), notFoundView.TraversalCount())
 	}
 }
 
@@ -369,6 +371,38 @@ func TestBlobAdapterRejectsCommitTreeAndUnsupportedObjectIdentity(t *testing.T) 
 			commitBody:   blobCommitJSON(blobTestCommitSHA, blobTestRootSHA),
 			treeBody:     blobTreeJSON(blobTestRootSHA, []blobTestTreeEntry{{path: path, mode: "100644", typeName: "blob", sha: blobTestHelloSHA}}, true),
 			want:         ports.BlobFailureTreeTruncated,
+			wantState:    ports.FileIdentityUnavailable,
+			wantRequests: 2,
+		},
+		{
+			name:         "missing truncation metadata",
+			commitBody:   blobCommitJSON(blobTestCommitSHA, blobTestRootSHA),
+			treeBody:     []byte(`{"sha":"` + blobTestRootSHA + `","tree":[]}`),
+			want:         ports.BlobFailureInvalidMetadata,
+			wantState:    ports.FileIdentityUnavailable,
+			wantRequests: 2,
+		},
+		{
+			name:         "malformed truncation metadata",
+			commitBody:   blobCommitJSON(blobTestCommitSHA, blobTestRootSHA),
+			treeBody:     []byte(`{"sha":"` + blobTestRootSHA + `","truncated":"false","tree":[]}`),
+			want:         ports.BlobFailureInvalidMetadata,
+			wantState:    ports.FileIdentityUnavailable,
+			wantRequests: 2,
+		},
+		{
+			name:         "missing entries array",
+			commitBody:   blobCommitJSON(blobTestCommitSHA, blobTestRootSHA),
+			treeBody:     []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false}`),
+			want:         ports.BlobFailureInvalidMetadata,
+			wantState:    ports.FileIdentityUnavailable,
+			wantRequests: 2,
+		},
+		{
+			name:         "malformed entries array",
+			commitBody:   blobCommitJSON(blobTestCommitSHA, blobTestRootSHA),
+			treeBody:     []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":{}}`),
+			want:         ports.BlobFailureInvalidMetadata,
 			wantState:    ports.FileIdentityUnavailable,
 			wantRequests: 2,
 		},
@@ -412,6 +446,15 @@ func TestBlobAdapterRejectsCommitTreeAndUnsupportedObjectIdentity(t *testing.T) 
 			requireBlobFailure(t, err, test.want)
 			if calls != test.wantRequests || view.IdentityState() != test.wantState {
 				t.Fatalf("requests/state = %d/%v, want %d/%v", calls, view.IdentityState(), test.wantRequests, test.wantState)
+			}
+			if view.IdentityState() == ports.FileIdentityPathAbsent || view.TerminalEntry().State == domain.ObservationMissing {
+				t.Fatalf("invalid or unsupported tree evidence became definitive absence: identity=%v terminal=%v", view.IdentityState(), view.TerminalEntry())
+			}
+			if test.wantRequests == 2 {
+				traversal, ok := view.TraversalAt(0)
+				if !ok || traversal.Entry.State == domain.ObservationMissing {
+					t.Fatalf("invalid or unsupported tree observation became Missing: traversal=%v present=%t", traversal.Entry, ok)
+				}
 			}
 		})
 	}
@@ -1137,8 +1180,392 @@ func TestBlobAdapterDoesNotInferAbsenceFromTruncatedIntermediateTree(t *testing.
 	}
 	defer view.Release()
 	requireBlobFailure(t, err, ports.BlobFailureTreeTruncated)
-	if calls != 3 || view.IdentityState() == ports.FileIdentityPathAbsent || view.TerminalEntry().Known() {
+	first, firstOK := view.TraversalAt(0)
+	second, secondOK := view.TraversalAt(1)
+	if calls != 3 || view.IdentityState() == ports.FileIdentityPathAbsent || view.TerminalEntry().State != domain.ObservationUnknown ||
+		!firstOK || !first.Entry.Known() || !secondOK || second.Entry.State == domain.ObservationMissing {
 		t.Fatalf("incomplete traversal became absence or continued: calls=%d identity=%v terminal=%v", calls, view.IdentityState(), view.TerminalEntry())
+	}
+	if second.Truncated.State != domain.ObservationValid || !second.Truncated.Value {
+		t.Fatalf("terminal traversal did not preserve the observed truncation: %#v", second.Truncated)
+	}
+}
+
+func TestC12RTreeEntryIsMissingOnlyAfterValidatedCompleteAbsence(t *testing.T) {
+	treeSHA := blobTestSHA(t, blobTestRootSHA)
+	requestedSegment := "target.go"
+	validAbsence := []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[]}`)
+	decoded, failure := decodeTreeObject(context.Background(), validAbsence, treeSHA, requestedSegment)
+	if failure != "" || decoded.observation.Entry.State != domain.ObservationMissing {
+		t.Fatalf("complete valid absence = entry state %v, failure %q; want Missing and success", decoded.observation.Entry.State, failure)
+	}
+
+	cases := []struct {
+		name string
+		body string
+		want ports.BlobFailureKind
+	}{
+		{name: "truncated", body: `{"sha":"` + blobTestRootSHA + `","truncated":true,"tree":[]}`, want: ports.BlobFailureTreeTruncated},
+		{name: "wrong tree SHA", body: `{"sha":"` + blobTestChildSHA + `","truncated":false,"tree":[]}`, want: ports.BlobFailureTreeIdentityConflict},
+		{name: "missing truncation", body: `{"sha":"` + blobTestRootSHA + `","tree":[]}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "malformed truncation", body: `{"sha":"` + blobTestRootSHA + `","truncated":"false","tree":[]}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "missing entries", body: `{"sha":"` + blobTestRootSHA + `","truncated":false}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "malformed entries", body: `{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":{}}`, want: ports.BlobFailureInvalidMetadata},
+		{name: "malformed row after valid row", body: `{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":"other.go","mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"},{"path":"broken.go","mode":"100644","type":"blob"}]}`, want: ports.BlobFailureInvalidMetadata},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			decoded, failure := decodeTreeObject(context.Background(), []byte(test.body), treeSHA, requestedSegment)
+			if failure != test.want {
+				t.Fatalf("decodeTreeObject() failure = %q, want %q", failure, test.want)
+			}
+			if decoded.observation.Entry.State == domain.ObservationMissing {
+				t.Fatal("incomplete or invalid tree exposed definitive Missing entry evidence")
+			}
+		})
+	}
+
+	t.Run("canceled before validation completes", func(t *testing.T) {
+		body := []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[` +
+			`{"path":"one.go","mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"},` +
+			`{"path":"two.go","mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"}]}`)
+		ctx := &cancelOnErrContext{Context: context.Background(), cancelAfter: 18}
+		decoded, failure := decodeTreeObject(ctx, body, treeSHA, requestedSegment)
+		if failure != ports.BlobFailureCanceled || decoded.observation.Entry.State == domain.ObservationMissing {
+			t.Fatalf("canceled tree decode = entry state %v, failure %q", decoded.observation.Entry.State, failure)
+		}
+	})
+	t.Run("canceled after shared index reservation", func(t *testing.T) {
+		entries := make([]blobTestTreeEntry, 41)
+		for index := 0; index < 40; index++ {
+			entries[index] = blobTestTreeEntry{
+				path: fmt.Sprintf("entry-%02d.go", index), mode: "100644", typeName: "blob", sha: blobTestHelloSHA,
+			}
+		}
+		entries[40] = entries[0]
+		budget := NewPayloadBudget()
+		lease, err := budget.Reserve(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := &cancelAfterPayloadLeaseGrowthContext{
+			Context: context.Background(), lease: lease, threshold: treeNameIndexEntryBytes,
+		}
+		decoded, failure := decodeTreeObjectWithLease(ctx, blobTreeJSON(blobTestRootSHA, entries, false), treeSHA, requestedSegment, lease)
+		if failure != ports.BlobFailureCanceled || decoded.observation.Entry.State == domain.ObservationMissing {
+			t.Fatalf("canceled indexed tree = entry state %v, failure %q", decoded.observation.Entry.State, failure)
+		}
+		if lease.Size() != 0 || budget.Used() != 0 {
+			t.Fatalf("canceled duplicate index was not released: lease=%d budget=%d", lease.Size(), budget.Used())
+		}
+		lease.Release()
+	})
+}
+
+type cancelAfterPayloadLeaseGrowthContext struct {
+	context.Context
+	lease     *PayloadLease
+	threshold int64
+}
+
+func (ctx *cancelAfterPayloadLeaseGrowthContext) Err() error {
+	if ctx.lease != nil && ctx.lease.Size() >= ctx.threshold {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestC12RTreeRejectsDuplicateNamesAcrossTheWholeResponse(t *testing.T) {
+	path := "target.go"
+	duplicate := blobTestTreeEntry{path: "other.go", mode: "100644", typeName: "blob", sha: blobTestHelloSHA}
+	target := blobTestTreeEntry{path: path, mode: "100644", typeName: "blob", sha: blobTestHelloSHA}
+	cases := []struct {
+		name    string
+		entries []blobTestTreeEntry
+	}{
+		{name: "duplicate requested name", entries: []blobTestTreeEntry{target, target}},
+		{name: "contradictory unrelated names before target", entries: []blobTestTreeEntry{duplicate, {path: duplicate.path, mode: "100644", typeName: "blob", sha: blobTestEmptySHA}}},
+		{name: "duplicate before and after target", entries: []blobTestTreeEntry{duplicate, target, duplicate}},
+		{name: "identical unrelated duplicate", entries: []blobTestTreeEntry{duplicate, duplicate}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			body := blobTreeJSON(blobTestRootSHA, test.entries, false)
+			decoded, failure := decodeTreeObject(context.Background(), body, blobTestSHA(t, blobTestRootSHA), path)
+			if failure != ports.BlobFailureConflictingObservation || decoded.observation.Entry.State != domain.ObservationConflicted {
+				t.Fatalf("duplicate tree result = entry state %v, failure %q", decoded.observation.Entry.State, failure)
+			}
+			calls := 0
+			adapter := blobTestAdapter(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+				calls++
+				switch request.URL.Path {
+				case "/repos/Owner/Repo_Name/git/commits/" + blobTestCommitSHA:
+					return blobResponse(request, blobCommitJSON(blobTestCommitSHA, blobTestRootSHA))
+				case "/repos/Owner/Repo_Name/git/trees/" + blobTestRootSHA:
+					return blobResponse(request, body)
+				default:
+					return nil, fmt.Errorf("unexpected request after duplicate tree: %q", request.URL.String())
+				}
+			})
+			view, readErr := adapter.ReadFile(context.Background(), blobTestRepository(t), blobTestSHA(t, blobTestCommitSHA), blobTestPath(t, path))
+			if view == nil {
+				t.Fatal("duplicate tree should retain its bounded partial view")
+			}
+			defer view.Release()
+			requireBlobFailure(t, readErr, ports.BlobFailureConflictingObservation)
+			traversal, ok := view.TraversalAt(0)
+			if !ok || view.IdentityState() != ports.FileIdentityUnavailable || calls != 2 ||
+				traversal.Entry.State != domain.ObservationConflicted || view.TerminalEntry().State != domain.ObservationConflicted {
+				t.Fatalf("duplicate tree became path evidence: identity=%v traversal=%v terminal=%v calls=%d",
+					view.IdentityState(), traversal.Entry, view.TerminalEntry(), calls)
+			}
+		})
+	}
+}
+
+func TestC12RTreeDuplicateIndexUsesSharedPayloadBudget(t *testing.T) {
+	path := "absent.go"
+	entries := make([]blobTestTreeEntry, 201)
+	for index := 0; index < 200; index++ {
+		entries[index] = blobTestTreeEntry{
+			path: fmt.Sprintf("source-%03d.go", index), mode: "100644", typeName: "blob", sha: blobTestHelloSHA,
+		}
+	}
+	entries[200] = entries[0]
+	treeBody := blobTreeJSON(blobTestRootSHA, entries, false)
+	parserAndResponseBytes := int64(len(treeBody)) * 3
+	indexAllowance := treeNameIndexEntryBytes * 199
+	remaining := blobViewMetadataBytes + parserAndResponseBytes + indexAllowance + 64
+	if remaining >= retainedPayloadLimit {
+		t.Fatalf("synthetic tree leaves no useful shared-budget pressure: remaining=%d", remaining)
+	}
+
+	budget := testBudget(t)
+	filler, err := budget.RetainedPayloads().Reserve(retainedPayloadLimit - remaining)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer filler.Release()
+	adapter := blobTestAdapter(t, budget, blobSingleFileTransportWithBodies(path,
+		blobCommitJSON(blobTestCommitSHA, blobTestRootSHA), treeBody,
+		blobContentsJSON(path, blobTestHelloSHA, []byte("hello"))))
+	view, readErr := adapter.ReadFile(context.Background(), blobTestRepository(t), blobTestSHA(t, blobTestCommitSHA), blobTestPath(t, path))
+	if view == nil {
+		t.Fatal("budget-limited tree should retain its bounded partial view")
+	}
+	defer view.Release()
+	requireBlobFailure(t, readErr, ports.BlobFailureResourceLimit)
+	if view.IdentityState() == ports.FileIdentityPathAbsent || view.TerminalEntry().State == domain.ObservationMissing ||
+		budget.RequestCount() != 2 {
+		t.Fatalf("budget-limited duplicate index established absence or continued: state=%v terminal=%v requests=%d",
+			view.IdentityState(), view.TerminalEntry(), budget.RequestCount())
+	}
+	view.Release()
+	if got := budget.RetainedPayloads().Used(); got != filler.Size() {
+		t.Fatalf("failed tree parse retained parser/index bytes: used=%d filler=%d", got, filler.Size())
+	}
+	filler.Release()
+	if got := budget.RetainedPayloads().Used(); got != 0 {
+		t.Fatalf("shared-budget regression test leaked %d payload bytes", got)
+	}
+}
+
+func TestC12RRejectsLossyJSONUnicodeIdentity(t *testing.T) {
+	requested := "file.\uFFFD.txt"
+	treeSHA := blobTestSHA(t, blobTestRootSHA)
+	malformedPaths := []struct {
+		name string
+		json string
+	}{
+		{name: "isolated high surrogate", json: `"file.\ud800.txt"`},
+		{name: "isolated low surrogate", json: `"file.\udfff.txt"`},
+		{name: "invalid surrogate pair", json: `"file.\ud800\u0041.txt"`},
+		{name: "high surrogate followed by literal", json: `"file.\ud800x.txt"`},
+	}
+	for _, test := range malformedPaths {
+		t.Run(test.name, func(t *testing.T) {
+			body := []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":` + test.json +
+				`,"mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"}]}`)
+			decoded, failure := decodeTreeObject(context.Background(), body, treeSHA, requested)
+			if failure != ports.BlobFailureInvalidMetadata || decoded.observation.Entry.Known() ||
+				decoded.observation.Entry.State == domain.ObservationMissing {
+				t.Fatalf("malformed Unicode tree path = entry state %v, failure %q", decoded.observation.Entry.State, failure)
+			}
+		})
+	}
+
+	validPaths := []struct {
+		name     string
+		path     string
+		pathJSON string
+	}{
+		{name: "valid escaped surrogate pair", path: "dir.😀.txt", pathJSON: `"dir.\ud83d\ude00.txt"`},
+		{name: "escaped replacement rune", path: requested, pathJSON: `"file.\ufffd.txt"`},
+		{name: "literal replacement rune", path: requested, pathJSON: `"file.�.txt"`},
+		{name: "ordinary non-ASCII", path: "雪/файл.go", pathJSON: `"雪"`},
+	}
+	for _, test := range validPaths {
+		t.Run(test.name, func(t *testing.T) {
+			segment := test.path
+			if slash := strings.LastIndex(segment, "/"); slash >= 0 {
+				segment = segment[slash+1:]
+				test.pathJSON = `"` + segment + `"`
+			}
+			body := []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":` + test.pathJSON +
+				`,"mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"}]}`)
+			decoded, failure := decodeTreeObject(context.Background(), body, treeSHA, segment)
+			if failure != "" || !decoded.observation.Entry.Known() || decoded.observation.Entry.Value.PathSegment != segment {
+				t.Fatalf("valid Unicode path = entry state %v, failure %q", decoded.observation.Entry.State, failure)
+			}
+		})
+	}
+
+	contentsCases := []struct {
+		name string
+		body string
+	}{
+		{name: "malformed contents path", body: `{"path":"file.\ud800.txt"}`},
+		{name: "malformed identity field name", body: `{"pa\ud800th":"file.\ufffd.txt"}`},
+	}
+	for _, test := range contentsCases {
+		t.Run(test.name, func(t *testing.T) {
+			_, failure := decodeContentsObject(context.Background(), []byte(test.body))
+			if failure != ports.BlobFailureInvalidMetadata {
+				t.Fatalf("decodeContentsObject() failure = %q, want invalid metadata", failure)
+			}
+		})
+	}
+	validContentsUnicode := []byte(`{"path":"dir.\ud83d\ude00/file.\ufffd.txt"}`)
+	decodedContents, failure := decodeContentsObject(context.Background(), validContentsUnicode)
+	if failure != "" || !decodedContents.path.Known() || decodedContents.path.Value != "dir.😀/file.\uFFFD.txt" {
+		t.Fatalf("valid escaped Contents path = %v, failure %q", decodedContents.path, failure)
+	}
+	pathWithEscapes := "dir/quoted\"and\\backslash.go"
+	pathWire, err := json.Marshal(map[string]string{"path": pathWithEscapes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pathWire = bytes.ReplaceAll(pathWire, []byte("/"), []byte("\\/"))
+	decodedContents, failure = decodeContentsObject(context.Background(), pathWire)
+	if failure != "" || !decodedContents.path.Known() || decodedContents.path.Value != pathWithEscapes {
+		t.Fatalf("escaped slash/quote/backslash path = %v, failure %q", decodedContents.path, failure)
+	}
+	if _, failure := decodeCommitObject(context.Background(), []byte(`{"sh\ud800a":"`+blobTestCommitSHA+`","tree":{"sha":"`+blobTestRootSHA+`"}}`), blobTestSHA(t, blobTestCommitSHA)); failure != ports.BlobFailureInvalidMetadata {
+		t.Fatalf("malformed commit field name failure = %q, want invalid metadata", failure)
+	}
+	if _, failure := decodeTreeObject(context.Background(), []byte(`{"sha":"`+blobTestRootSHA+`","tr\ud800uncated":false,"tree":[]}`), treeSHA, "target.go"); failure != ports.BlobFailureInvalidMetadata {
+		t.Fatalf("malformed tree field name failure = %q, want invalid metadata", failure)
+	}
+
+	malformedTree := []byte(`{"sha":"` + blobTestRootSHA + `","truncated":false,"tree":[{"path":"file.\ud800.txt","mode":"100644","type":"blob","sha":"` + blobTestHelloSHA + `"}]}`)
+	goodContents := blobContentsJSON(requested, blobTestHelloSHA, []byte("hello"))
+	adapter := blobTestAdapter(t, testBudget(t), blobSingleFileTransportWithBodies(requested,
+		blobCommitJSON(blobTestCommitSHA, blobTestRootSHA), malformedTree, goodContents))
+	view, readErr := adapter.ReadFile(context.Background(), blobTestRepository(t), blobTestSHA(t, blobTestCommitSHA), blobTestPath(t, requested))
+	if view == nil {
+		t.Fatal("malformed tree path should retain bounded response evidence")
+	}
+	defer view.Release()
+	requireBlobFailure(t, readErr, ports.BlobFailureInvalidMetadata)
+	if view.IdentityState() == ports.FileIdentityPathAbsent || view.IdentityState() == ports.FileIdentityRegularFile ||
+		view.TerminalEntry().State == domain.ObservationMissing || view.ContentState() != ports.FileContentUnavailable {
+		t.Fatalf("malformed tree path aliased a legitimate U+FFFD path: identity=%v terminal=%v content=%v",
+			view.IdentityState(), view.TerminalEntry(), view.ContentState())
+	}
+
+	validTree := blobTreeJSON(blobTestRootSHA, []blobTestTreeEntry{{path: requested, mode: "100644", typeName: "blob", sha: blobTestHelloSHA}}, false)
+	malformedContents := []byte(`{"type":"file","path":"file.\ud800.txt","sha":"` + blobTestHelloSHA + `","size":5,"encoding":"base64","content":"aGVsbG8="}`)
+	adapter = blobTestAdapter(t, testBudget(t), blobSingleFileTransportWithBodies(requested,
+		blobCommitJSON(blobTestCommitSHA, blobTestRootSHA), validTree, malformedContents))
+	view, readErr = adapter.ReadFile(context.Background(), blobTestRepository(t), blobTestSHA(t, blobTestCommitSHA), blobTestPath(t, requested))
+	if view == nil {
+		t.Fatal("malformed Contents path should retain bounded tree identity")
+	}
+	defer view.Release()
+	requireBlobFailure(t, readErr, ports.BlobFailureInvalidMetadata)
+	if view.ContentState() != ports.FileContentUnavailable || view.VerifiedBlobSHA().Known() {
+		t.Fatalf("malformed Contents path established verified content: state=%v verified=%v", view.ContentState(), view.VerifiedBlobSHA())
+	}
+
+	nestedPath := "雪/файл.go"
+	childTree := "2222222222222222222222222222222222222222"
+	var nestedCalls int
+	nestedAdapter := blobTestAdapter(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
+		nestedCalls++
+		switch request.URL.Path {
+		case "/repos/Owner/Repo_Name/git/commits/" + blobTestCommitSHA:
+			return blobResponse(request, blobCommitJSON(blobTestCommitSHA, blobTestRootSHA))
+		case "/repos/Owner/Repo_Name/git/trees/" + blobTestRootSHA:
+			return blobResponse(request, blobTreeJSON(blobTestRootSHA, []blobTestTreeEntry{{path: "雪", mode: "040000", typeName: "tree", sha: childTree}}, false))
+		case "/repos/Owner/Repo_Name/git/trees/" + childTree:
+			return blobResponse(request, blobTreeJSON(childTree, []blobTestTreeEntry{{path: "файл.go", mode: "100644", typeName: "blob", sha: blobTestHelloSHA}}, false))
+		case "/repos/Owner/Repo_Name/contents/" + nestedPath:
+			return blobResponse(request, blobContentsJSON(nestedPath, blobTestHelloSHA, []byte("hello")))
+		default:
+			return nil, fmt.Errorf("unexpected nested Unicode path request %q", request.URL.String())
+		}
+	})
+	nestedView, nestedErr := nestedAdapter.ReadFile(context.Background(), blobTestRepository(t), blobTestSHA(t, blobTestCommitSHA), blobTestPath(t, nestedPath))
+	if nestedView == nil {
+		t.Fatal("valid non-ASCII nested path should retain file evidence")
+	}
+	defer nestedView.Release()
+	if nestedErr != nil || nestedView.IdentityState() != ports.FileIdentityRegularFile ||
+		nestedView.ContentState() != ports.FileContentVerifiedSupportedText || nestedCalls != 4 {
+		t.Fatalf("valid non-ASCII nested path was rejected: identity=%v content=%v calls=%d err=%v",
+			nestedView.IdentityState(), nestedView.ContentState(), nestedCalls, nestedErr)
+	}
+}
+
+func TestC12RGitLFSPointersRemainVerifiedUnsupportedText(t *testing.T) {
+	const (
+		current  = "https://git-lfs.github.com/spec/v1"
+		hawser   = "https://hawser.github.com/spec/v1"
+		gitMedia = "http://git-media.io/v/2"
+	)
+	cases := []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{name: "canonical pointer", body: []byte("version " + current + "\noid sha256:" + strings.Repeat("a", 64) + "\nsize 7\n"), want: true},
+		{name: "legacy hawser pointer", body: []byte("version " + hawser + "\noid sha256:" + strings.Repeat("b", 64) + "\nsize 7\n"), want: true},
+		{name: "legacy git-media pointer", body: []byte("version " + gitMedia + "\noid sha256:" + strings.Repeat("c", 64) + "\nsize 7\n"), want: true},
+		{name: "known version with malformed metadata", body: []byte("version " + current + "\noid nope\nsize many\n"), want: true},
+		{name: "ambiguous current version prefix", body: []byte("version https://git-lfs.github.com/spec/v2\noid sha256:" + strings.Repeat("d", 64) + "\nsize 7\n"), want: true},
+		{name: "ordinary source mentioning Git LFS later", body: []byte("// Git LFS pointers use version " + current + "\nconst message = \"not a pointer\"\n"), want: false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			path := "pointer.txt"
+			sha := blobTestGitSHA(test.body)
+			entry := blobTestTreeEntry{path: path, mode: "100644", typeName: "blob", sha: sha}
+			calls := 0
+			view, err, _ := blobTestRead(t, path, func(request *http.Request) (*http.Response, error) {
+				calls++
+				return blobSingleFileTransport(path, entry, blobContentsJSON(path, sha, test.body))(request)
+			})
+			if view == nil {
+				t.Fatal("verified content should retain a file view")
+			}
+			defer view.Release()
+			if test.want {
+				requireBlobFailure(t, err, ports.BlobFailureLFSAmbiguity)
+				data, ok := view.ContentCopy()
+				if !ok || !bytes.Equal(data, test.body) || !view.VerifiedBlobSHA().Known() ||
+					view.ContentState() != ports.FileContentVerifiedUnsupportedText ||
+					view.LineCount().State != domain.ObservationUnsupported ||
+					view.TrailingNewline().State != domain.ObservationUnsupported {
+					t.Fatalf("LFS pointer evidence = bytes %t verified %v state %v lines %v trailing %v",
+						ok, view.VerifiedBlobSHA(), view.ContentState(), view.LineCount(), view.TrailingNewline())
+				}
+			} else if err != nil || view.ContentState() != ports.FileContentVerifiedSupportedText {
+				t.Fatalf("ordinary source was rejected: state=%v error=%v", view.ContentState(), err)
+			}
+			if calls != 3 {
+				t.Fatalf("pointer detection issued %d requests, want the three fixed routes", calls)
+			}
+		})
 	}
 }
 

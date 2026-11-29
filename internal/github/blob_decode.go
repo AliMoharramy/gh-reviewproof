@@ -23,8 +23,15 @@ const (
 	maximumJSONFieldNameBytes = 256
 	maximumJSONDepth          = 128
 	base64ChunkBytes          = 32 << 10
-	lfsPointerPrefix          = "version https://git-lfs.github.com/spec/v1"
+	// Reserve a conservative map-header and bucket-growth allowance per name.
+	treeNameIndexEntryBytes = int64(256)
 )
+
+var lfsPointerVersionPrefixes = [...][]byte{
+	[]byte("version https://git-lfs.github.com/spec"),
+	[]byte("version https://hawser.github.com/spec"),
+	[]byte("version http://git-media.io/"),
+}
 
 type decodedCommitObject struct {
 	returnedSHA domain.Observation[domain.SHA]
@@ -38,6 +45,8 @@ type decodedTreeObject struct {
 type treeEntriesResult struct {
 	count    domain.Observation[int64]
 	entry    domain.Observation[ports.FileTreeEntry]
+	matched  ports.FileTreeEntry
+	found    bool
 	conflict bool
 }
 
@@ -45,6 +54,9 @@ func decodeCommitObject(ctx context.Context, data []byte, requested domain.SHA) 
 	result := decodedCommitObject{
 		returnedSHA: domain.MissingObservation[domain.SHA](),
 		rootTreeSHA: domain.MissingObservation[domain.SHA](),
+	}
+	if failure := validateBlobJSONUnicode(ctx, data); failure != "" {
+		return result, failure
 	}
 	var returnedText = domain.MissingObservation[string]()
 	var rootText = domain.MissingObservation[string]()
@@ -136,14 +148,27 @@ func decodeTreeObject(
 	requestedTree domain.SHA,
 	requestedSegment string,
 ) (decodedTreeObject, ports.BlobFailureKind) {
+	return decodeTreeObjectWithLease(ctx, data, requestedTree, requestedSegment, nil)
+}
+
+func decodeTreeObjectWithLease(
+	ctx context.Context,
+	data []byte,
+	requestedTree domain.SHA,
+	requestedSegment string,
+	lease *PayloadLease,
+) (decodedTreeObject, ports.BlobFailureKind) {
 	result := decodedTreeObject{observation: ports.FileTreeTraversalObservation{
 		RequestedTreeSHA: requestedTree,
 		ReturnedTreeSHA:  domain.MissingObservation[domain.SHA](),
 		Truncated:        domain.MissingObservation[bool](),
 		PathSegment:      requestedSegment,
 		EntryCount:       domain.MissingObservation[int64](),
-		Entry:            domain.MissingObservation[ports.FileTreeEntry](),
+		Entry:            domain.UnknownObservation[ports.FileTreeEntry](),
 	}}
+	if failure := validateBlobJSONUnicode(ctx, data); failure != "" {
+		return result, failure
+	}
 	var shaText = domain.MissingObservation[string]()
 	var truncated = domain.MissingObservation[bool]()
 	shaSeen, truncatedSeen, treeSeen := false, false, false
@@ -172,11 +197,12 @@ func decodeTreeObject(
 		case "tree":
 			if treeSeen {
 				entries.entry = domain.ConflictedObservation[ports.FileTreeEntry]()
+				entries.conflict = true
 				return skipBlobJSONValue(ctx, decoder)
 			}
 			treeSeen = true
 			var kind ports.BlobFailureKind
-			entries, kind = decodeTreeEntries(ctx, decoder, requestedSegment)
+			entries, kind = decodeTreeEntries(ctx, decoder, requestedSegment, lease)
 			return kind
 		default:
 			return skipBlobJSONValue(ctx, decoder)
@@ -188,12 +214,17 @@ func decodeTreeObject(
 	result.observation.ReturnedTreeSHA = parseBlobSHAObservation(shaText)
 	result.observation.Truncated = truncated
 	result.observation.EntryCount = entries.count
-	result.observation.Entry = entries.entry
 	if failure != "" {
+		if entries.conflict {
+			result.observation.Entry = domain.ConflictedObservation[ports.FileTreeEntry]()
+		}
 		return result, failure
 	}
 	if result.observation.ReturnedTreeSHA.State == domain.ObservationConflicted ||
 		result.observation.Truncated.State == domain.ObservationConflicted || entries.conflict {
+		if entries.conflict {
+			result.observation.Entry = domain.ConflictedObservation[ports.FileTreeEntry]()
+		}
 		return result, ports.BlobFailureConflictingObservation
 	}
 	if !result.observation.ReturnedTreeSHA.Known() {
@@ -209,19 +240,39 @@ func decodeTreeObject(
 		return result, ports.BlobFailureTreeTruncated
 	}
 	if !treeSeen || !entries.count.Known() {
+		if entries.entry.State == domain.ObservationInvalid || entries.entry.State == domain.ObservationNull {
+			result.observation.Entry = entries.entry
+		}
 		return result, ports.BlobFailureInvalidMetadata
 	}
-	if result.observation.Entry.State == domain.ObservationConflicted {
-		return result, ports.BlobFailureConflictingObservation
+	if entries.entry.State == domain.ObservationInvalid || entries.entry.State == domain.ObservationNull {
+		result.observation.Entry = entries.entry
+		return result, ports.BlobFailureInvalidMetadata
+	}
+	if entries.found {
+		result.observation.Entry = domain.KnownObservation(entries.matched)
+	} else {
+		result.observation.Entry = domain.MissingObservation[ports.FileTreeEntry]()
 	}
 	return result, ""
 }
 
-func decodeTreeEntries(ctx context.Context, decoder *json.Decoder, requestedSegment string) (treeEntriesResult, ports.BlobFailureKind) {
-	result := treeEntriesResult{
+func decodeTreeEntries(
+	ctx context.Context,
+	decoder *json.Decoder,
+	requestedSegment string,
+	lease *PayloadLease,
+) (result treeEntriesResult, failure ports.BlobFailureKind) {
+	result = treeEntriesResult{
 		count: domain.UnknownObservation[int64](),
-		entry: domain.MissingObservation[ports.FileTreeEntry](),
+		entry: domain.UnknownObservation[ports.FileTreeEntry](),
 	}
+	var reservedIndexBytes int64
+	defer func() {
+		if lease != nil && reservedIndexBytes > 0 && lease.shrink(reservedIndexBytes) != nil {
+			failure = ports.BlobFailureResourceLimit
+		}
+	}()
 	token, failure := nextBlobJSONToken(ctx, decoder)
 	if failure != "" {
 		return result, failure
@@ -242,7 +293,7 @@ func decodeTreeEntries(ctx context.Context, decoder *json.Decoder, requestedSegm
 	}
 
 	var count int64
-	found := false
+	var names map[string]struct{}
 	for decoder.More() {
 		if kind := blobContextFailure(ctx.Err()); kind != "" {
 			return result, kind
@@ -255,16 +306,25 @@ func decodeTreeEntries(ctx context.Context, decoder *json.Decoder, requestedSegm
 			return result, kind
 		}
 		count++
-		if entry.PathSegment != requestedSegment {
-			continue
-		}
-		if found {
+		if _, found := names[entry.PathSegment]; found {
 			result.entry = domain.ConflictedObservation[ports.FileTreeEntry]()
 			result.conflict = true
-			continue
+			return result, ports.BlobFailureConflictingObservation
 		}
-		found = true
-		result.entry = domain.KnownObservation(entry)
+		if lease != nil {
+			if err := lease.Grow(treeNameIndexEntryBytes); err != nil {
+				return result, ports.BlobFailureResourceLimit
+			}
+			reservedIndexBytes += treeNameIndexEntryBytes
+		}
+		if names == nil {
+			names = make(map[string]struct{})
+		}
+		names[entry.PathSegment] = struct{}{}
+		if entry.PathSegment == requestedSegment {
+			result.found = true
+			result.matched = entry
+		}
 	}
 	closing, failure := nextBlobJSONToken(ctx, decoder)
 	if failure != "" {
@@ -328,7 +388,7 @@ func decodeTreeEntry(ctx context.Context, decoder *json.Decoder) (ports.FileTree
 	if !pathText.Known() || !modeText.Known() || !typeText.Known() || !shaText.Known() {
 		return result, ports.BlobFailureInvalidMetadata
 	}
-	if !validGitTreeSegment(pathText.Value) {
+	if len(pathText.Value) > maxRouteURLBytes || !validGitTreeSegment(pathText.Value) {
 		return result, ports.BlobFailureInvalidMetadata
 	}
 	mode, validMode := parseGitFileMode(modeText.Value)
@@ -531,6 +591,9 @@ func decodeContentsObject(ctx context.Context, data []byte) (decodedContentsFiel
 		size:     domain.MissingObservation[int64](),
 		encoding: domain.MissingObservation[string](),
 		content:  domain.MissingObservation[string](),
+	}
+	if failure := validateBlobJSONUnicode(ctx, data); failure != "" {
+		return fields, failure
 	}
 	seen := make(map[string]bool, 6)
 	conflicted := false
@@ -798,15 +861,101 @@ func blobUTF8Valid(ctx context.Context, data []byte) (bool, ports.BlobFailureKin
 	return true, ""
 }
 
+// validateBlobJSONUnicode rejects invalid raw UTF-8 and unpaired UTF-16
+// surrogate escapes before encoding/json can replace them with U+FFFD.
+func validateBlobJSONUnicode(ctx context.Context, data []byte) ports.BlobFailureKind {
+	validUTF8, failure := blobUTF8Valid(ctx, data)
+	if failure != "" {
+		return failure
+	}
+	if !validUTF8 {
+		return ports.BlobFailureInvalidMetadata
+	}
+
+	inString := false
+	for offset, nextCheck := 0, 0; offset < len(data); {
+		if offset >= nextCheck {
+			if kind := blobContextFailure(ctx.Err()); kind != "" {
+				return kind
+			}
+			nextCheck = offset + base64ChunkBytes
+		}
+		value := data[offset]
+		if !inString {
+			if value == '"' {
+				inString = true
+			}
+			offset++
+			continue
+		}
+		if value == '"' {
+			inString = false
+			offset++
+			continue
+		}
+		if value != '\\' {
+			offset++
+			continue
+		}
+		if offset+1 >= len(data) {
+			return ports.BlobFailureInvalidMetadata
+		}
+		if data[offset+1] != 'u' {
+			offset += 2
+			continue
+		}
+		codeUnit, ok := jsonUnicodeCodeUnit(data, offset)
+		if !ok {
+			return ports.BlobFailureInvalidMetadata
+		}
+		switch {
+		case codeUnit >= 0xD800 && codeUnit <= 0xDBFF:
+			lowOffset := offset + 6
+			low, validPair := jsonUnicodeCodeUnit(data, lowOffset)
+			if !validPair || low < 0xDC00 || low > 0xDFFF {
+				return ports.BlobFailureInvalidMetadata
+			}
+			offset += 12
+		case codeUnit >= 0xDC00 && codeUnit <= 0xDFFF:
+			return ports.BlobFailureInvalidMetadata
+		default:
+			offset += 6
+		}
+	}
+	if kind := blobContextFailure(ctx.Err()); kind != "" {
+		return kind
+	}
+	return ""
+}
+
+func jsonUnicodeCodeUnit(data []byte, offset int) (uint16, bool) {
+	if offset < 0 || offset+6 > len(data) || data[offset] != '\\' || data[offset+1] != 'u' {
+		return 0, false
+	}
+	var value uint16
+	for index := offset + 2; index < offset+6; index++ {
+		value <<= 4
+		switch digit := data[index]; {
+		case digit >= '0' && digit <= '9':
+			value |= uint16(digit - '0')
+		case digit >= 'a' && digit <= 'f':
+			value |= uint16(digit-'a') + 10
+		case digit >= 'A' && digit <= 'F':
+			value |= uint16(digit-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return value, true
+}
+
 func looksLikeLFSPointer(data []byte) bool {
-	if !bytes.HasPrefix(data, []byte(lfsPointerPrefix)) {
-		return false
+	for _, prefix := range lfsPointerVersionPrefixes {
+		if bytes.HasPrefix(data, prefix) {
+			return true
+		}
 	}
-	if len(data) == len(lfsPointerPrefix) {
-		return true
-	}
-	next := data[len(lfsPointerPrefix)]
-	return next == '\n' || next == '\r'
+	return false
 }
 
 func zeroBytes(data []byte) {

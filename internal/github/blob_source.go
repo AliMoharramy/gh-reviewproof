@@ -110,7 +110,7 @@ func (adapter *BlobAdapter) ReadFile(
 		}
 		decodedTree, failure := decodeBlobResponse(ctx, view, response, OperationTree,
 			func(ctx context.Context, data []byte) (decodedTreeObject, ports.BlobFailureKind) {
-				return decodeTreeObject(ctx, data, currentTreeSHA, segment)
+				return decodeTreeObjectWithLease(ctx, data, currentTreeSHA, segment, view.lease)
 			})
 		view.traversals = append(view.traversals, decodedTree.observation)
 		if index == len(segments)-1 {
@@ -119,10 +119,17 @@ func (adapter *BlobAdapter) ReadFile(
 		if failure != "" {
 			return failBlobView(view, failure)
 		}
-		if !decodedTree.observation.Entry.Known() {
+		if decodedTree.observation.Entry.State == domain.ObservationMissing {
 			view.identityState = ports.FileIdentityPathAbsent
-			view.terminalEntry = domain.MissingObservation[ports.FileTreeEntry]()
+			if index == len(segments)-1 {
+				view.terminalEntry = domain.MissingObservation[ports.FileTreeEntry]()
+			} else {
+				view.terminalEntry = domain.UnknownObservation[ports.FileTreeEntry]()
+			}
 			return failBlobView(view, ports.BlobFailurePathAbsent)
+		}
+		if !decodedTree.observation.Entry.Known() {
+			return failBlobView(view, ports.BlobFailureInvalidMetadata)
 		}
 
 		entry := decodedTree.observation.Entry.Value
@@ -180,13 +187,6 @@ func decodeBlobResponse[T any](
 	data := response.Payload.Bytes()
 	if int64(len(data)) > maxResponsePayloadBytes {
 		return zero, ports.BlobFailureResourceLimit
-	}
-	validUTF8, utf8Failure := blobUTF8Valid(ctx, data)
-	if utf8Failure != "" {
-		return zero, utf8Failure
-	}
-	if !validUTF8 {
-		return zero, ports.BlobFailureInvalidMetadata
 	}
 	if kind := blobContextFailure(ctx.Err()); kind != "" {
 		return zero, kind
