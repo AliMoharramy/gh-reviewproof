@@ -463,6 +463,50 @@ func TestCorrelateConfirmsRenameOnlyWithExactDestinationEvidence(t *testing.T) {
 	}
 }
 
+func TestCorrelateConfirmedRenameSurvivesUnsupportedLineAnchor(t *testing.T) {
+	t.Parallel()
+	input := correlationFixture(t)
+	setHeadPathAbsent(&input)
+	input.Anchor.Side = KnownObservation(SideLeft)
+	input.Anchor.StartSide = KnownObservation(SideLeft)
+	input.Anchor.StructuralEligible = false
+	destination, err := NewRepoPath("src/renamed.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input.ComparisonFile = FileComparisonObservation{
+		Status:          KnownObservation(ComparisonFileChangeRenamed),
+		OriginalPath:    input.Anchor.Path,
+		DestinationPath: KnownObservation(destination),
+	}
+	input.DestinationFile = ImmutableFileObservation{
+		Commit:    input.Relationship.HeadCommit,
+		Path:      KnownObservation(destination),
+		Identity:  EndpointIdentityRegularFile,
+		Text:      EndpointTextUnsupported,
+		Blob:      input.OriginalFile.Blob,
+		LineCount: UnknownObservation[int64](),
+	}
+	input.Patch, _ = NewPatchResult(PatchNotApplicable, nil, ReasonUnsupportedRename)
+
+	got := Correlate(input)
+	if got.Classification() != EvidenceFileRenamed {
+		t.Fatalf("classification = %q, want path-level file renamed despite unsupported line side", got.Classification())
+	}
+	if changed, known := got.FileChanged().ValueIfKnown(); !known || !changed {
+		t.Fatalf("file_changed = (%t,%t), want (true,true)", changed, known)
+	}
+	assertUnknownRanges(t, got)
+	if got.RangeCoverage() != CoveragePartial || got.PatchVerification() != PatchNotApplicable {
+		t.Fatalf("coverage/patch = (%v,%v), want partial/not-applicable", got.RangeCoverage(), got.PatchVerification())
+	}
+	for _, reason := range []Reason{ReasonUnsupportedAnchorSide, ReasonUnsupportedRename} {
+		if !containsCorrelationReason(got.Reasons(), reason) {
+			t.Errorf("reasons = %v, want %q", got.Reasons(), reason)
+		}
+	}
+}
+
 func TestCorrelateRejectsRenameWithoutMatchingDestinationTreeFile(t *testing.T) {
 	t.Parallel()
 	input := correlationFixture(t)
