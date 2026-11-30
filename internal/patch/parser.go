@@ -61,7 +61,6 @@ func Parse(ctx context.Context, input []byte) (*ParsedPatch, error) {
 	}
 
 	var previousOldEnd, previousNewEnd uint64
-	havePreviousHunk := false
 	var oldEOF, newEOF bool
 	var oldEOFBoundary, newEOFBoundary uint64
 	for {
@@ -97,7 +96,12 @@ func Parse(ctx context.Context, input []byte) (*ParsedPatch, error) {
 		if !oldOK || !newOK || oldRange.count == 0 && newRange.count == 0 {
 			return nil, parseFailure(FailureMalformed)
 		}
-		if havePreviousHunk && (oldBefore < previousOldEnd || newBefore < previousNewEnd) {
+		if oldBefore < previousOldEnd || newBefore < previousNewEnd {
+			return nil, parseFailure(FailureMalformed)
+		}
+		// Untouched spans must contain the same number of lines on both
+		// sides. Monotonicity above makes both unsigned subtractions safe.
+		if oldBefore-previousOldEnd != newBefore-previousNewEnd {
 			return nil, parseFailure(FailureMalformed)
 		}
 		if oldEOF && (oldRange.count != 0 || oldBefore != oldEOFBoundary) {
@@ -135,7 +139,6 @@ func Parse(ctx context.Context, input []byte) (*ParsedPatch, error) {
 		})
 
 		previousOldEnd, previousNewEnd = oldEnd, newEnd
-		havePreviousHunk = true
 		header, ok, kind = reader.next(ctx)
 		if kind != "" {
 			return nil, parseFailure(kind)
@@ -506,6 +509,10 @@ func applyEOFMarker(
 	newEOFBoundary *uint64,
 ) bool {
 	operation := &parsed.operations[operationIndex]
+	if operation.payloadStart == operation.payloadEnd {
+		// A zero-byte line cannot be unterminated: an empty file has no line.
+		return false
+	}
 	switch operation.kind {
 	case OperationContext:
 		if *oldEOF || *newEOF {

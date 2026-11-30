@@ -138,7 +138,10 @@ type operationRecord struct {
 }
 
 // ParsedPatch owns one immutable copy of its input and validated syntax
-// records. The raw source is never exposed by its diagnostic formatting.
+// records. MaxPatchBytes bounds the serialized source, not total retained
+// heap: fixed-size hunk and operation records add bounded per-record storage,
+// so dense short-record patches can retain more memory than their input size.
+// The raw source is never exposed by its diagnostic formatting.
 type ParsedPatch struct {
 	source     string
 	hunks      []hunkRecord
@@ -159,9 +162,9 @@ func (parsed *ParsedPatch) HunkAt(index int) (Hunk, bool) {
 	return Hunk{parsed: parsed, index: uint32(index)}, true
 }
 
-func (parsed *ParsedPatch) String() string   { return "ParsedPatch(<validated syntax>)" }
-func (parsed *ParsedPatch) GoString() string { return parsed.String() }
-func (parsed *ParsedPatch) Format(state fmt.State, _ rune) {
+func (ParsedPatch) String() string          { return "ParsedPatch(<validated syntax>)" }
+func (parsed ParsedPatch) GoString() string { return parsed.String() }
+func (parsed ParsedPatch) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, parsed.String())
 }
 

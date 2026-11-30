@@ -16,6 +16,8 @@ func FuzzParse(f *testing.F) {
 		[]byte("@@ -1 +0,0 @@\n-old\n"),
 		[]byte("@@ -1 +0,0 @@\n-old\n\\ No newline at end of file\n"),
 		[]byte("@@ -broken +1 @@\n-old\n+new\n"),
+		[]byte("@@ -1 +2 @@\n-old\n+new\n"),
+		[]byte("@@ -1 +1 @@\n-a\n+A\n@@ -5 +6 @@\n-b\n+B\n"),
 		[]byte("@@ -18446744073709551616 +1 @@\n-old\n+new\n"),
 		[]byte("@@ -1,2 +1,2 @@\n-old\n+new\n"),
 		[]byte{0xff, 0xfe},
@@ -85,8 +87,11 @@ func assertFuzzSyntax(t *testing.T, parsed *patch.ParsedPatch) {
 			oldRange.Count() == 0 && newRange.Count() == 0 {
 			t.Fatalf("hunk %d has invalid coordinate arithmetic", hunkIndex)
 		}
-		if hunkIndex > 0 && (oldBefore < previousOldEnd || newBefore < previousNewEnd) {
+		if oldBefore < previousOldEnd || newBefore < previousNewEnd {
 			t.Fatalf("hunk %d regresses a validated side range", hunkIndex)
+		}
+		if oldBefore-previousOldEnd != newBefore-previousNewEnd {
+			t.Fatalf("hunk %d has unequal untouched old/new spans", hunkIndex)
 		}
 		if oldEOF && (oldRange.Count() != 0 || oldBefore != oldEOFBoundary) {
 			t.Fatalf("hunk %d contradicts the old EOF observation", hunkIndex)

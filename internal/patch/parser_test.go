@@ -76,10 +76,10 @@ func TestParseValidHunks(t *testing.T) {
 		},
 		{
 			name:  "replacement",
-			input: []byte("@@ -4 +5 @@\n-old\n+new\n"),
+			input: []byte("@@ -4 +4 @@\n-old\n+new\n"),
 			want: []wantedHunk{{
 				old: wantedRange{start: 4, count: 1},
-				new: wantedRange{start: 5, count: 1},
+				new: wantedRange{start: 4, count: 1},
 				operations: []wantedOperation{
 					{kind: patch.OperationRemoval, payload: "old"},
 					{kind: patch.OperationAddition, payload: "new"},
@@ -381,6 +381,175 @@ func TestParseEOFMarkers(t *testing.T) {
 	})
 }
 
+func TestParseRequiresEqualUntouchedCoordinateGaps(t *testing.T) {
+	valid := []struct {
+		name  string
+		input []byte
+		want  []wantedHunk
+	}{
+		{
+			name:  "matching nonzero leading boundaries",
+			input: []byte("@@ -4 +4 @@\n-old\n+new\n"),
+			want: []wantedHunk{{
+				old:        wantedRange{start: 4, count: 1},
+				new:        wantedRange{start: 4, count: 1},
+				operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+			}},
+		},
+		{
+			name: "position shift after insertion",
+			input: []byte("@@ -0,0 +1 @@\n+first\n" +
+				"@@ -2 +3 @@\n-old\n+new\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 0, count: 0, explicit: true},
+					new:        wantedRange{start: 1, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "first"}},
+				},
+				{
+					old:        wantedRange{start: 2, count: 1},
+					new:        wantedRange{start: 3, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+				},
+			},
+		},
+		{
+			name: "position shift after deletion",
+			input: []byte("@@ -1 +0,0 @@\n-gone\n" +
+				"@@ -3 +2 @@\n-old\n+new\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 1, count: 1},
+					new:        wantedRange{start: 0, count: 0, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "gone"}},
+				},
+				{
+					old:        wantedRange{start: 3, count: 1},
+					new:        wantedRange{start: 2, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+				},
+			},
+		},
+		{
+			name: "positive cumulative edit displacement",
+			input: []byte("@@ -0,0 +1 @@\n+first\n" +
+				"@@ -2,0 +4,1 @@\n+middle\n" +
+				"@@ -4 +6 @@\n-old\n+new\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 0, count: 0, explicit: true},
+					new:        wantedRange{start: 1, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "first"}},
+				},
+				{
+					old:        wantedRange{start: 2, count: 0, explicit: true},
+					new:        wantedRange{start: 4, count: 1, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "middle"}},
+				},
+				{
+					old:        wantedRange{start: 4, count: 1},
+					new:        wantedRange{start: 6, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+				},
+			},
+		},
+		{
+			name: "negative cumulative edit displacement",
+			input: []byte("@@ -1 +0,0 @@\n-one\n" +
+				"@@ -3 +1,0 @@\n-two\n" +
+				"@@ -5 +3 @@\n-old\n+new\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 1, count: 1},
+					new:        wantedRange{start: 0, count: 0, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "one"}},
+				},
+				{
+					old:        wantedRange{start: 3, count: 1},
+					new:        wantedRange{start: 1, count: 0, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "two"}},
+				},
+				{
+					old:        wantedRange{start: 5, count: 1},
+					new:        wantedRange{start: 3, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+				},
+			},
+		},
+		{
+			name: "multiple insertion hunks at one old boundary",
+			input: []byte("@@ -2,0 +3,1 @@\n+first\n" +
+				"@@ -2,0 +4,1 @@\n+second\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 2, count: 0, explicit: true},
+					new:        wantedRange{start: 3, count: 1, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "first"}},
+				},
+				{
+					old:        wantedRange{start: 2, count: 0, explicit: true},
+					new:        wantedRange{start: 4, count: 1, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "second"}},
+				},
+			},
+		},
+		{
+			name:  "adjacent hunks",
+			input: []byte("@@ -1 +1 @@\n-a\n+A\n@@ -2 +2 @@\n-b\n+B"),
+			want: []wantedHunk{
+				{old: wantedRange{start: 1, count: 1}, new: wantedRange{start: 1, count: 1}, operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "a"}, {kind: patch.OperationAddition, payload: "A"}}},
+				{old: wantedRange{start: 2, count: 1}, new: wantedRange{start: 2, count: 1}, operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "b"}, {kind: patch.OperationAddition, payload: "B"}}},
+			},
+		},
+		{
+			name:  "equal leading boundaries at uint64 limit",
+			input: []byte("@@ -18446744073709551615 +18446744073709551615 @@\n-old\n+new\n"),
+			want: []wantedHunk{{
+				old:        wantedRange{start: ^uint64(0), count: 1},
+				new:        wantedRange{start: ^uint64(0), count: 1},
+				operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old"}, {kind: patch.OperationAddition, payload: "new"}},
+			}},
+		},
+		{
+			name: "EOF-marked replacement split across hunks",
+			input: []byte("@@ -1 +0,0 @@\n-old\n\\ No newline at end of file\n" +
+				"@@ -1,0 +1 @@\n+new\n\\ No newline at end of file\n"),
+			want: []wantedHunk{
+				{
+					old:        wantedRange{start: 1, count: 1},
+					new:        wantedRange{start: 0, count: 0, explicit: true},
+					operations: []wantedOperation{{kind: patch.OperationRemoval, payload: "old", oldEOF: true}},
+				},
+				{
+					old:        wantedRange{start: 1, count: 0, explicit: true},
+					new:        wantedRange{start: 1, count: 1},
+					operations: []wantedOperation{{kind: patch.OperationAddition, payload: "new", newEOF: true}},
+				},
+			},
+		},
+	}
+	for _, test := range valid {
+		t.Run(test.name, func(t *testing.T) {
+			assertParsed(t, test.input, test.want)
+		})
+	}
+
+	invalid := []struct {
+		name  string
+		input string
+	}{
+		{name: "unexplained positive new-side first-hunk offset", input: "@@ -1 +2 @@\n-old\n+new\n"},
+		{name: "unexplained positive old-side first-hunk offset", input: "@@ -2 +1 @@\n-old\n+new\n"},
+		{name: "unequal untouched spans between hunks", input: "@@ -1 +1 @@\n-a\n+A\n@@ -5 +6 @@\n-b\n+B\n"},
+		{name: "unequal leading gap near uint64 limit", input: "@@ -18446744073709551615 +18446744073709551614 @@\n-old\n+new\n"},
+	}
+	for _, test := range invalid {
+		t.Run(test.name, func(t *testing.T) {
+			assertFailure(t, []byte(test.input), patch.FailureMalformed)
+		})
+	}
+}
+
 func TestParseRejectsInvalidHeadersAndCoordinates(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -512,6 +681,9 @@ func TestParseRejectsInvalidEOFMarkers(t *testing.T) {
 		{name: "marker without preceding operation", input: "@@ -1 +1 @@\n\\ No newline at end of file\n line\n"},
 		{name: "duplicate marker", input: "@@ -1 +0,0 @@\n-old\n\\ No newline at end of file\n\\ No newline at end of file\n"},
 		{name: "malformed marker", input: "@@ -1 +0,0 @@\n-old\n\\ No newline at end of file \n"},
+		{name: "empty added line cannot be unterminated", input: "@@ -0,0 +1 @@\n+\n\\ No newline at end of file"},
+		{name: "empty removed line cannot be unterminated", input: "@@ -1 +0,0 @@\n-\n\\ No newline at end of file"},
+		{name: "empty context line cannot be unterminated", input: "@@ -1 +1 @@\n \n\\ No newline at end of file"},
 		{name: "same-side operation after EOF in hunk", input: "@@ -1,2 +0,0 @@\n-first\n\\ No newline at end of file\n-second\n"},
 		{name: "later hunk consumes old EOF side", input: "@@ -1 +0,0 @@\n-first\n\\ No newline at end of file\n@@ -2 +0,0 @@\n-second\n"},
 		{name: "later hunk moves beyond old EOF boundary", input: "@@ -1 +0,0 @@\n-first\n\\ No newline at end of file\n@@ -3,0 +1 @@\n+later\n"},
@@ -655,6 +827,96 @@ func TestParseOwnsInputAndRedactsDiagnostics(t *testing.T) {
 	assertFailure(t, []byte("@@ -1 +1 @@\n-SECRET_RAW_PATCH_TEXT\n"), patch.FailureMalformed)
 }
 
+func TestParseFormatsPointersAndValuesWithoutRawSource(t *testing.T) {
+	const canary = "C13R_PRIVATE_DIAGNOSTIC_CANARY_7F31"
+	parsed, err := patch.Parse(context.Background(), []byte("@@ -1 +0,0 @@\n-"+canary+"\n"))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if parsed == nil {
+		t.Fatal("Parse() returned nil syntax")
+	}
+	hunk, ok := parsed.HunkAt(0)
+	if !ok {
+		t.Fatal("HunkAt(0) returned false")
+	}
+	operation, ok := hunk.OperationAt(0)
+	if !ok {
+		t.Fatal("OperationAt(0) returned false")
+	}
+	if payload, available := operation.Payload(); !available || payload != canary {
+		t.Fatalf("Payload() = (%q, %v), want exact canary", payload, available)
+	}
+
+	_, failure := patch.Parse(context.Background(), []byte("@@ -1 +1 @@\n-"+canary+"\n"))
+	var parseErr *patch.ParseError
+	if !errors.As(failure, &parseErr) {
+		t.Fatalf("Parse() failure type = %T, want *ParseError", failure)
+	}
+	parsedCopy := *parsed
+	hunkCopy := hunk
+	operationCopy := operation
+	parseErrCopy := *parseErr
+	values := []struct {
+		name  string
+		value any
+	}{
+		{name: "parsed pointer", value: parsed},
+		{name: "parsed value", value: *parsed},
+		{name: "copied parsed value", value: parsedCopy},
+		{name: "copied parsed pointer", value: &parsedCopy},
+		{name: "hunk value", value: hunk},
+		{name: "hunk pointer", value: &hunkCopy},
+		{name: "operation value", value: operation},
+		{name: "operation pointer", value: &operationCopy},
+		{name: "parse error pointer", value: parseErr},
+		{name: "parse error value", value: parseErrCopy},
+		{name: "parse error as error", value: failure},
+	}
+	formats := []string{"%v", "%+v", "%#v", "%s"}
+	for _, test := range values {
+		for _, format := range formats {
+			t.Run(test.name+"/"+format, func(t *testing.T) {
+				output := fmt.Sprintf(format, test.value)
+				if strings.Contains(output, canary) {
+					t.Fatalf("%s formatting leaked source canary: %q", format, output)
+				}
+			})
+		}
+	}
+
+	var nilParsed *patch.ParsedPatch
+	var nilParseErr *patch.ParseError
+	zeroParsed := patch.ParsedPatch{}
+	zeroHunk := patch.Hunk{}
+	zeroOperation := patch.LineOperation{}
+	zeroParseErr := patch.ParseError{}
+	safeValues := []struct {
+		name  string
+		value any
+	}{
+		{name: "nil parsed pointer", value: nilParsed},
+		{name: "zero parsed value", value: zeroParsed},
+		{name: "nil hunk pointer", value: (*patch.Hunk)(nil)},
+		{name: "zero hunk value", value: zeroHunk},
+		{name: "nil operation pointer", value: (*patch.LineOperation)(nil)},
+		{name: "zero operation value", value: zeroOperation},
+		{name: "nil parse error pointer", value: nilParseErr},
+		{name: "zero parse error pointer", value: &zeroParseErr},
+		{name: "zero parse error value", value: zeroParseErr},
+	}
+	for _, test := range safeValues {
+		for _, format := range formats {
+			t.Run("safe/"+test.name+"/"+format, func(t *testing.T) {
+				output := fmt.Sprintf(format, test.value)
+				if strings.Contains(output, canary) {
+					t.Fatalf("%s formatting leaked source canary: %q", format, output)
+				}
+			})
+		}
+	}
+}
+
 func TestParseIsDeterministic(t *testing.T) {
 	input := []byte("@@ -1,2 +1,3 @@ heading\n same\n-old\n+new\n+extra\n@@ -8 +9 @@\n-tail\n+tail2")
 	first := parseSummary(t, input)
@@ -700,12 +962,20 @@ func BenchmarkParsePatch(b *testing.B) {
 	representative := []byte("@@ -5,3 +5,4 @@ func example()\n context\n-old\n+new\n+inserted\n tail\n")
 	nearLimitHeader := []byte("@@ -0,0 +1 @@\n+")
 	nearLimit := append(append([]byte(nil), nearLimitHeader...), bytes.Repeat([]byte("x"), patch.MaxPatchBytes-len(nearLimitHeader))...)
+	const shortAddition = "+x\n"
+	manyShortCount := (patch.MaxPatchBytes - 64) / len(shortAddition)
+	manyShortHeader := []byte(fmt.Sprintf("@@ -0,0 +1,%d @@\n", manyShortCount))
+	manyShortOperations := append(
+		append([]byte(nil), manyShortHeader...),
+		bytes.Repeat([]byte(shortAddition), manyShortCount)...,
+	)
 	for _, test := range []struct {
 		name  string
 		input []byte
 	}{
 		{name: "representative", input: representative},
 		{name: "near_limit", input: nearLimit},
+		{name: "near_limit_many_short_operations", input: manyShortOperations},
 	} {
 		b.Run(test.name, func(b *testing.B) {
 			b.SetBytes(int64(len(test.input)))
