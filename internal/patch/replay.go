@@ -26,12 +26,17 @@ func ReplayMemoryEstimateBytes(patchBytes int) (uint64, bool) {
 // C13 patch syntax and returns domain-owned verified facts only after complete
 // replay, EOF, and metadata validation succeed.
 //
-// Endpoint and selected-patch byte slices are borrowed and must not be mutated
-// concurrently with Verify. Endpoints are never copied. Parse owns one copy of
-// selected patch bytes. Temporary replay state consists of two streaming line
-// cursors, the parsed C13 records, and bounded candidate fact slices. The
-// parser's dense near-limit allocation traffic can exceed its input size; C16
-// should use ReplayMemoryEstimateBytes before admitting concurrent work.
+// Endpoint and selected-patch byte slices are borrowed. Endpoint bytes must
+// still correspond to the independently verified C12 acquisition evidence at
+// this call, and neither input may be mutated during Verify. Pre-call changes
+// that invalidate acquisition provenance are not authorized by borrowing.
+// Endpoints are never copied; Parse owns one copy of selected patch bytes.
+// Temporary replay state consists of two streaming line cursors, parsed C13
+// records, and bounded candidate facts. The parser's dense near-limit
+// allocation traffic can exceed its input size; C16 should use
+// ReplayMemoryEstimateBytes before admitting concurrent work.
+// Cancellation is observed at bounded checkpoints; concurrent cancellation
+// can still race with a successful return under normal Go context semantics.
 func Verify(ctx context.Context, input VerificationInput) (domain.PatchResult, *VerificationError) {
 	if ctx == nil {
 		return failureOutcome(VerifyFailureInvalidContext, MetadataFieldUnknown, domain.ObservationUnknown)
@@ -56,7 +61,7 @@ func Verify(ctx context.Context, input VerificationInput) (domain.PatchResult, *
 	if equal {
 		// Optional diff metadata describes a patch observation, not endpoint
 		// identity. It cannot manufacture changed-line facts on this path.
-		return verifiedOutcome(domain.PatchIdenticalBytesVerified, nil, nil)
+		return verifiedOutcomeWithContext(ctx, domain.PatchIdenticalBytesVerified, nil, nil)
 	}
 
 	additions, diagnostic := requiredTotal(input.Additions, MetadataAdditions)
@@ -87,7 +92,7 @@ func Verify(ctx context.Context, input VerificationInput) (domain.PatchResult, *
 	if actualAdds != additions || actualDeletes != deletions {
 		return failureOutcome(VerifyFailurePatchMismatch, MetadataFieldUnknown, domain.ObservationUnknown)
 	}
-	return verifiedOutcome(domain.PatchLineReconstructionVerified, removed, insertions)
+	return verifiedOutcomeWithContext(ctx, domain.PatchLineReconstructionVerified, removed, insertions)
 }
 
 type replayEndpoint struct {
@@ -124,9 +129,6 @@ func admitEndpoint(ctx context.Context, input EndpointInput) (replayEndpoint, *V
 		}
 		return replayEndpoint{}, newVerificationError(VerifyFailureBaselineUnavailable)
 	}
-	if input.content == nil {
-		return replayEndpoint{}, newVerificationError(VerifyFailureInvalidResponse)
-	}
 	if len(input.content) > MaxEndpointBytes {
 		return replayEndpoint{}, newVerificationError(VerifyFailureResourceLimit)
 	}
@@ -139,11 +141,13 @@ func admitEndpoint(ctx context.Context, input EndpointInput) (replayEndpoint, *V
 
 func inspectText(ctx context.Context, content []byte) (uint64, VerificationFailure) {
 	var newlineCount uint64
+	nextContextCheck := 0
 	for offset := 0; offset < len(content); {
-		if offset&4095 == 0 {
+		if offset >= nextContextCheck {
 			if kind := verificationContextFailure(ctx); kind != "" {
 				return 0, kind
 			}
+			nextContextCheck = offset + 4096
 		}
 		value := content[offset]
 		if value == 0 || value == '\r' {
@@ -327,28 +331,44 @@ func (cursor *lineCursor) next(ctx context.Context) (replayLine, bool, Verificat
 	return line, true, ""
 }
 
-func (line replayLine) matches(payload string) bool {
+func (line replayLine) matches(ctx context.Context, payload string) (bool, VerificationFailure) {
 	if len(line.content) != len(payload) {
-		return false
+		return false, ""
 	}
 	for index, value := range line.content {
+		if index&4095 == 0 {
+			if kind := verificationContextFailure(ctx); kind != "" {
+				return false, kind
+			}
+		}
 		if value != payload[index] {
-			return false
+			return false, ""
 		}
 	}
-	return true
+	if kind := verificationContextFailure(ctx); kind != "" {
+		return false, kind
+	}
+	return true, ""
 }
 
-func sameLine(left, right replayLine) bool {
+func sameLine(ctx context.Context, left, right replayLine) (bool, VerificationFailure) {
 	if len(left.content) != len(right.content) || left.terminated != right.terminated {
-		return false
+		return false, ""
 	}
 	for index, value := range left.content {
+		if index&4095 == 0 {
+			if kind := verificationContextFailure(ctx); kind != "" {
+				return false, kind
+			}
+		}
 		if value != right.content[index] {
-			return false
+			return false, ""
 		}
 	}
-	return true
+	if kind := verificationContextFailure(ctx); kind != "" {
+		return false, kind
+	}
+	return true, ""
 }
 
 func validLineEOF(line replayLine, lineCount uint64, marked bool) bool {
@@ -418,7 +438,7 @@ func replay(
 			oldBefore > oldEndpoint.lineCount || oldEnd > oldEndpoint.lineCount ||
 			newBefore > headEndpoint.lineCount || newEnd > headEndpoint.lineCount ||
 			oldBefore < oldPosition || newBefore < newPosition {
-			return nil, nil, 0, 0, newVerificationError(VerifyFailureInvalidResponse)
+			return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 		}
 		oldGap, newGap := oldBefore-oldPosition, newBefore-newPosition
 		if oldGap != newGap {
@@ -437,7 +457,14 @@ func replay(
 				if headFailure != "" {
 					return nil, nil, 0, 0, newVerificationError(headFailure)
 				}
-				if !oldOK || !headOK || !sameLine(oldLine, headLine) {
+				if !oldOK || !headOK {
+					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+				}
+				equal, failure := sameLine(ctx, oldLine, headLine)
+				if failure != "" {
+					return nil, nil, 0, 0, newVerificationError(failure)
+				}
+				if !equal {
 					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 				}
 				oldPosition++
@@ -468,10 +495,23 @@ func replay(
 				if headFailure != "" {
 					return nil, nil, 0, 0, newVerificationError(headFailure)
 				}
-				if !oldOK || !headOK || oldPosition >= oldEnd || newPosition >= newEnd ||
-					!oldLine.matches(payload) || !sameLine(oldLine, headLine) ||
+				if !oldOK || !headOK || oldPosition >= oldEnd || newPosition >= newEnd {
+					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+				}
+				matchesPayload, failure := oldLine.matches(ctx, payload)
+				if failure != "" {
+					return nil, nil, 0, 0, newVerificationError(failure)
+				}
+				if !matchesPayload ||
 					!validLineEOF(oldLine, oldEndpoint.lineCount, operation.MarksOldEOF()) ||
 					!validLineEOF(headLine, headEndpoint.lineCount, operation.MarksNewEOF()) {
+					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+				}
+				equal, failure := sameLine(ctx, oldLine, headLine)
+				if failure != "" {
+					return nil, nil, 0, 0, newVerificationError(failure)
+				}
+				if !equal {
 					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 				}
 				if diagnostic := finishEdits(); diagnostic != nil {
@@ -486,8 +526,14 @@ func replay(
 				if oldFailure != "" {
 					return nil, nil, 0, 0, newVerificationError(oldFailure)
 				}
-				if !oldOK || oldPosition >= oldEnd || !oldLine.matches(payload) ||
-					!validLineEOF(oldLine, oldEndpoint.lineCount, operation.MarksOldEOF()) {
+				if !oldOK || oldPosition >= oldEnd {
+					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+				}
+				matchesPayload, failure := oldLine.matches(ctx, payload)
+				if failure != "" {
+					return nil, nil, 0, 0, newVerificationError(failure)
+				}
+				if !matchesPayload || !validLineEOF(oldLine, oldEndpoint.lineCount, operation.MarksOldEOF()) {
 					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 				}
 				if !edits.active {
@@ -520,8 +566,14 @@ func replay(
 				if headFailure != "" {
 					return nil, nil, 0, 0, newVerificationError(headFailure)
 				}
-				if !headOK || newPosition >= newEnd || !headLine.matches(payload) ||
-					!validLineEOF(headLine, headEndpoint.lineCount, operation.MarksNewEOF()) {
+				if !headOK || newPosition >= newEnd {
+					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+				}
+				matchesPayload, failure := headLine.matches(ctx, payload)
+				if failure != "" {
+					return nil, nil, 0, 0, newVerificationError(failure)
+				}
+				if !matchesPayload || !validLineEOF(headLine, headEndpoint.lineCount, operation.MarksNewEOF()) {
 					return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 				}
 				if !edits.active {
@@ -562,7 +614,14 @@ func replay(
 			if headFailure != "" {
 				return nil, nil, 0, 0, newVerificationError(headFailure)
 			}
-			if !oldOK || !headOK || !sameLine(oldLine, headLine) {
+			if !oldOK || !headOK {
+				return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
+			}
+			equal, failure := sameLine(ctx, oldLine, headLine)
+			if failure != "" {
+				return nil, nil, 0, 0, newVerificationError(failure)
+			}
+			if !equal {
 				return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 			}
 			oldPosition++
@@ -577,11 +636,17 @@ func replay(
 		return nil, nil, 0, 0, newVerificationError(VerifyFailurePatchMismatch)
 	}
 	for _, interval := range removed {
+		if kind := verificationContextFailure(ctx); kind != "" {
+			return nil, nil, 0, 0, newVerificationError(kind)
+		}
 		if !interval.Valid() || uint64(interval.End) > oldEndpoint.lineCount {
 			return nil, nil, 0, 0, newVerificationError(VerifyFailureInvalidResponse)
 		}
 	}
 	for _, boundary := range insertionBoundaries {
+		if kind := verificationContextFailure(ctx); kind != "" {
+			return nil, nil, 0, 0, newVerificationError(kind)
+		}
 		if boundary < 0 || uint64(boundary) > oldEndpoint.lineCount {
 			return nil, nil, 0, 0, newVerificationError(VerifyFailureInvalidResponse)
 		}
@@ -595,16 +660,18 @@ func verificationContextFailure(ctx context.Context) VerificationFailure {
 	}
 	select {
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err := ctx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
 			return VerifyFailureDeadline
 		}
 		return VerifyFailureCanceled
 	default:
 	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	err := ctx.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
 		return VerifyFailureDeadline
 	}
-	if errors.Is(ctx.Err(), context.Canceled) {
+	if errors.Is(err, context.Canceled) {
 		return VerifyFailureCanceled
 	}
 	return ""
@@ -623,6 +690,14 @@ func failureOutcome(kind VerificationFailure, field MetadataField, state domain.
 	return result, &VerificationError{kind: kind, metadataField: field, observationState: state}
 }
 
+// failureStateAndReason uses only the approved wire vocabulary. Baseline
+// unavailability is reserved for missing endpoint evidence; missing,
+// unavailable, or unknown patch selection uses patch_missing. Metadata states
+// (missing/null/unknown, invalid, conflicted, or limited), unsupported patch
+// formats, resource limits, and cancellation use invalid_response while the
+// sanitized VerificationError retains their specific internal category and
+// metadata observation state. Endpoint encoding, file type, and identity
+// conflicts retain their distinct approved reasons.
 func failureStateAndReason(kind VerificationFailure) (domain.PatchVerification, domain.Reason) {
 	switch kind {
 	case VerifyFailurePatchMismatch:
@@ -631,14 +706,23 @@ func failureStateAndReason(kind VerificationFailure) (domain.PatchVerification, 
 		return domain.PatchFailed, domain.ReasonInvalidResponse
 	case VerifyFailurePatchConflicted, VerifyFailureIdentityConflict:
 		return domain.PatchUnavailable, domain.ReasonIdentityConflict
-	case VerifyFailurePatchMissing:
+	case VerifyFailurePatchMissing, VerifyFailurePatchUnavailable:
 		return domain.PatchUnavailable, domain.ReasonPatchMissing
-	case VerifyFailureUnsupportedEncoding, VerifyFailurePatchUnsupported:
+	case VerifyFailureUnsupportedEncoding:
 		return domain.PatchUnavailable, domain.ReasonBinaryOrUnsupportedEncoding
+	case VerifyFailureBaselineUnavailable:
+		return domain.PatchUnavailable, domain.ReasonBaselineUnavailable
 	case VerifyFailureUnsupportedFileType:
 		return domain.PatchUnavailable, domain.ReasonUnsupportedFileType
+	case VerifyFailurePatchUnsupported,
+		VerifyFailureResourceLimit,
+		VerifyFailureCanceled,
+		VerifyFailureDeadline,
+		VerifyFailureInvalidContext,
+		VerifyFailureMetadataUnavailable:
+		return domain.PatchUnavailable, domain.ReasonInvalidResponse
 	default:
-		return domain.PatchUnavailable, domain.ReasonBaselineUnavailable
+		return domain.PatchUnavailable, domain.ReasonInvalidResponse
 	}
 }
 
@@ -654,6 +738,25 @@ func verifiedOutcome(
 	result, err := domain.NewPatchResult(verification, &facts, domain.ReasonNone)
 	if err != nil {
 		return domain.PatchResult{}, newVerificationError(VerifyFailureInvalidResponse)
+	}
+	return result, nil
+}
+
+func verifiedOutcomeWithContext(
+	ctx context.Context,
+	verification domain.PatchVerification,
+	removed []domain.LineRange,
+	insertions []int,
+) (domain.PatchResult, *VerificationError) {
+	if kind := verificationContextFailure(ctx); kind != "" {
+		return failureOutcome(kind, MetadataFieldUnknown, domain.ObservationUnknown)
+	}
+	result, diagnostic := verifiedOutcome(verification, removed, insertions)
+	if diagnostic != nil {
+		return result, diagnostic
+	}
+	if kind := verificationContextFailure(ctx); kind != "" {
+		return failureOutcome(kind, MetadataFieldUnknown, domain.ObservationUnknown)
 	}
 	return result, nil
 }

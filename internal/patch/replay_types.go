@@ -32,9 +32,13 @@ const (
 	EndpointIdentityConflict
 )
 
-// EndpointInput borrows immutable endpoint bytes for one Verify call. A
-// non-nil zero-length slice represents an available verified empty file; nil
-// content is unavailable or contradictory evidence.
+// EndpointInput borrows endpoint bytes for one Verify call. When availability
+// is EndpointAvailable and eligibility is EndpointEligible, nil and non-nil
+// zero-length content both represent a verified empty file; nil bytes alone
+// never establish availability or eligibility. The bytes must still
+// correspond to the independently verified acquisition evidence at the time
+// of Verify. Callers must not mutate borrowed bytes before or during
+// verification in a way that invalidates that provenance.
 type EndpointInput struct {
 	availability EndpointAvailability
 	eligibility  EndpointEligibility

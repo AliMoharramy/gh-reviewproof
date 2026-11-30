@@ -18,6 +18,12 @@ func endpoint(content string) patch.EndpointInput {
 	return patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, data)
 }
 
+// syntheticContentCopy reproduces the C12 FileVersion zero-byte copy shape:
+// append([]byte(nil), content...), true returns nil, true for an empty file.
+func syntheticContentCopy(content []byte) ([]byte, bool) {
+	return append([]byte(nil), content...), true
+}
+
 func patchInput(content string) patch.PatchInput {
 	data := make([]byte, len(content))
 	copy(data, content)
@@ -534,7 +540,14 @@ func TestVerifyRejectsNilAndContradictoryInputs(t *testing.T) {
 
 	missingBytes := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, nil)
 	result, diagnostic = patch.Verify(context.Background(), patch.VerificationInput{Old: missingBytes, Head: missingBytes})
-	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureInvalidResponse)
+	if diagnostic != nil || result.Verification() != domain.PatchIdenticalBytesVerified {
+		t.Fatalf("available eligible nil content = %v, %v", result.Verification(), diagnostic)
+	}
+	removed, removedKnown := result.RemovedOldLineIntervals()
+	insertions, insertionsKnown := result.PureInsertionBoundaries()
+	if !removedKnown || len(removed) != 0 || !insertionsKnown || len(insertions) != 0 {
+		t.Fatalf("available empty facts = %#v (%t), %#v (%t)", removed, removedKnown, insertions, insertionsKnown)
+	}
 
 	adds, deletes := knownTotals(1, 1)
 	result, diagnostic = patch.Verify(context.Background(), patch.VerificationInput{
@@ -565,6 +578,135 @@ func TestVerifyMapsFailuresToApprovedDomainReasons(t *testing.T) {
 	}
 }
 
+func TestVerifyDomainFailureMappingMatrix(t *testing.T) {
+	adds, deletes := knownTotals(1, 1)
+	valid := replayInput("old\n", "new\n", "@@ -1 +1 @@\n-old\n+new\n", adds, deletes)
+	inputWithPatch := func(state patch.PatchInputState, data []byte) patch.VerificationInput {
+		input := valid
+		input.Patch = patch.NewPatchInput(state, data)
+		return input
+	}
+	unsupportedBytes := []byte{0xff}
+	unsupportedEndpoint := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, unsupportedBytes)
+	unavailableEndpoint := patch.NewEndpointInput(patch.EndpointUnavailable, patch.EndpointEligibilityUnknown, nil)
+	invalidEndpoint := patch.NewEndpointInput(patch.EndpointAvailability(255), patch.EndpointEligible, []byte("old\n"))
+
+	testCases := []struct {
+		name         string
+		input        patch.VerificationInput
+		failure      patch.VerificationFailure
+		verification domain.PatchVerification
+		reason       domain.Reason
+	}{
+		{name: "missing patch", input: inputWithPatch(patch.PatchMissing, nil), failure: patch.VerifyFailurePatchMissing, verification: domain.PatchUnavailable, reason: domain.ReasonPatchMissing},
+		{name: "unavailable patch", input: inputWithPatch(patch.PatchUnavailable, nil), failure: patch.VerifyFailurePatchUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonPatchMissing},
+		{name: "unknown patch availability", input: inputWithPatch(patch.PatchStateUnknown, nil), failure: patch.VerifyFailurePatchUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonPatchMissing},
+		{name: "malformed patch", input: inputWithPatch(patch.PatchSelected, []byte("@@ invalid @@\n")), failure: patch.VerifyFailurePatchMismatch, verification: domain.PatchFailed, reason: domain.ReasonPatchMismatch},
+		{name: "parser unsupported patch format", input: inputWithPatch(patch.PatchSelected, []byte("not a unified patch")), failure: patch.VerifyFailurePatchUnsupported, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse},
+		{name: "empty patch", input: inputWithPatch(patch.PatchSelected, make([]byte, 0)), failure: patch.VerifyFailurePatchMismatch, verification: domain.PatchFailed, reason: domain.ReasonPatchMismatch},
+		{name: "unsupported patch format", input: inputWithPatch(patch.PatchUnsupported, nil), failure: patch.VerifyFailurePatchUnsupported, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse},
+		{name: "conflicted patch", input: inputWithPatch(patch.PatchConflicted, nil), failure: patch.VerifyFailurePatchConflicted, verification: domain.PatchUnavailable, reason: domain.ReasonIdentityConflict},
+		{name: "limited patch", input: inputWithPatch(patch.PatchLimited, nil), failure: patch.VerifyFailureResourceLimit, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse},
+		{
+			name:    "old endpoint coordinate outside file",
+			input:   replayInput("old\n", "new\n", "@@ -2 +2 @@\n-old\n+new\n", adds, deletes),
+			failure: patch.VerifyFailurePatchMismatch, verification: domain.PatchFailed, reason: domain.ReasonPatchMismatch,
+		},
+		{
+			name:    "new endpoint coordinate outside file",
+			input:   replayInput("keep\nold1\nold2\n", "keep\nnew1\n", "@@ -2,2 +2,2 @@\n-old1\n-old2\n+new1\n+new2\n", domain.KnownObservation[int64](2), domain.KnownObservation[int64](2)),
+			failure: patch.VerifyFailurePatchMismatch, verification: domain.PatchFailed, reason: domain.ReasonPatchMismatch,
+		},
+		{
+			name:    "unsupported endpoint encoding",
+			input:   patch.VerificationInput{Old: unsupportedEndpoint, Head: unsupportedEndpoint},
+			failure: patch.VerifyFailureUnsupportedEncoding, verification: domain.PatchUnavailable, reason: domain.ReasonBinaryOrUnsupportedEncoding,
+		},
+		{
+			name:    "unavailable endpoint evidence",
+			input:   patch.VerificationInput{Old: unavailableEndpoint, Head: endpoint("new\n")},
+			failure: patch.VerifyFailureBaselineUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonBaselineUnavailable,
+		},
+		{
+			name:    "invalid caller observation",
+			input:   patch.VerificationInput{Old: invalidEndpoint, Head: endpoint("new\n")},
+			failure: patch.VerifyFailureInvalidResponse, verification: domain.PatchFailed, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "missing additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.Observation[int64]{State: domain.ObservationMissing}
+				return input
+			}(),
+			failure: patch.VerifyFailureMetadataUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "null additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.Observation[int64]{State: domain.ObservationNull}
+				return input
+			}(),
+			failure: patch.VerifyFailureMetadataUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "unknown additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.Observation[int64]{State: domain.ObservationUnknown}
+				return input
+			}(),
+			failure: patch.VerifyFailureMetadataUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "invalid additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.KnownObservation[int64](-1)
+				return input
+			}(),
+			failure: patch.VerifyFailureInvalidMetadata, verification: domain.PatchFailed, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "conflicted additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.Observation[int64]{State: domain.ObservationConflicted}
+				return input
+			}(),
+			failure: patch.VerifyFailureMetadataUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse,
+		},
+		{
+			name: "limited additions metadata",
+			input: func() patch.VerificationInput {
+				input := valid
+				input.Additions = domain.Observation[int64]{State: domain.ObservationLimited}
+				return input
+			}(),
+			failure: patch.VerifyFailureMetadataUnavailable, verification: domain.PatchUnavailable, reason: domain.ReasonInvalidResponse,
+		},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			result, diagnostic := patch.Verify(context.Background(), test.input)
+			if diagnostic == nil {
+				t.Fatalf("Verify() diagnostic = nil, want kind %q", test.failure)
+			}
+			if diagnostic.Kind() != test.failure {
+				t.Fatalf("Verify() diagnostic kind = %q, want %q", diagnostic.Kind(), test.failure)
+			}
+			if result.Verification() != test.verification {
+				t.Fatalf("Verify() state = %v, want %v", result.Verification(), test.verification)
+			}
+			if reason, known := result.Reason(); !known || reason != test.reason {
+				t.Fatalf("Verify() reason = %q, known %t; want %q", reason, known, test.reason)
+			}
+			assertFailedWithoutFacts(t, result, diagnostic, test.failure)
+		})
+	}
+}
+
 func TestVerifyRejectsWrongContextWithoutVerifiedFacts(t *testing.T) {
 	adds, deletes := knownTotals(1, 1)
 	result, diagnostic := patch.Verify(context.Background(), replayInput(
@@ -586,7 +728,7 @@ func TestVerifyRejectsUnboundedCoordinatesBeforeIndexConversion(t *testing.T) {
 		adds,
 		deletes,
 	))
-	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureInvalidResponse)
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailurePatchMismatch)
 }
 
 func TestVerifyRequiresKnownAdditionAndDeletionTotals(t *testing.T) {
@@ -702,6 +844,117 @@ func TestVerifyDistinguishesAvailableEmptyFileFromUnavailableContent(t *testing.
 		Head: endpoint(""),
 	})
 	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureBaselineUnavailable)
+}
+
+func TestVerifyAcceptsC12VerifiedEmptyContentRepresentations(t *testing.T) {
+	c12Empty, verified := syntheticContentCopy(make([]byte, 0))
+	if !verified || c12Empty != nil {
+		t.Fatalf("synthetic C12 empty ContentCopy() = %#v, %t; want nil, true", c12Empty, verified)
+	}
+	nonNilEmpty := make([]byte, 0)
+	for _, test := range []struct {
+		name string
+		old  []byte
+		head []byte
+	}{
+		{name: "both C12 nil empty copies", old: c12Empty, head: c12Empty},
+		{name: "both non-nil empty slices", old: nonNilEmpty, head: nonNilEmpty},
+		{name: "mixed empty representations", old: c12Empty, head: nonNilEmpty},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			old := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, test.old)
+			head := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, test.head)
+			result, diagnostic := patch.Verify(context.Background(), patch.VerificationInput{Old: old, Head: head})
+			if diagnostic != nil || result.Verification() != domain.PatchIdenticalBytesVerified {
+				t.Fatalf("Verify() = %v, %v", result.Verification(), diagnostic)
+			}
+			removed, removedKnown := result.RemovedOldLineIntervals()
+			insertions, insertionsKnown := result.PureInsertionBoundaries()
+			if !removedKnown || len(removed) != 0 || !insertionsKnown || len(insertions) != 0 {
+				t.Fatalf("empty endpoint facts = %#v (%t), %#v (%t)", removed, removedKnown, insertions, insertionsKnown)
+			}
+		})
+	}
+}
+
+func TestVerifyReplaysC12NilEmptyEndpointTransitions(t *testing.T) {
+	c12Empty, verified := syntheticContentCopy(nil)
+	if !verified || c12Empty != nil {
+		t.Fatalf("synthetic C12 empty ContentCopy() = %#v, %t; want nil, true", c12Empty, verified)
+	}
+	testCases := []struct {
+		name           string
+		old            patch.EndpointInput
+		head           patch.EndpointInput
+		serialized     string
+		adds           int64
+		deletes        int64
+		wantRemoved    []domain.LineRange
+		wantInsertions []int
+	}{
+		{
+			name: "empty to nonempty",
+			old:  patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, c12Empty),
+			head: endpoint("x\n"), serialized: "@@ -0,0 +1 @@\n+x\n", adds: 1, wantInsertions: []int{0},
+		},
+		{
+			name:       "nonempty to empty",
+			old:        endpoint("x\n"),
+			head:       patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, c12Empty),
+			serialized: "@@ -1 +0,0 @@\n-x\n", deletes: 1, wantRemoved: []domain.LineRange{{Start: 1, End: 1}},
+		},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			adds, deletes := knownTotals(test.adds, test.deletes)
+			input := patch.VerificationInput{
+				Old: test.old, Head: test.head,
+				Patch: patchInput(test.serialized), Additions: adds, Deletions: deletes,
+			}
+			result, diagnostic := patch.Verify(context.Background(), input)
+			if diagnostic != nil || result.Verification() != domain.PatchLineReconstructionVerified {
+				t.Fatalf("Verify() = %v, %v", result.Verification(), diagnostic)
+			}
+			removed, removedKnown := result.RemovedOldLineIntervals()
+			insertions, insertionsKnown := result.PureInsertionBoundaries()
+			if !removedKnown || !insertionsKnown || len(removed) != len(test.wantRemoved) || len(insertions) != len(test.wantInsertions) {
+				t.Fatalf("transition facts = %#v (%t), %#v (%t)", removed, removedKnown, insertions, insertionsKnown)
+			}
+			for index := range removed {
+				if removed[index] != test.wantRemoved[index] {
+					t.Fatalf("removed intervals = %#v, want %#v", removed, test.wantRemoved)
+				}
+			}
+			for index := range insertions {
+				if insertions[index] != test.wantInsertions[index] {
+					t.Fatalf("insertion boundaries = %#v, want %#v", insertions, test.wantInsertions)
+				}
+			}
+		})
+	}
+}
+
+func TestVerifyDoesNotPromoteInvalidEmptyEndpointObservations(t *testing.T) {
+	unsupported := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointUnsupportedEncoding, nil)
+	conflicted := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointIdentityConflict, nil)
+	contradictoryUnavailable := patch.NewEndpointInput(patch.EndpointUnavailable, patch.EndpointEligible, []byte("unexpected\n"))
+	unknownEligibility := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligibilityUnknown, nil)
+	testCases := []struct {
+		name    string
+		input   patch.VerificationInput
+		failure patch.VerificationFailure
+	}{
+		{name: "unsupported empty", input: patch.VerificationInput{Old: unsupported, Head: unsupported}, failure: patch.VerifyFailureUnsupportedEncoding},
+		{name: "conflicted empty", input: patch.VerificationInput{Old: conflicted, Head: conflicted}, failure: patch.VerifyFailureIdentityConflict},
+		{name: "unavailable with nonempty bytes", input: patch.VerificationInput{Old: contradictoryUnavailable, Head: endpoint("unexpected\n")}, failure: patch.VerifyFailureInvalidResponse},
+		{name: "unknown eligibility with nil bytes", input: patch.VerificationInput{Old: unknownEligibility, Head: patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, nil)}, failure: patch.VerifyFailureBaselineUnavailable},
+	}
+	for _, test := range testCases {
+		t.Run(test.name, func(t *testing.T) {
+			result, diagnostic := patch.Verify(context.Background(), test.input)
+			assertFailedWithoutFacts(t, result, diagnostic, test.failure)
+		})
+	}
 }
 
 func TestVerifyEnforcesEligibilityBeforeIdenticalBytesFastPath(t *testing.T) {
@@ -850,15 +1103,77 @@ func TestVerifyCancellationDuringReplayReturnsNoCandidateFacts(t *testing.T) {
 	if _, err := patch.Parse(parseContext, []byte(serialized)); err != nil {
 		t.Fatalf("fixture Parse() error = %v", err)
 	}
-	// Six verifier checks occur before parsing for these one-line endpoints;
-	// cancel in the first operation-loop check after parsing and the hunk check.
-	cancelAt := 12 + parseContext.calls + 4
+	// Six checks cover verification start, both short endpoint scans, and the
+	// byte-equality probe before Parse. Cancel at the removal payload check.
+	cancelAt := 6 + parseContext.calls + 4
 	ctx := &countingContext{cancelAt: cancelAt}
 	adds, deletes := knownTotals(1, 1)
 	result, diagnostic := patch.Verify(ctx, replayInput("old\n", "new\n", serialized, adds, deletes))
 	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureCanceled)
 	if ctx.calls != cancelAt {
 		t.Fatalf("context checks reached %d, want cancellation during replay at %d", ctx.calls, cancelAt)
+	}
+}
+
+func TestVerifyCancellationDuringMultibyteEndpointScan(t *testing.T) {
+	content := []byte(strings.Repeat("a", 4095) + "α" + strings.Repeat("b", 8192))
+	verified := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, content)
+	ctx := &countingContext{cancelAt: 3}
+	result, diagnostic := patch.Verify(ctx, patch.VerificationInput{Old: verified, Head: verified})
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureCanceled)
+	if ctx.calls != ctx.cancelAt {
+		t.Fatalf("multibyte scan context checks = %d, want cancellation at %d", ctx.calls, ctx.cancelAt)
+	}
+}
+
+func TestVerifyCancellationDuringLongUnchangedSpan(t *testing.T) {
+	prefix := strings.Repeat("unchanged-α", 4096)
+	adds, deletes := knownTotals(1, 1)
+	input := replayInput(prefix+"\nold\n", prefix+"\nnew\n", "@@ -2 +2 @@\n-old\n+new\n", adds, deletes)
+	checks := countSuccessfulVerifyChecks(t, input)
+	cancelAt := checks - 8 // Last check while comparing the long unchanged line.
+	if cancelAt < 1 {
+		t.Fatalf("long unchanged span produced only %d context checks", checks)
+	}
+	ctx := &countingContext{cancelAt: cancelAt}
+	result, diagnostic := patch.Verify(ctx, input)
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureCanceled)
+	if ctx.calls != cancelAt {
+		t.Fatalf("long unchanged span context checks = %d, want cancellation at %d", ctx.calls, cancelAt)
+	}
+}
+
+func TestVerifyCancellationAfterReplayBeforeFactConstruction(t *testing.T) {
+	adds, deletes := knownTotals(1, 1)
+	input := replayInput("old\n", "new\n", "@@ -1 +1 @@\n-old\n+new\n", adds, deletes)
+	checks := countChecksBeforeFactConstruction(t, input)
+	ctx := &countingContext{cancelAt: checks + 1}
+	result, diagnostic := patch.Verify(ctx, input)
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureCanceled)
+	if ctx.calls != ctx.cancelAt {
+		t.Fatalf("pre-construction cancellation checks = %d, want %d", ctx.calls, ctx.cancelAt)
+	}
+}
+
+func TestVerifyCancellationAfterFactConstructionReturnsNoFacts(t *testing.T) {
+	adds, deletes := knownTotals(1, 1)
+	input := replayInput("old\n", "new\n", "@@ -1 +1 @@\n-old\n+new\n", adds, deletes)
+	checks := countChecksBeforeFactConstruction(t, input)
+	ctx := &countingContext{cancelAt: checks + 2}
+	result, diagnostic := patch.Verify(ctx, input)
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureCanceled)
+	if ctx.calls != ctx.cancelAt {
+		t.Fatalf("post-construction cancellation checks = %d, want %d", ctx.calls, ctx.cancelAt)
+	}
+}
+
+func TestVerifyDeadlineDuringIdenticalResultFinalizationReturnsNoFacts(t *testing.T) {
+	empty := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, nil)
+	ctx := &countingContext{cancelAt: 6, cancelErr: context.DeadlineExceeded}
+	result, diagnostic := patch.Verify(ctx, patch.VerificationInput{Old: empty, Head: empty})
+	assertFailedWithoutFacts(t, result, diagnostic, patch.VerifyFailureDeadline)
+	if ctx.calls != ctx.cancelAt {
+		t.Fatalf("identical finalization context checks = %d, want %d", ctx.calls, ctx.cancelAt)
 	}
 }
 
@@ -970,8 +1285,9 @@ func wholeFilePatch(oldLines, headLines []string, oldFinalLF, headFinalLF bool) 
 }
 
 type countingContext struct {
-	calls    int
-	cancelAt int
+	calls     int
+	cancelAt  int
+	cancelErr error
 }
 
 func (ctx *countingContext) Deadline() (time.Time, bool) { return time.Time{}, false }
@@ -980,9 +1296,34 @@ func (ctx *countingContext) Value(any) any               { return nil }
 func (ctx *countingContext) Err() error {
 	ctx.calls++
 	if ctx.cancelAt > 0 && ctx.calls >= ctx.cancelAt {
+		if ctx.cancelErr != nil {
+			return ctx.cancelErr
+		}
 		return context.Canceled
 	}
 	return nil
+}
+
+func countSuccessfulVerifyChecks(t *testing.T, input patch.VerificationInput) int {
+	t.Helper()
+	ctx := &countingContext{}
+	result, diagnostic := patch.Verify(ctx, input)
+	if diagnostic != nil || !result.HasVerifiedFacts() {
+		t.Fatalf("counting Verify() = %v, %v", result.Verification(), diagnostic)
+	}
+	return ctx.calls
+}
+
+func countChecksBeforeFactConstruction(t *testing.T, input patch.VerificationInput) int {
+	t.Helper()
+	invalid := input
+	invalid.Additions = domain.KnownObservation[int64](2)
+	ctx := &countingContext{}
+	result, diagnostic := patch.Verify(ctx, invalid)
+	if diagnostic == nil || diagnostic.Kind() != patch.VerifyFailurePatchMismatch || result.HasVerifiedFacts() {
+		t.Fatalf("pre-finalization counting Verify() = %v, %v", result.Verification(), diagnostic)
+	}
+	return ctx.calls
 }
 
 func TestVerifierInputFormattingRedactsBorrowedSourceAndPatch(t *testing.T) {
@@ -996,19 +1337,19 @@ func TestVerifierInputFormattingRedactsBorrowedSourceAndPatch(t *testing.T) {
 	}
 }
 
-func TestEndpointInputBorrowsContentUntilVerification(t *testing.T) {
+func TestEndpointInputDoesNotMutateAcquiredContent(t *testing.T) {
 	oldContent := []byte("old\n")
 	old := patch.NewEndpointInput(patch.EndpointAvailable, patch.EndpointEligible, oldContent)
 	head := endpoint("new\n")
-	copy(oldContent, []byte("new\n"))
-	result, diagnostic := patch.Verify(context.Background(), patch.VerificationInput{Old: old, Head: head})
-	if diagnostic != nil || result.Verification() != domain.PatchIdenticalBytesVerified {
-		t.Fatalf("Verify() after pre-call borrowed-content update = %v, %v", result.Verification(), diagnostic)
+	adds, deletes := knownTotals(1, 1)
+	result, diagnostic := patch.Verify(context.Background(), patch.VerificationInput{
+		Old: old, Head: head, Patch: patchInput("@@ -1 +1 @@\n-old\n+new\n"), Additions: adds, Deletions: deletes,
+	})
+	if diagnostic != nil || result.Verification() != domain.PatchLineReconstructionVerified {
+		t.Fatalf("Verify() = %v, %v", result.Verification(), diagnostic)
 	}
-	removed, removedKnown := result.RemovedOldLineIntervals()
-	insertions, insertionsKnown := result.PureInsertionBoundaries()
-	if !removedKnown || len(removed) != 0 || !insertionsKnown || len(insertions) != 0 {
-		t.Fatalf("borrowed identical facts = removed %#v (%t), insertions %#v (%t)", removed, removedKnown, insertions, insertionsKnown)
+	if string(oldContent) != "old\n" {
+		t.Fatalf("Verify() changed borrowed acquisition content to %q", oldContent)
 	}
 }
 
