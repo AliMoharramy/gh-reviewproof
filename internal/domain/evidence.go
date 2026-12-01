@@ -100,8 +100,13 @@ func (state EndpointTextState) Valid() bool {
 }
 
 // ImmutableFileObservation is a provider-neutral summary of one C12 file
-// version. Commit, Path, Blob, and LineCount are observations, so missing data
-// cannot be confused with ordinary Go zero values.
+// version. Blob is admissible only when C12 verified its Git object identity by
+// recomputing the hash from the exact returned bytes; provider expected or
+// returned hash metadata alone is not verified blob identity. FileContentEqual
+// is separate evidence and is admissible only when exact byte equality was
+// independently established. Commit, Path, Blob, and LineCount are
+// observations, so missing data cannot be confused with ordinary Go zero
+// values.
 type ImmutableFileObservation struct {
 	Commit    Observation[SHA]
 	Path      Observation[RepoPath]

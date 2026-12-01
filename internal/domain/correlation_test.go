@@ -56,6 +56,7 @@ func TestCorrelateClassificationsAndNearestTies(t *testing.T) {
 		wantDistance      int64
 		wantDistanceKnown bool
 		wantNearest       []LineRange
+		replacementAdds   int64
 		wantOverlap       bool
 		wantAdjacent      bool
 	}{
@@ -152,11 +153,7 @@ func TestCorrelateClassificationsAndNearestTies(t *testing.T) {
 			wantClass:  EvidenceChangeElsewhere,
 		},
 		{
-			name:        "newline-only endpoint change has known empty line facts",
-			removed:     []LineRange{},
-			insertions:  []int{},
-			wantClass:   EvidenceChangeElsewhere,
-			wantNearest: []LineRange{},
+			name: "final-newline-only change is represented by a removal and replacement", removed: []LineRange{{Start: 1, End: 1}}, insertions: []int{}, replacementAdds: 1, wantClass: EvidenceChangeElsewhere, wantDistance: 19, wantDistanceKnown: true, wantNearest: []LineRange{{Start: 1, End: 1}},
 		},
 	}
 
@@ -164,6 +161,12 @@ func TestCorrelateClassificationsAndNearestTies(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			input := correlationFixture(t)
+			headCount := input.OriginalFile.LineCount.Value
+			for _, interval := range test.removed {
+				headCount -= int64(interval.End - interval.Start + 1)
+			}
+			headCount += int64(len(test.insertions)) + test.replacementAdds
+			input.HeadFile.LineCount = KnownObservation(headCount)
 			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, test.removed, test.insertions)
 			got := Correlate(input)
 			if got.Classification() != test.wantClass {
@@ -632,6 +635,7 @@ func TestCorrelateInsertionAtBoundaryZeroCanBeAdjacent(t *testing.T) {
 	t.Parallel()
 	input := correlationFixture(t)
 	input.Anchor.Range = KnownObservation(LineRange{Start: 1, End: 2})
+	input.HeadFile.LineCount = KnownObservation[int64](41)
 	input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, []int{0})
 
 	got := Correlate(input)

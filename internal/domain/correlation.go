@@ -29,8 +29,11 @@ func Correlate(input CorrelationInput) Evidence {
 	patchVerification, patchValid := inspectCorrelationPatch(input.Patch, &patchReasons)
 	fileChanged := UnknownObservation[bool]()
 	fileChangeConflict := false
-	if relationshipEligible && originalIdentityValid && original.identity == EndpointIdentityRegularFile &&
-		headIdentityValid && head.identity == EndpointIdentityRegularFile {
+	samePathEndpointsAvailable := relationshipEligible && relationship.OriginalCommit.Known() &&
+		(relationship.Kind == CommitRelationAncestor || relationship.Kind == CommitRelationIdentical) &&
+		originalIdentityValid && original.identity == EndpointIdentityRegularFile &&
+		headIdentityValid && head.identity == EndpointIdentityRegularFile
+	if samePathEndpointsAvailable {
 		equalBlobs := original.blob.Value == head.blob.Value
 		if input.Relationship.Kind == CommitRelationIdentical && !equalBlobs {
 			addCorrelationReason(&reasons, ReasonIdentityConflict)
@@ -49,7 +52,9 @@ func Correlate(input CorrelationInput) Evidence {
 			addCorrelationReason(&reasons, ReasonIdentityConflict)
 			fileChangeConflict = true
 		}
-		if !fileChangeConflict {
+		anchorBoundToRelationship := anchorIdentityEligible && anchor.OriginalCommit.Known() &&
+			relationship.OriginalCommit.Known() && anchor.OriginalCommit.Value == relationship.OriginalCommit.Value
+		if anchorBoundToRelationship && !fileChangeConflict {
 			fileChanged = KnownObservation(!equalBlobs)
 		}
 	}
@@ -66,10 +71,15 @@ func Correlate(input CorrelationInput) Evidence {
 		}
 	}
 
+	patchVerification = admitCorrelationPatch(
+		input, anchorIdentityEligible, anchor, relationship, relationshipEligible,
+		originalIdentityValid, original, headIdentityValid, head,
+		fileChanged, fileChangeConflict, patchVerification, patchValid, &reasons,
+	)
 	if headIdentityValid && head.identity == EndpointIdentityPathAbsent {
 		return correlateAbsentHead(input, anchor, anchorIdentityEligible, relationship, relationshipEligible,
 			original, originalIdentityValid, comparison, comparisonCoverageValid, patchVerification,
-			patchValid, fileChanged, reasons, patchReasons)
+			fileChanged, reasons, patchReasons)
 	}
 	appendCorrelationReasons(&reasons, patchReasons)
 
@@ -115,27 +125,294 @@ func Correlate(input CorrelationInput) Evidence {
 	// another complete getter copy before building the owned Evidence result.
 	removed := input.Patch.facts.removedOldLines
 	insertions := input.Patch.facts.pureInsertionLines
-	if !patchFactsFitOriginalFile(removed, insertions, original.lineCount.Value) {
-		addCorrelationReason(&reasons, ReasonPatchMismatch)
-		return unknownEvidence(fileChanged, PatchFailed, reasons)
-	}
-	if !patchFactsConsistentWithBlobIdentities(input.Patch.Verification(), removed, insertions, original.blob.Value, head.blob.Value) {
-		addCorrelationReason(&reasons, ReasonIdentityConflict)
-		return unknownEvidence(fileChanged, PatchFailed, reasons)
-	}
-	if !fileChanged.Value && (len(removed) != 0 || len(insertions) != 0) {
-		addCorrelationReason(&reasons, ReasonIdentityConflict)
-		return unknownEvidence(fileChanged, PatchFailed, reasons)
-	}
-	if input.Relationship.Kind == CommitRelationIdentical &&
-		(fileChanged.Value || len(removed) != 0 || len(insertions) != 0) {
-		addCorrelationReason(&reasons, ReasonIdentityConflict)
-		return unknownEvidence(fileChanged, PatchFailed, reasons)
-	}
-
 	result := evidenceForVerifiedFacts(anchor.OriginalRange, fileChanged.Value, patchVerification, removed, insertions)
 	result.reasons = sortedUniqueCorrelationReasons(reasons)
 	return result
+}
+
+func admitCorrelationPatch(
+	input CorrelationInput,
+	anchorIdentityEligible bool,
+	anchor correlationAnchorFacts,
+	relationship eligibleCorrelationRelationship,
+	relationshipEligible bool,
+	originalIdentityValid bool,
+	original immutableFileFacts,
+	headIdentityValid bool,
+	head immutableFileFacts,
+	fileChanged Observation[bool],
+	fileChangeConflict bool,
+	verification PatchVerification,
+	patchValid bool,
+	reasons *[]Reason,
+) PatchVerification {
+	if !patchValid || !verification.Verified() {
+		return verification
+	}
+
+	if !anchorIdentityEligible {
+		switch {
+		case !input.Anchor.OriginalCommit.Known():
+			addCorrelationReason(reasons, ReasonMissingOriginalCommit)
+			return PatchUnavailable
+		case input.Anchor.OriginalCommit.State == ObservationConflicted:
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		case input.Anchor.OriginalCommit.State == ObservationInvalid || input.Anchor.OriginalCommit.State == ObservationErrorAffected ||
+			input.Anchor.OriginalCommit.State > ObservationConflicted:
+			return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+		case !input.Anchor.Path.Known():
+			return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+		case input.Anchor.Path.State == ObservationConflicted:
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		case input.Anchor.Path.State == ObservationInvalid || input.Anchor.Path.State == ObservationErrorAffected ||
+			input.Anchor.Path.State > ObservationConflicted || !anchor.Path.Valid():
+			return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+		case !input.Anchor.IdentityTrusted:
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		case !input.Anchor.ProvenanceConsistent:
+			return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+		default:
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+	}
+	if !relationshipEligible {
+		switch relationship.Kind {
+		case CommitRelationUnknown:
+			return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+		case CommitRelationBehind, CommitRelationDiverged:
+			return unavailableVerifiedPatch(reasons, ReasonDivergedHistory)
+		case CommitRelationConflicted:
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		default:
+			if input.Relationship.OriginalCommit.State == ObservationConflicted ||
+				input.Relationship.HeadCommit.State == ObservationConflicted {
+				return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+			}
+			if input.Relationship.OriginalCommit.State == ObservationInvalid ||
+				input.Relationship.OriginalCommit.State == ObservationErrorAffected ||
+				input.Relationship.HeadCommit.State == ObservationInvalid ||
+				input.Relationship.HeadCommit.State == ObservationErrorAffected ||
+				input.Relationship.OriginalCommit.State > ObservationConflicted ||
+				input.Relationship.HeadCommit.State > ObservationConflicted {
+				return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+			}
+			if !relationship.OriginalCommit.Known() || !relationship.HeadCommit.Known() {
+				return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+			}
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+	}
+	if !anchor.OriginalCommit.Known() || !relationship.OriginalCommit.Known() ||
+		anchor.OriginalCommit.Value != relationship.OriginalCommit.Value {
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	}
+	if relationship.Kind != CommitRelationAncestor && relationship.Kind != CommitRelationIdentical {
+		return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+	}
+
+	if failure, reason, failed := correlationPatchEndpointFailure(
+		input.OriginalFile, originalIdentityValid, relationship.OriginalCommit.Value, anchor.Path,
+	); failed {
+		if failure == PatchFailed {
+			return rejectVerifiedPatch(reasons, reason)
+		}
+		return unavailableVerifiedPatch(reasons, reason)
+	}
+	if failure, reason, failed := correlationPatchEndpointFailure(
+		input.HeadFile, headIdentityValid, relationship.HeadCommit.Value, anchor.Path,
+	); failed {
+		if failure == PatchFailed {
+			return rejectVerifiedPatch(reasons, reason)
+		}
+		return unavailableVerifiedPatch(reasons, reason)
+	}
+	if fileChangeConflict {
+		if input.FileContentEqual.State == ObservationInvalid || input.FileContentEqual.State == ObservationErrorAffected ||
+			input.FileContentEqual.State > ObservationConflicted {
+			return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+		}
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	}
+
+	equalBlobs := original.blob.Value == head.blob.Value
+	switch input.FileContentEqual.State {
+	case ObservationConflicted:
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	case ObservationInvalid, ObservationErrorAffected:
+		return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+	default:
+		if input.FileContentEqual.State > ObservationConflicted {
+			return rejectVerifiedPatch(reasons, ReasonInvalidResponse)
+		}
+		if input.FileContentEqual.Known() && input.FileContentEqual.Value != equalBlobs {
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+	}
+	if relationship.Kind == CommitRelationIdentical && !equalBlobs {
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	}
+
+	removed := input.Patch.facts.removedOldLines
+	insertions := input.Patch.facts.pureInsertionLines
+	if !patchFactsConsistentWithBlobIdentities(verification, removed, insertions, original.blob.Value, head.blob.Value) {
+		if verification == PatchIdenticalBytesVerified || equalBlobs {
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+		return rejectVerifiedPatch(reasons, ReasonPatchMismatch)
+	}
+	if fileChanged.Known() && !fileChanged.Value && (len(removed) != 0 || len(insertions) != 0) {
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	}
+	if relationship.Kind == CommitRelationIdentical &&
+		(fileChanged.Known() && fileChanged.Value || len(removed) != 0 || len(insertions) != 0) {
+		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+	}
+
+	if verification == PatchIdenticalBytesVerified {
+		if !fileChanged.Known() {
+			return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+		}
+		if fileChanged.Value {
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+		if reason, contradicted := endpointLineCountContradiction(input.OriginalFile, input.HeadFile); contradicted {
+			return rejectVerifiedPatch(reasons, reason)
+		}
+		return verification
+	}
+
+	if original.text == EndpointTextUnsupported || head.text == EndpointTextUnsupported {
+		return unavailableVerifiedPatch(reasons, ReasonBinaryOrUnsupportedEncoding)
+	}
+	if original.text != EndpointTextSupported || head.text != EndpointTextSupported {
+		return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+	}
+	if reason, unavailable := requiredLineCountFailure(input.OriginalFile.LineCount); unavailable {
+		if reason == ReasonIdentityConflict || reason == ReasonInvalidResponse {
+			return rejectVerifiedPatch(reasons, reason)
+		}
+		return unavailableVerifiedPatch(reasons, reason)
+	}
+	if reason, unavailable := requiredLineCountFailure(input.HeadFile.LineCount); unavailable {
+		if reason == ReasonIdentityConflict || reason == ReasonInvalidResponse {
+			return rejectVerifiedPatch(reasons, reason)
+		}
+		return unavailableVerifiedPatch(reasons, reason)
+	}
+	if !patchFactsFitOriginalFile(removed, insertions, input.OriginalFile.LineCount.Value) ||
+		!patchFactsAgreeWithLineCounts(removed, insertions,
+			input.OriginalFile.LineCount.Value, input.HeadFile.LineCount.Value) {
+		return rejectVerifiedPatch(reasons, ReasonPatchMismatch)
+	}
+	if !fileChanged.Known() {
+		return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+	}
+	return verification
+}
+
+func correlationPatchEndpointFailure(
+	file ImmutableFileObservation,
+	identityValid bool,
+	expectedCommit SHA,
+	expectedPath RepoPath,
+) (PatchVerification, Reason, bool) {
+	switch file.Identity {
+	case EndpointIdentityUnsupportedObject:
+		return PatchUnavailable, ReasonUnsupportedFileType, true
+	case EndpointIdentityUnknown:
+		return PatchUnavailable, ReasonBaselineUnavailable, true
+	case EndpointIdentityPathAbsent, EndpointIdentityConflicted:
+		return PatchFailed, ReasonIdentityConflict, true
+	case EndpointIdentityRegularFile:
+	default:
+		return PatchFailed, ReasonInvalidResponse, true
+	}
+	if file.Commit.State == ObservationConflicted || file.Path.State == ObservationConflicted ||
+		file.Blob.State == ObservationConflicted {
+		return PatchFailed, ReasonIdentityConflict, true
+	}
+	if file.Commit.State == ObservationInvalid || file.Commit.State == ObservationErrorAffected ||
+		file.Path.State == ObservationInvalid || file.Path.State == ObservationErrorAffected ||
+		file.Blob.State == ObservationInvalid || file.Blob.State == ObservationErrorAffected ||
+		file.Commit.State > ObservationConflicted || file.Path.State > ObservationConflicted ||
+		file.Blob.State > ObservationConflicted {
+		return PatchFailed, ReasonInvalidResponse, true
+	}
+	if !file.Commit.Known() || !file.Path.Known() || !file.Blob.Known() {
+		return PatchUnavailable, ReasonBaselineUnavailable, true
+	}
+	if !file.Commit.Value.Valid() || !file.Path.Value.Valid() || !file.Blob.Value.Valid() {
+		return PatchFailed, ReasonInvalidResponse, true
+	}
+	if file.Commit.Value != expectedCommit || file.Path.Value != expectedPath {
+		return PatchFailed, ReasonIdentityConflict, true
+	}
+	if !identityValid {
+		return PatchFailed, ReasonIdentityConflict, true
+	}
+	return PatchUnknown, ReasonNone, false
+}
+
+func endpointLineCountContradiction(original, head ImmutableFileObservation) (Reason, bool) {
+	for _, lineCount := range []Observation[int64]{original.LineCount, head.LineCount} {
+		if lineCount.State == ObservationConflicted {
+			return ReasonIdentityConflict, true
+		}
+		if lineCount.State == ObservationInvalid || lineCount.State == ObservationErrorAffected ||
+			lineCount.State > ObservationConflicted || lineCount.Known() && lineCount.Value < 0 {
+			return ReasonInvalidResponse, true
+		}
+	}
+	if original.Text == EndpointTextSupported && head.Text == EndpointTextSupported &&
+		original.LineCount.Known() && head.LineCount.Known() &&
+		original.LineCount.Value != head.LineCount.Value {
+		return ReasonIdentityConflict, true
+	}
+	return ReasonNone, false
+}
+
+func requiredLineCountFailure(lineCount Observation[int64]) (Reason, bool) {
+	if lineCount.State == ObservationConflicted {
+		return ReasonIdentityConflict, true
+	}
+	if lineCount.State == ObservationInvalid || lineCount.State == ObservationErrorAffected ||
+		lineCount.State > ObservationConflicted || lineCount.Known() && lineCount.Value < 0 {
+		return ReasonInvalidResponse, true
+	}
+	if !lineCount.Known() {
+		return ReasonBaselineUnavailable, true
+	}
+	return ReasonNone, false
+}
+
+func patchFactsAgreeWithLineCounts(removed []LineRange, insertions []int, originalCount, headCount int64) bool {
+	if originalCount < 0 || headCount < 0 {
+		return false
+	}
+	removedCount := int64(0)
+	for _, interval := range removed {
+		length := int64(interval.End) - int64(interval.Start) + 1
+		if length <= 0 || length > originalCount-removedCount {
+			return false
+		}
+		removedCount += length
+	}
+	remaining := originalCount - removedCount
+	if headCount < remaining {
+		return false
+	}
+	availableAdditions := headCount - remaining
+	return availableAdditions >= int64(len(insertions))
+}
+
+func rejectVerifiedPatch(reasons *[]Reason, reason Reason) PatchVerification {
+	addCorrelationReason(reasons, reason)
+	return PatchFailed
+}
+
+func unavailableVerifiedPatch(reasons *[]Reason, reason Reason) PatchVerification {
+	addCorrelationReason(reasons, reason)
+	return PatchUnavailable
 }
 
 type correlationAnchorFacts struct {
@@ -531,7 +808,6 @@ func correlateAbsentHead(
 	comparison comparisonFileFacts,
 	comparisonCoverageValid bool,
 	patchVerification PatchVerification,
-	patchValid bool,
 	fileChanged Observation[bool],
 	reasons []Reason,
 	patchReasons []Reason,
@@ -562,23 +838,25 @@ func correlateAbsentHead(
 		appendCorrelationReasons(&reasons, patchReasons)
 		return unknownEvidence(UnknownObservation[bool](), patchVerification, reasons)
 	}
+	if input.FileContentEqual.Known() || input.FileContentEqual.State == ObservationConflicted {
+		addCorrelationReason(&reasons, ReasonIdentityConflict)
+		appendCorrelationReasons(&reasons, patchReasons)
+		return unknownEvidence(UnknownObservation[bool](), patchVerification, reasons)
+	}
+	if input.FileContentEqual.State == ObservationInvalid || input.FileContentEqual.State == ObservationErrorAffected ||
+		input.FileContentEqual.State > ObservationConflicted {
+		addCorrelationReason(&reasons, ReasonInvalidResponse)
+		appendCorrelationReasons(&reasons, patchReasons)
+		return unknownEvidence(UnknownObservation[bool](), patchVerification, reasons)
+	}
 
 	switch comparison.status {
 	case ComparisonFileChangeRemoved:
 		fileChanged = KnownObservation(true)
 		addCorrelationReason(&reasons, ReasonFileRemoved)
-		if patchValid && patchVerification.Verified() {
-			addCorrelationReason(&reasons, ReasonIdentityConflict)
-			patchVerification = PatchFailed
-		}
-		critical := hasCriticalCorrelationReason(reasons)
 		appendCorrelationReasons(&reasons, patchReasons)
 		if input.Anchor.Range.Known() && !input.Anchor.Range.Value.Valid() {
 			addCorrelationReason(&reasons, ReasonInvalidAnchorRange)
-			return unknownEvidence(fileChanged, patchVerification, reasons)
-		}
-		if critical {
-			return unknownEvidence(fileChanged, patchVerification, reasons)
 		}
 		if anchor.OriginalRange.Valid() && original.lineCount.Known() &&
 			int64(anchor.OriginalRange.End) > original.lineCount.Value {
@@ -598,18 +876,9 @@ func correlateAbsentHead(
 		_ = destination // Validated immutable identity is the complete rename endpoint fact.
 		fileChanged = KnownObservation(true)
 		addCorrelationReason(&reasons, ReasonUnsupportedRename)
-		if patchValid && patchVerification.Verified() {
-			addCorrelationReason(&reasons, ReasonIdentityConflict)
-			patchVerification = PatchFailed
-		}
-		critical := hasCriticalCorrelationReason(reasons)
 		appendCorrelationReasons(&reasons, patchReasons)
 		if input.Anchor.Range.Known() && !input.Anchor.Range.Value.Valid() {
 			addCorrelationReason(&reasons, ReasonInvalidAnchorRange)
-			return unknownEvidence(fileChanged, patchVerification, reasons)
-		}
-		if critical {
-			return unknownEvidence(fileChanged, patchVerification, reasons)
 		}
 		if anchor.OriginalRange.Valid() && original.lineCount.Known() &&
 			int64(anchor.OriginalRange.End) > original.lineCount.Value {
@@ -674,7 +943,10 @@ func patchFactsConsistentWithBlobIdentities(
 	if verification != PatchLineReconstructionVerified {
 		return false
 	}
-	return !equalBlobs || len(removed) == 0 && len(insertions) == 0
+	if equalBlobs {
+		return len(removed) == 0 && len(insertions) == 0
+	}
+	return len(removed) != 0 || len(insertions) != 0
 }
 
 func evidenceForVerifiedFacts(anchor LineRange, fileChanged bool, verification PatchVerification, removed []LineRange, insertions []int) Evidence {
@@ -769,11 +1041,6 @@ func unknownEvidence(fileChanged Observation[bool], verification PatchVerificati
 
 func hasRangeBlockingReason(reasons []Reason) bool {
 	return len(reasons) != 0
-}
-
-func hasCriticalCorrelationReason(reasons []Reason) bool {
-	return hasReason(reasons, ReasonIdentityConflict) || hasReason(reasons, ReasonInvalidResponse) ||
-		hasReason(reasons, ReasonDivergedHistory)
 }
 
 func addObservationUnavailableReason(state ObservationState, reasons *[]Reason) {

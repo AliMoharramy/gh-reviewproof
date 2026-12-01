@@ -16,14 +16,19 @@ func TestCorrelateAnchorEligibilityMatrix(t *testing.T) {
 		{name: "left anchor", mutate: func(input *CorrelationInput) { input.Anchor.Side = KnownObservation(SideLeft) }, wantReason: ReasonUnsupportedAnchorSide, wantFileChanged: true, fileChangeKnown: true},
 		{name: "mixed anchor sides", mutate: func(input *CorrelationInput) { input.Anchor.StartSide = KnownObservation(SideLeft) }, wantReason: ReasonUnsupportedAnchorSide, wantFileChanged: true, fileChangeKnown: true},
 		{name: "file subject", mutate: func(input *CorrelationInput) { input.Anchor.Subject = KnownObservation(SubjectFile) }, wantReason: ReasonUnsupportedSubject, wantFileChanged: true, fileChangeKnown: true},
-		{name: "missing original commit", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = MissingObservation[SHA]() }, wantReason: ReasonMissingOriginalCommit, wantFileChanged: true, fileChangeKnown: true},
+		{name: "missing original commit", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = MissingObservation[SHA]() }, wantReason: ReasonMissingOriginalCommit, fileChangeKnown: false},
 		{name: "invalid repository path", mutate: func(input *CorrelationInput) { input.Anchor.Path = InvalidObservation[RepoPath]() }, wantReason: ReasonInvalidResponse},
 		{name: "reversed range", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 25, End: 20}) }, wantReason: ReasonInvalidAnchorRange, wantFileChanged: true, fileChangeKnown: true},
 		{name: "zero coordinates", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 0, End: 0}) }, wantReason: ReasonInvalidAnchorRange, wantFileChanged: true, fileChangeKnown: true},
-		{name: "untrusted reconciled identity", mutate: func(input *CorrelationInput) { input.Anchor.IdentityTrusted = false }, wantReason: ReasonIdentityConflict, wantFileChanged: true, fileChangeKnown: true},
+		{name: "untrusted reconciled identity", mutate: func(input *CorrelationInput) { input.Anchor.IdentityTrusted = false }, wantReason: ReasonIdentityConflict},
 		{name: "contradictory hunk", mutate: func(input *CorrelationInput) { input.Anchor.Hunk = HunkContradictsAnchor }, wantReason: ReasonIdentityConflict, wantFileChanged: true, fileChangeKnown: true},
 		{name: "ineligible reconciled anchor", mutate: func(input *CorrelationInput) { input.Anchor.StructuralEligible = false }, wantReason: ReasonBaselineUnavailable, wantFileChanged: true, fileChangeKnown: true},
-		{name: "empty original file", mutate: func(input *CorrelationInput) { input.OriginalFile.LineCount = KnownObservation[int64](0) }, wantReason: ReasonInvalidAnchorRange, wantFileChanged: true, fileChangeKnown: true},
+		{name: "empty original file", mutate: func(input *CorrelationInput) {
+			input.OriginalFile.LineCount = KnownObservation[int64](0)
+			input.HeadFile.LineCount = KnownObservation[int64](0)
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.FileContentEqual = KnownObservation(true)
+		}, wantReason: ReasonInvalidAnchorRange, fileChangeKnown: true},
 		{name: "out of bounds original range", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 40, End: 41}) }, wantReason: ReasonInvalidAnchorRange, wantFileChanged: true, fileChangeKnown: true},
 		{name: "invalid hunk enum", mutate: func(input *CorrelationInput) { input.Anchor.Hunk = HunkConsistency(255) }, wantReason: ReasonInvalidResponse, wantFileChanged: true, fileChangeKnown: true},
 	}
@@ -32,7 +37,11 @@ func TestCorrelateAnchorEligibilityMatrix(t *testing.T) {
 			t.Parallel()
 			input := correlationFixture(t)
 			test.mutate(&input)
-			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+			if test.name == "empty original file" {
+				input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+			} else {
+				input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+			}
 			got := Correlate(input)
 			if got.Classification() != EvidenceUnknown {
 				t.Fatalf("classification = %q, want unknown", got.Classification())
@@ -305,6 +314,7 @@ func TestCorrelateInsertionBoundaryMatrix(t *testing.T) {
 			t.Parallel()
 			input := correlationFixture(t)
 			input.Anchor.Range = KnownObservation(test.anchor)
+			input.HeadFile.LineCount = KnownObservation[int64](input.OriginalFile.LineCount.Value + int64(len(test.boundaries)))
 			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, test.boundaries)
 			got := Correlate(input)
 			if observed, known := got.AdjacentInsertion().ValueIfKnown(); !known || observed != test.wantAdjacent {
@@ -408,6 +418,7 @@ func TestSemanticContractAcrossAllClassifications(t *testing.T) {
 		}},
 		{name: "adjacent insertion", want: EvidenceAdjacentInsertion, make: func(t *testing.T) CorrelationInput {
 			input := correlationFixture(t)
+			input.HeadFile.LineCount = KnownObservation[int64](41)
 			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, []int{25})
 			return input
 		}},
@@ -527,5 +538,364 @@ func TestCorrelateRemovalRequiresVerifiedAncestorRelationship(t *testing.T) {
 	assertUnknownRanges(t, got)
 	if !containsCorrelationReason(got.Reasons(), ReasonDivergedHistory) {
 		t.Fatalf("reasons = %v, want diverged history", got.Reasons())
+	}
+}
+
+func TestCorrelateFileChangeRequiresTrustedAnchorIdentity(t *testing.T) {
+	tests := []struct {
+		name      string
+		mutate    func(*CorrelationInput)
+		wantKnown bool
+		wantValue bool
+	}{
+		{name: "missing original commit", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = MissingObservation[SHA]() }},
+		{name: "conflicted original commit", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = ConflictedObservation[SHA]() }},
+		{name: "anchor original conflicts with relationship", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = input.Relationship.HeadCommit }},
+		{name: "missing path", mutate: func(input *CorrelationInput) { input.Anchor.Path = MissingObservation[RepoPath]() }},
+		{name: "conflicted path", mutate: func(input *CorrelationInput) { input.Anchor.Path = ConflictedObservation[RepoPath]() }},
+		{name: "untrusted root identity", mutate: func(input *CorrelationInput) { input.Anchor.IdentityTrusted = false }},
+		{name: "invalid anchor provenance", mutate: func(input *CorrelationInput) { input.Anchor.ProvenanceConsistent = false }},
+		{name: "unsupported left side", mutate: func(input *CorrelationInput) { input.Anchor.Side = KnownObservation(SideLeft) }, wantKnown: true, wantValue: true},
+		{name: "file subject", mutate: func(input *CorrelationInput) { input.Anchor.Subject = KnownObservation(SubjectFile) }, wantKnown: true, wantValue: true},
+		{name: "invalid range", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 0, End: 1}) }, wantKnown: true, wantValue: true},
+		{name: "out-of-file range", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 40, End: 41}) }, wantKnown: true, wantValue: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			test.mutate(&input)
+			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+
+			got := Correlate(input)
+			if got.FileChanged().Known() != test.wantKnown {
+				t.Fatalf("file_changed known = %t, want %t (classification %q, reasons %v)", got.FileChanged().Known(), test.wantKnown, got.Classification(), got.Reasons())
+			}
+			if test.wantKnown && got.FileChanged().Value != test.wantValue {
+				t.Fatalf("file_changed = %t, want %t", got.FileChanged().Value, test.wantValue)
+			}
+			if got.Classification() != EvidenceUnknown {
+				t.Fatalf("classification = %q, want unknown for unsupported line evidence", got.Classification())
+			}
+			assertUnknownRanges(t, got)
+		})
+	}
+}
+
+func TestCorrelateIdenticalBytesDoNotAssertFileChangeWithoutAnchorIdentity(t *testing.T) {
+	t.Parallel()
+	input := correlationFixture(t)
+	commit := input.Relationship.OriginalCommit.Value
+	input.Relationship = CommitRelationship{Kind: CommitRelationIdentical, OriginalCommit: KnownObservation(commit), HeadCommit: KnownObservation(commit)}
+	input.HeadFile.Commit = KnownObservation(commit)
+	input.HeadFile.Blob = input.OriginalFile.Blob
+	input.Anchor.OriginalCommit = MissingObservation[SHA]()
+	input.Anchor.StructuralEligible = false
+	input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+
+	got := Correlate(input)
+	if got.Classification() != EvidenceUnknown || got.FileChanged().Known() {
+		t.Fatalf("classification/file_changed = (%q,%v), want unknown/unknown without anchor identity", got.Classification(), got.FileChanged().Value)
+	}
+	if got.PatchVerification().Verified() {
+		t.Fatalf("patch verification = %v, want nonverified without anchor identity", got.PatchVerification())
+	}
+	assertUnknownRanges(t, got)
+}
+
+func TestCorrelateVerifiedPatchAdmissionMatrix(t *testing.T) {
+	outOfFilePatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 41, End: 41}}, nil)
+	tests := []struct {
+		name             string
+		mutate           func(*CorrelationInput)
+		wantVerification PatchVerification
+		wantReason       Reason
+		wantFileKnown    bool
+		wantFileChanged  bool
+	}{
+		{name: "unknown relationship", mutate: func(input *CorrelationInput) { input.Relationship.Kind = CommitRelationUnknown }, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable},
+		{name: "behind relationship", mutate: func(input *CorrelationInput) { input.Relationship.Kind = CommitRelationBehind }, wantVerification: PatchUnavailable, wantReason: ReasonDivergedHistory},
+		{name: "diverged relationship", mutate: func(input *CorrelationInput) { input.Relationship.Kind = CommitRelationDiverged }, wantVerification: PatchUnavailable, wantReason: ReasonDivergedHistory},
+		{name: "conflicted relationship", mutate: func(input *CorrelationInput) { input.Relationship.Kind = CommitRelationConflicted }, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict},
+		{name: "missing anchor original commit", mutate: func(input *CorrelationInput) { input.Anchor.OriginalCommit = MissingObservation[SHA]() }, wantVerification: PatchUnavailable, wantReason: ReasonMissingOriginalCommit},
+		{name: "missing original endpoint identity", mutate: func(input *CorrelationInput) { input.OriginalFile.Identity = EndpointIdentityUnknown }, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable},
+		{name: "missing head endpoint identity", mutate: func(input *CorrelationInput) { input.HeadFile.Identity = EndpointIdentityUnknown }, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable},
+		{name: "unsupported endpoint object", mutate: func(input *CorrelationInput) { input.HeadFile.Identity = EndpointIdentityUnsupportedObject }, wantVerification: PatchUnavailable, wantReason: ReasonUnsupportedFileType},
+		{name: "unsupported text encoding", mutate: func(input *CorrelationInput) {
+			input.HeadFile.Text = EndpointTextUnsupported
+			input.HeadFile.LineCount = UnknownObservation[int64]()
+		}, wantVerification: PatchUnavailable, wantReason: ReasonBinaryOrUnsupportedEncoding, wantFileKnown: true, wantFileChanged: true},
+		{name: "missing original line count", mutate: func(input *CorrelationInput) { input.OriginalFile.LineCount = MissingObservation[int64]() }, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable, wantFileKnown: true, wantFileChanged: true},
+		{name: "missing head line count", mutate: func(input *CorrelationInput) { input.HeadFile.LineCount = MissingObservation[int64]() }, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable, wantFileKnown: true, wantFileChanged: true},
+		{name: "different blobs conflict with equal bytes", mutate: func(input *CorrelationInput) { input.FileContentEqual = KnownObservation(true) }, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict},
+		{name: "unsupported anchor side keeps independently valid patch", mutate: func(input *CorrelationInput) { input.Anchor.Side = KnownObservation(SideLeft) }, wantVerification: PatchLineReconstructionVerified, wantReason: ReasonUnsupportedAnchorSide, wantFileKnown: true, wantFileChanged: true},
+		{name: "invalid range keeps independently valid patch", mutate: func(input *CorrelationInput) { input.Anchor.Range = KnownObservation(LineRange{Start: 0, End: 1}) }, wantVerification: PatchLineReconstructionVerified, wantReason: ReasonInvalidAnchorRange, wantFileKnown: true, wantFileChanged: true},
+		{name: "out-of-file patch facts fail despite unsupported anchor", mutate: func(input *CorrelationInput) {
+			input.Anchor.Side = KnownObservation(SideLeft)
+			input.Patch = outOfFilePatch
+		}, wantVerification: PatchFailed, wantReason: ReasonPatchMismatch, wantFileKnown: true, wantFileChanged: true},
+		{name: "wrong immutable head commit", mutate: func(input *CorrelationInput) { input.HeadFile.Commit = input.Relationship.OriginalCommit }, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict},
+		{name: "identical-byte state conflicts with endpoint blobs", mutate: func(input *CorrelationInput) {
+			input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+		}, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict, wantFileKnown: true, wantFileChanged: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+			test.mutate(&input)
+
+			got := Correlate(input)
+			if got.Classification() != EvidenceUnknown {
+				t.Fatalf("classification = %q, want unknown", got.Classification())
+			}
+			if got.PatchVerification() != test.wantVerification {
+				t.Fatalf("patch verification = %v, want %v", got.PatchVerification(), test.wantVerification)
+			}
+			if got.FileChanged().Known() != test.wantFileKnown {
+				t.Fatalf("file_changed known = %t, want %t", got.FileChanged().Known(), test.wantFileKnown)
+			}
+			if test.wantFileKnown && got.FileChanged().Value != test.wantFileChanged {
+				t.Fatalf("file_changed = %t, want %t", got.FileChanged().Value, test.wantFileChanged)
+			}
+			if !containsCorrelationReason(got.Reasons(), test.wantReason) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons(), test.wantReason)
+			}
+			assertUnknownRanges(t, got)
+		})
+	}
+}
+
+func TestCorrelatePatchFactsMustAgreeWithEndpointLineCounts(t *testing.T) {
+	maximumInt := int(^uint(0) >> 1)
+	maximumLineCount := int64(maximumInt)
+	emptyPatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{}, []int{})
+	singleRemovalPatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 1, End: 1}}, nil)
+	twoInsertionPatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, []int{19, 30})
+	deletionOnlyPatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 1, End: 3}}, nil)
+	replacementPatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 25}}, nil)
+	largePatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 1, End: 1}}, []int{maximumInt})
+	tests := []struct {
+		name             string
+		patch            PatchResult
+		mutate           func(*CorrelationInput)
+		wantClass        EvidenceClassification
+		wantVerification PatchVerification
+		wantReason       Reason
+		wantFileKnown    bool
+		wantFileChanged  bool
+	}{
+		{
+			name:      "changed bytes need at least one represented change fact",
+			patch:     emptyPatch,
+			mutate:    func(input *CorrelationInput) {},
+			wantClass: EvidenceUnknown, wantVerification: PatchFailed, wantReason: ReasonPatchMismatch, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:  "equal blobs conflict with negative equality observation",
+			patch: emptyPatch,
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.Blob = input.OriginalFile.Blob
+				input.FileContentEqual = KnownObservation(false)
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name:  "identical bytes with different supported line counts",
+			patch: mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil),
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.Blob = input.OriginalFile.Blob
+				input.HeadFile.LineCount = KnownObservation[int64](39)
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict, wantFileKnown: true,
+		},
+		{
+			name:      "head line count is too small for removals",
+			patch:     singleRemovalPatch,
+			mutate:    func(input *CorrelationInput) { input.HeadFile.LineCount = KnownObservation[int64](38) },
+			wantClass: EvidenceUnknown, wantVerification: PatchFailed, wantReason: ReasonPatchMismatch, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:      "boundary count is a minimum addition count",
+			patch:     twoInsertionPatch,
+			mutate:    func(input *CorrelationInput) { input.HeadFile.LineCount = KnownObservation[int64](43) },
+			wantClass: EvidenceAdjacentInsertion, wantVerification: PatchLineReconstructionVerified, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:      "negative line-count delta matches deletion-only facts",
+			patch:     deletionOnlyPatch,
+			mutate:    func(input *CorrelationInput) { input.HeadFile.LineCount = KnownObservation[int64](37) },
+			wantClass: EvidenceChangeElsewhere, wantVerification: PatchLineReconstructionVerified, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:      "zero line-count delta matches replacement facts",
+			patch:     replacementPatch,
+			mutate:    func(input *CorrelationInput) {},
+			wantClass: EvidenceRangeOverlap, wantVerification: PatchLineReconstructionVerified, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:  "large coordinates and line counts do not overflow",
+			patch: largePatch,
+			mutate: func(input *CorrelationInput) {
+				input.Anchor.Range = KnownObservation(LineRange{Start: maximumInt - 10, End: maximumInt - 5})
+				input.OriginalFile.LineCount = KnownObservation(maximumLineCount)
+				input.HeadFile.LineCount = KnownObservation(maximumLineCount)
+			},
+			wantClass: EvidenceChangeElsewhere, wantVerification: PatchLineReconstructionVerified, wantFileKnown: true, wantFileChanged: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			input.Patch = test.patch
+			test.mutate(&input)
+
+			got := Correlate(input)
+			if got.Classification() != test.wantClass {
+				t.Fatalf("classification = %q, want %q (patch %v, reasons %v)", got.Classification(), test.wantClass, got.PatchVerification(), got.Reasons())
+			}
+			if got.PatchVerification() != test.wantVerification {
+				t.Fatalf("patch verification = %v, want %v", got.PatchVerification(), test.wantVerification)
+			}
+			if got.FileChanged().Known() != test.wantFileKnown {
+				t.Fatalf("file_changed known = %t, want %t", got.FileChanged().Known(), test.wantFileKnown)
+			}
+			if test.wantFileKnown && got.FileChanged().Value != test.wantFileChanged {
+				t.Fatalf("file_changed = %t, want %t", got.FileChanged().Value, test.wantFileChanged)
+			}
+			if test.wantReason != ReasonNone && !containsCorrelationReason(got.Reasons(), test.wantReason) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons(), test.wantReason)
+			}
+			if test.wantClass == EvidenceUnknown {
+				assertUnknownRanges(t, got)
+			} else if got.RangeCoverage() != CoverageComplete {
+				t.Fatalf("range coverage = %v, want complete", got.RangeCoverage())
+			}
+		})
+	}
+}
+
+func TestCorrelateFileLevelResultsRemainReportCompatible(t *testing.T) {
+	verifiedRangePatch := mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+	unavailablePatch, _ := NewPatchResult(PatchUnavailable, nil, ReasonPatchMissing)
+	notApplicableRemoval, _ := NewPatchResult(PatchNotApplicable, nil, ReasonFileRemoved)
+	notApplicableRename, _ := NewPatchResult(PatchNotApplicable, nil, ReasonUnsupportedRename)
+	destination, err := NewRepoPath("src/renamed.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflictingDestination, err := NewRepoPath("src/other.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name             string
+		patch            PatchResult
+		mutate           func(*CorrelationInput)
+		wantClass        EvidenceClassification
+		wantVerification PatchVerification
+		wantReason       Reason
+		wantFileKnown    bool
+		wantFileChanged  bool
+	}{
+		{
+			name:  "independent removal survives an invalid verified range patch",
+			patch: verifiedRangePatch,
+			mutate: func(input *CorrelationInput) {
+				setHeadPathAbsent(input)
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+			},
+			wantClass: EvidenceFileRemoved, wantVerification: PatchFailed, wantReason: ReasonIdentityConflict, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:  "untrusted anchor identity cannot assert removal",
+			patch: notApplicableRemoval,
+			mutate: func(input *CorrelationInput) {
+				setHeadPathAbsent(input)
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+				input.Anchor.IdentityTrusted = false
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchNotApplicable, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name:  "same-path equality conflicts with an absent head endpoint",
+			patch: notApplicableRemoval,
+			mutate: func(input *CorrelationInput) {
+				setHeadPathAbsent(input)
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+				input.FileContentEqual = KnownObservation(true)
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchNotApplicable, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name:  "out-of-file anchor range does not erase independently confirmed removal",
+			patch: notApplicableRemoval,
+			mutate: func(input *CorrelationInput) {
+				setHeadPathAbsent(input)
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+				input.Anchor.Range = KnownObservation(LineRange{Start: 40, End: 41})
+			},
+			wantClass: EvidenceFileRemoved, wantVerification: PatchNotApplicable, wantReason: ReasonInvalidAnchorRange, wantFileKnown: true, wantFileChanged: true,
+		},
+		{
+			name:  "conflicting rename destination does not assert file change",
+			patch: notApplicableRename,
+			mutate: func(input *CorrelationInput) {
+				setHeadPathAbsent(input)
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRenamed), OriginalPath: input.Anchor.Path, DestinationPath: KnownObservation(destination)}
+				input.DestinationFile = ImmutableFileObservation{Commit: input.Relationship.HeadCommit, Path: KnownObservation(conflictingDestination), Identity: EndpointIdentityRegularFile, Text: EndpointTextUnsupported, Blob: input.OriginalFile.Blob}
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchNotApplicable, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name:  "unknown removal with unavailable head identity has no file assertion",
+			patch: verifiedRangePatch,
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.Identity = EndpointIdentityUnknown
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchUnavailable, wantReason: ReasonBaselineUnavailable,
+		},
+		{
+			name:  "conflicting removal metadata preserves known same-path content change",
+			patch: unavailablePatch,
+			mutate: func(input *CorrelationInput) {
+				input.ComparisonFile = FileComparisonObservation{Status: KnownObservation(ComparisonFileChangeRemoved), OriginalPath: input.Anchor.Path}
+			},
+			wantClass: EvidenceUnknown, wantVerification: PatchUnavailable, wantReason: ReasonIdentityConflict, wantFileKnown: true, wantFileChanged: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			input.Patch = test.patch
+			test.mutate(&input)
+
+			got := Correlate(input)
+			if got.Classification() != test.wantClass {
+				t.Fatalf("classification = %q, want %q (file_changed %v, patch %v, reasons %v)", got.Classification(), test.wantClass, got.FileChanged(), got.PatchVerification(), got.Reasons())
+			}
+			if got.PatchVerification() != test.wantVerification {
+				t.Fatalf("patch verification = %v, want %v", got.PatchVerification(), test.wantVerification)
+			}
+			if got.FileChanged().Known() != test.wantFileKnown {
+				t.Fatalf("file_changed known = %t, want %t", got.FileChanged().Known(), test.wantFileKnown)
+			}
+			if test.wantFileKnown && got.FileChanged().Value != test.wantFileChanged {
+				t.Fatalf("file_changed = %t, want %t", got.FileChanged().Value, test.wantFileChanged)
+			}
+			if !containsCorrelationReason(got.Reasons(), test.wantReason) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons(), test.wantReason)
+			}
+			if test.wantClass == EvidenceUnknown || test.wantClass == EvidenceFileRemoved {
+				assertUnknownRanges(t, got)
+			}
+			if (test.wantClass == EvidenceFileRemoved || test.wantClass == EvidenceFileRenamed) && got.RangeCoverage() != CoveragePartial {
+				t.Fatalf("range coverage = %v, want partial", got.RangeCoverage())
+			}
+		})
 	}
 }

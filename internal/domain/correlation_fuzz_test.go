@@ -13,6 +13,9 @@ func FuzzCorrelateIntervalsAndBoundariesAgainstReference(f *testing.F) {
 	f.Fuzz(func(t *testing.T, rawAnchorStart uint16, rawAnchorWidth uint8, intervalBytes, boundaryBytes []byte, invalidAnchor bool) {
 		intervals := generatedIntervals(intervalBytes)
 		boundaries := generatedInsertionBoundaries(boundaryBytes)
+		if len(intervals) == 0 && len(boundaries) == 0 {
+			intervals = []LineRange{{Start: 1, End: 1}}
+		}
 		anchorStart := int(rawAnchorStart%470) + 1
 		anchorEnd := anchorStart + int(rawAnchorWidth%8)
 		input := correlationFixture(t)
@@ -22,8 +25,13 @@ func FuzzCorrelateIntervalsAndBoundariesAgainstReference(f *testing.F) {
 			input.Anchor.StartSide = KnownObservation(SideLeft)
 			input.Anchor.StructuralEligible = false
 		}
-		input.OriginalFile.LineCount = KnownObservation[int64](600)
-		input.HeadFile.LineCount = KnownObservation[int64](600)
+		const oldLineCount int64 = 600
+		removedCount := int64(0)
+		for _, interval := range intervals {
+			removedCount += int64(interval.End - interval.Start + 1)
+		}
+		input.OriginalFile.LineCount = KnownObservation(oldLineCount)
+		input.HeadFile.LineCount = KnownObservation(oldLineCount - removedCount + int64(len(boundaries)))
 		input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, intervals, boundaries)
 
 		got := Correlate(input)
@@ -71,6 +79,34 @@ func FuzzCorrelateIntervalsAndBoundariesAgainstReference(f *testing.F) {
 		if got.Classification() != wantClassification {
 			t.Fatalf("classification = %q, want %q", got.Classification(), wantClassification)
 		}
+	})
+}
+
+func FuzzCorrelateRejectsImpossibleLineCountFacts(f *testing.F) {
+	f.Add(uint8(0))
+	f.Add(uint8(17))
+	f.Add(uint8(255))
+	f.Fuzz(func(t *testing.T, rawHeadLineCount uint8) {
+		input := correlationFixture(t)
+		input.OriginalFile.LineCount = KnownObservation[int64](40)
+		input.HeadFile.LineCount = KnownObservation(int64(rawHeadLineCount % 35))
+		input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+
+		got := Correlate(input)
+		if !reflect.DeepEqual(got, Correlate(input)) {
+			t.Fatal("same contradictory input produced different evidence")
+		}
+		if got.Classification() != EvidenceUnknown || got.PatchVerification() != PatchFailed {
+			t.Fatalf("classification/patch = (%q,%v), want unknown/failed", got.Classification(), got.PatchVerification())
+		}
+		if !got.FileChanged().Known() || !got.FileChanged().Value {
+			t.Fatalf("file_changed = %v, want independently known true", got.FileChanged())
+		}
+		if !containsCorrelationReason(got.Reasons(), ReasonPatchMismatch) {
+			t.Fatalf("reasons = %v, want %q", got.Reasons(), ReasonPatchMismatch)
+		}
+		assertUnknownRanges(t, got)
+		assertSemanticSafety(t, got)
 	})
 }
 
