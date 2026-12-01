@@ -28,10 +28,12 @@ type githubReviewThreadsView struct {
 }
 
 var (
-	_ ports.ReviewCommentsSource = (*IdentitySource)(nil)
-	_ ports.ReviewThreadsSource  = (*IdentitySource)(nil)
-	_ ports.ReviewCommentsView   = (*githubReviewCommentsView)(nil)
-	_ ports.ReviewThreadsView    = (*githubReviewThreadsView)(nil)
+	_ ports.ReviewCommentsSource          = (*IdentitySource)(nil)
+	_ ports.ReviewThreadsSource           = (*IdentitySource)(nil)
+	_ ports.ReviewCommentsAdmissionSource = (*IdentitySource)(nil)
+	_ ports.ReviewThreadsAdmissionSource  = (*IdentitySource)(nil)
+	_ ports.ReviewCommentsView            = (*githubReviewCommentsView)(nil)
+	_ ports.ReviewThreadsView             = (*githubReviewThreadsView)(nil)
 )
 
 // ListReviewComments adapts the accepted C08 collector without changing its
@@ -42,10 +44,29 @@ func (source *IdentitySource) ListReviewComments(ctx context.Context, identity p
 	return view, neutralReviewCommentsError(err)
 }
 
+// ListReviewCommentsWithAdmission is the required C16 production path. The
+// quota is supplied by the invocation owner and is never replaced by a local
+// fallback; the legacy ListReviewComments method remains for isolated C08 use.
+func (source *IdentitySource) ListReviewCommentsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	admission ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+	collection, err := source.CollectReviewCommentsWithAdmission(ctx, identity, admission)
+	view := newGitHubReviewCommentsView(identity, collection)
+	return view, neutralReviewCommentsError(err)
+}
+
 // ListReviewThreads adapts the accepted C09 collector without changing its
 // request, authentication, pagination, retry, or budget behavior.
 func (source *IdentitySource) ListReviewThreads(ctx context.Context, identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
 	collection, err := source.CollectReviewThreads(ctx, identity)
+	view := newGitHubReviewThreadsView(identity, collection)
+	return view, neutralReviewThreadsError(err)
+}
+
+// ListReviewThreadsWithAdmission is the required C16 production path. The
+// supplied quota spans all embedded and nested GraphQL comment connections.
+func (source *IdentitySource) ListReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	admission ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+	collection, err := source.CollectReviewThreadsWithAdmission(ctx, identity, admission)
 	view := newGitHubReviewThreadsView(identity, collection)
 	return view, neutralReviewThreadsError(err)
 }
@@ -148,7 +169,12 @@ func (view *githubReviewCommentsView) Counts() ports.ReviewCommentCounts {
 	}
 	counts := view.collection.Counts()
 	return ports.ReviewCommentCounts{
+		AdmissionTracked:            counts.AdmissionTracked,
 		RawCommentObservations:      counts.RawCommentElements,
+		AdmittedCommentObservations: counts.AdmittedCommentElements,
+		NormalizedObservations:      counts.NormalizedCommentElements,
+		OverflowWitnesses:           counts.OverflowWitnesses,
+		AdmissionRefusals:           counts.AdmissionRefusals,
 		UsableObservations:          counts.UsableObservations,
 		ExactDuplicateObservations:  counts.ExactDuplicateObservations,
 		ConflictedObservations:      counts.ConflictedObservations,
@@ -291,7 +317,12 @@ func (view *githubReviewThreadsView) Counts() ports.ReviewThreadCounts {
 	counts := view.collection.Counts()
 	return ports.ReviewThreadCounts{
 		RawThreadObservations:       counts.RawThreadElements,
+		AdmissionTracked:            counts.AdmissionTracked,
 		RawCommentObservations:      counts.RawCommentElements,
+		AdmittedCommentObservations: counts.AdmittedCommentElements,
+		NormalizedObservations:      counts.NormalizedCommentElements,
+		OverflowWitnesses:           counts.OverflowWitnesses,
+		AdmissionRefusals:           counts.AdmissionRefusals,
 		RetainedThreadObservations:  counts.RetainedThreads,
 		RetainedCommentObservations: counts.RetainedComments,
 		ExactDuplicateThreads:       counts.ExactDuplicateThreads,

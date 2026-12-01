@@ -32,6 +32,9 @@ var ErrInspectDependencies = errors.New("inspect dependencies are incomplete")
 type InvocationBudget interface {
 	Deadline() time.Time
 	RequestCount() int
+	// ReviewCommentAdmission returns the single monotonic 2,000-observation
+	// quota owned by this invocation. It is not a request or payload-byte cap.
+	ReviewCommentAdmission() ports.ReviewCommentAdmission
 	RestartFits(context.Context, int, time.Duration) bool
 	BeginNextAttempt(context.Context, int, time.Duration) error
 }

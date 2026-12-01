@@ -15,6 +15,8 @@ import (
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
+const reviewCommentAcquisitionLimit int64 = int64(ports.MaximumReviewCommentObservations)
+
 // CommentFieldState preserves whether an upstream observation was missing,
 // explicitly null, invalid, too large to retain, or valid.
 type CommentFieldState string
@@ -199,15 +201,21 @@ func (issue ReviewCommentIssue) FailureClass() ErrorClass         { return issue
 func (issue ReviewCommentIssue) Page() int                        { return issue.page }
 func (issue ReviewCommentIssue) Count() uint64                    { return issue.count }
 
-// ReviewCommentCounts classify examined elements and retained versions.
-// Usable, duplicate, invalid, partial-identity, and usable relationship counts
-// may overlap RawCommentElements. ConflictedObservations counts unique retained
-// versions marked ambiguous; RetainedRecords counts currently retained records
-// and becomes zero after the collection releases or clears its evidence.
-// None of these values estimates provider totals.
+// ReviewCommentCounts separates raw array elements, invocation-quota admissions,
+// normalized elements and retained versions. RawCommentElements equals admitted
+// elements plus at most one overflow witness. A refusal witness is never passed
+// to the semantic decoder. Usable, duplicate, invalid, partial-identity and
+// relationship counts may overlap raw elements. RetainedRecords describes live
+// versions and becomes zero after Release or fatal cleanup. None of these values
+// estimates provider totals.
 type ReviewCommentCounts struct {
+	AdmissionTracked            bool
 	DecodedPages                int64
 	RawCommentElements          int64
+	AdmittedCommentElements     int64
+	NormalizedCommentElements   int64
+	OverflowWitnesses           int64
+	AdmissionRefusals           int64
 	UsableObservations          int64
 	ExactDuplicateObservations  int64
 	ConflictedObservations      int64
@@ -369,7 +377,6 @@ func (err *ReviewCommentsCollectionError) Format(state fmt.State, _ rune) {
 }
 
 const (
-	reviewCommentAcquisitionLimit  int64 = 2_000
 	reviewCommentIndexEntryBytes   int64 = 128
 	reviewCommentCollectionScratch int64 = 256
 )
@@ -398,6 +405,14 @@ type reviewCommentPageOutcome struct {
 // results carry both a collection issue and a typed error; only a valid
 // terminal Link observation can produce complete coverage.
 func (source *IdentitySource) CollectReviewComments(ctx context.Context, identity ports.PRIdentity) (*ReviewCommentsCollection, error) {
+	return source.CollectReviewCommentsWithAdmission(ctx, identity, ports.NewReviewCommentAdmission())
+}
+
+// CollectReviewCommentsWithAdmission uses the supplied invocation-wide quota.
+// Unlike the legacy standalone method, this method never creates or resets a
+// quota and refuses an observation before its element is scanned or decoded.
+func (source *IdentitySource) CollectReviewCommentsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	admission ports.ReviewCommentAdmission) (*ReviewCommentsCollection, error) {
 	if source == nil || source.client == nil || source.client.budget == nil || source.now == nil {
 		return fatalReviewCommentsCollection(nil, ReviewCommentIssueInvalidIdentity, ErrorInvalidInput),
 			&ReviewCommentsCollectionError{issue: ReviewCommentIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
@@ -411,6 +426,10 @@ func (source *IdentitySource) CollectReviewComments(ctx context.Context, identit
 		return fatalReviewCommentsCollection(source.client.budget.RetainedPayloads(), ReviewCommentIssueInvalidIdentity, ErrorInvalidInput),
 			&ReviewCommentsCollectionError{issue: ReviewCommentIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
 	}
+	if admission == nil {
+		return fatalReviewCommentsCollection(source.client.budget.RetainedPayloads(), ReviewCommentIssueResourceLimit, ErrorResourceLimit),
+			&ReviewCommentsCollectionError{issue: ReviewCommentIssueResourceLimit, class: ErrorResourceLimit, fatal: true}
+	}
 
 	started := source.now().UTC()
 	if started.IsZero() {
@@ -418,12 +437,13 @@ func (source *IdentitySource) CollectReviewComments(ctx context.Context, identit
 			&ReviewCommentsCollectionError{issue: ReviewCommentIssueInvalidCaptureTime, class: ErrorInvalidResponse, fatal: true}
 	}
 	collection, createErr := newReviewCommentsCollection(identity, started, source.client.budget.RetainedPayloads())
+	state := collection.state
+	state.counts.AdmissionTracked = true
 	if createErr != nil {
 		collection.state.coverage = ReviewCommentsPartial
 		finishReviewCommentsCollection(source.now, collection)
 		return collection, reviewCommentsError(collection.state)
 	}
-	state := collection.state
 	if failure := reviewCommentWorkError(ctx, source.client.budget); failure != nil {
 		addReviewCommentWorkIssue(state, failure, 0)
 		state.coverage = ReviewCommentsPartial
@@ -458,7 +478,7 @@ func (source *IdentitySource) CollectReviewComments(ctx context.Context, identit
 			break
 		}
 		checkWork := func() error { return reviewCommentWorkError(ctx, source.client.budget) }
-		outcome := collectReviewCommentsPage(response, identity.Target(), page, reviewCommentAcquisitionLimit-state.counts.RawCommentElements,
+		outcome := collectReviewCommentsPage(response, identity.Target(), page, admission,
 			state, &indexes, &retention, checkWork)
 		if failure := reviewCommentWorkError(ctx, source.client.budget); failure != nil {
 			addReviewCommentWorkIssue(state, failure, page)
@@ -466,10 +486,6 @@ func (source *IdentitySource) CollectReviewComments(ctx context.Context, identit
 			break
 		}
 		if outcome.crossedLimit {
-			state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)
-			state.coverage = ReviewCommentsPartial
-		}
-		if outcome.hasNext && state.counts.RawCommentElements >= reviewCommentAcquisitionLimit && !outcome.crossedLimit {
 			state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)
 			state.coverage = ReviewCommentsPartial
 		}
@@ -515,10 +531,6 @@ func (source *IdentitySource) CollectReviewComments(ctx context.Context, identit
 				break
 			}
 			state.coverage = ReviewCommentsComplete
-			break
-		}
-		if state.counts.RawCommentElements >= reviewCommentAcquisitionLimit {
-			state.coverage = ReviewCommentsPartial
 			break
 		}
 		if visitedCount >= len(visited) {
@@ -590,6 +602,7 @@ func fatalReviewCommentsCollection(budget *PayloadBudget, issue ReviewCommentIss
 		err = transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
 	state := &reviewCommentsCollectionState{coverage: ReviewCommentsFatal}
+	state.counts.AdmissionTracked = true
 	collection := &ReviewCommentsCollection{state: state}
 	if err == nil {
 		state.lease = lease
@@ -793,7 +806,7 @@ func reviewCommentTransportFailure(err error) (ReviewCommentIssueKind, ErrorClas
 	}
 }
 
-func collectReviewCommentsPage(response Response, target domain.Target, page int, remaining int64, state *reviewCommentsCollectionState,
+func collectReviewCommentsPage(response Response, target domain.Target, page int, admission ports.ReviewCommentAdmission, state *reviewCommentsCollectionState,
 	indexes *reviewCommentIndexes, retention *reviewCommentRetention, check func() error) reviewCommentPageOutcome {
 	if response.Payload == nil {
 		state.addIssue(ReviewCommentIssueMalformedPage, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
@@ -801,49 +814,58 @@ func collectReviewCommentsPage(response Response, target domain.Target, page int
 	}
 	defer response.Payload.Release()
 	pageBytes := response.Payload.Bytes()
-	visited, decoded, crossed, decodeErr := decodeReviewCommentPageChecked(pageBytes, remaining, check, func(raw []byte, tokens *int) error {
-		result, decodeErr := decodeReviewCommentElementChecked(raw, tokens, 2, check)
-		if decodeErr != nil {
-			return decodeErr
-		}
-		if !result.usable {
+	visited, admitted, decoded, refused, decodeErr := decodeReviewCommentPageAdmissionChecked(pageBytes,
+		func() bool { return admission.Admit() == ports.ReviewCommentAdmissionAdmitted }, check, func(raw []byte, tokens *int) error {
+			result, decodeErr := decodeReviewCommentElementChecked(raw, tokens, 2, check)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if !result.wholeObjectRejected {
+				state.counts.NormalizedCommentElements++
+			}
+			if !result.usable {
+				if result.invalid {
+					state.counts.InvalidObservations++
+				}
+				state.counts.UnusableObservations++
+				state.addIssue(ReviewCommentIssueInvalidObservation, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
+				return nil
+			}
 			if result.invalid {
 				state.counts.InvalidObservations++
+				impact := ReviewCommentRecordLimitation
+				if result.weakIdentity {
+					impact = ReviewCommentCoverageGap
+				}
+				state.addIssue(ReviewCommentIssueInvalidObservation, impact, ErrorInvalidResponse, page, 1)
 			}
-			state.counts.UnusableObservations++
-			state.addIssue(ReviewCommentIssueInvalidObservation, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
-			return nil
-		}
-		if result.invalid {
-			state.counts.InvalidObservations++
-			impact := ReviewCommentRecordLimitation
 			if result.weakIdentity {
-				impact = ReviewCommentCoverageGap
+				state.counts.PartialIdentityObservations++
+				if !result.invalid {
+					state.addIssue(ReviewCommentIssueInvalidObservation, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
+				}
 			}
-			state.addIssue(ReviewCommentIssueInvalidObservation, impact, ErrorInvalidResponse, page, 1)
-		}
-		if result.weakIdentity {
-			state.counts.PartialIdentityObservations++
-			if !result.invalid {
-				state.addIssue(ReviewCommentIssueInvalidObservation, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
+			state.counts.UsableObservations++
+			switch result.observation.relation {
+			case ReviewCommentRoot:
+				state.counts.KnownRoots++
+			case ReviewCommentReply:
+				state.counts.KnownReplies++
+			default:
+				state.counts.UnknownRelationships++
 			}
-		}
-		state.counts.UsableObservations++
-		switch result.observation.relation {
-		case ReviewCommentRoot:
-			state.counts.KnownRoots++
-		case ReviewCommentReply:
-			state.counts.KnownReplies++
-		default:
-			state.counts.UnknownRelationships++
-		}
-		if !retainReviewComment(state, indexes, retention, page, result.observation) {
-			state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)
-			return errReviewCommentWorkLimit
-		}
-		return nil
-	})
+			if !retainReviewComment(state, indexes, retention, page, result.observation) {
+				state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)
+				return errReviewCommentWorkLimit
+			}
+			return nil
+		})
 	state.counts.RawCommentElements += visited
+	state.counts.AdmittedCommentElements += admitted
+	if refused {
+		state.counts.OverflowWitnesses++
+		state.counts.AdmissionRefusals++
+	}
 	if decoded {
 		state.counts.DecodedPages++
 	}
@@ -855,13 +877,13 @@ func collectReviewCommentsPage(response Response, target domain.Target, page int
 		} else {
 			state.addIssue(ReviewCommentIssueMalformedPage, ReviewCommentCoverageGap, ErrorInvalidResponse, page, 1)
 		}
-		return reviewCommentPageOutcome{failed: true, crossedLimit: crossed}
+		return reviewCommentPageOutcome{failed: true, crossedLimit: refused}
 	}
 	nextURL, hasNext, linkFailed := collectPageLinks(response, target, state, page)
 	if linkFailed {
-		return reviewCommentPageOutcome{failed: true, nextURL: nextURL, hasNext: hasNext, crossedLimit: crossed}
+		return reviewCommentPageOutcome{failed: true, nextURL: nextURL, hasNext: hasNext, crossedLimit: refused}
 	}
-	return reviewCommentPageOutcome{nextURL: nextURL, hasNext: hasNext, crossedLimit: crossed}
+	return reviewCommentPageOutcome{nextURL: nextURL, hasNext: hasNext, crossedLimit: refused}
 }
 
 func retainReviewComment(state *reviewCommentsCollectionState, indexes *reviewCommentIndexes, retention *reviewCommentRetention,

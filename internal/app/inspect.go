@@ -20,8 +20,11 @@ const (
 )
 
 type Inspector struct {
-	dependencies InspectDependencies
-	replayCalls  atomic.Uint64
+	dependencies     InspectDependencies
+	reviewComments   ports.ReviewCommentsAdmissionSource
+	reviewThreads    ports.ReviewThreadsAdmissionSource
+	commentAdmission ports.ReviewCommentAdmission
+	replayCalls      atomic.Uint64
 }
 
 func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
@@ -31,7 +34,14 @@ func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
 		dependencies.Invocation == nil || dependencies.Clock == nil {
 		return nil, ErrInspectDependencies
 	}
-	return &Inspector{dependencies: dependencies}, nil
+	comments, commentsOK := dependencies.ReviewComments.(ports.ReviewCommentsAdmissionSource)
+	threads, threadsOK := dependencies.ReviewThreads.(ports.ReviewThreadsAdmissionSource)
+	commentAdmission := dependencies.Invocation.ReviewCommentAdmission()
+	if !commentsOK || !threadsOK || comments == nil || threads == nil || commentAdmission == nil {
+		return nil, ErrInspectDependencies
+	}
+	return &Inspector{dependencies: dependencies, reviewComments: comments, reviewThreads: threads,
+		commentAdmission: commentAdmission}, nil
 }
 
 // Inspect performs one pinned, provider-neutral attempt. It deliberately
@@ -119,14 +129,16 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 	var restView ports.ReviewCommentsView
 	var restErr error
 	if localContext.Err() == nil {
-		restView, restErr = dependencies.ReviewComments.ListReviewComments(providerContext, identity)
+		restView, restErr = inspector.reviewComments.ListReviewCommentsWithAdmission(providerContext, identity,
+			inspector.commentAdmission)
 	} else {
 		restErr = ports.NewReviewCollectionError(ports.CollectionFailureDeadline, "", false)
 	}
 	var threadsView ports.ReviewThreadsView
 	var threadsErr error
 	if !fatalCollectionResponse(restView, restErr) && providerContext.Err() == nil && localContext.Err() == nil {
-		threadsView, threadsErr = dependencies.ReviewThreads.ListReviewThreads(providerContext, identity)
+		threadsView, threadsErr = inspector.reviewThreads.ListReviewThreadsWithAdmission(providerContext, identity,
+			inspector.commentAdmission)
 	} else if !fatalCollectionResponse(restView, restErr) {
 		failure := ports.CollectionFailureDeadline
 		if providerContext.Err() != nil && !errors.Is(providerContext.Err(), context.DeadlineExceeded) ||

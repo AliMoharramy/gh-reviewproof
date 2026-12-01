@@ -434,6 +434,52 @@ func TestCombinedRawAccountingCountsBothSourcesWithoutDroppingEvidence(t *testin
 	}
 }
 
+func TestSharedAdmissionExcludesOverflowWitnessButStillReportsViolation(t *testing.T) {
+	identity := testIdentity(t, true)
+	t.Run("legitimate witness at the combined limit", func(t *testing.T) {
+		rest, threads := completeViews(identity)
+		rest.counts = ports.ReviewCommentCounts{
+			AdmissionTracked: true, RawCommentObservations: 1_200, AdmittedCommentObservations: 1_200,
+			NormalizedObservations: 1_200, RetainedObservations: 1,
+		}
+		rest.countsSet = true
+		threads.counts = ports.ReviewThreadCounts{
+			AdmissionTracked: true, RawThreadObservations: 1, RawCommentObservations: 801,
+			AdmittedCommentObservations: 800, NormalizedObservations: 800, OverflowWitnesses: 1,
+			AdmissionRefusals: 1, RetainedThreadObservations: 1, RetainedCommentObservations: 1,
+		}
+		threads.countsSet = true
+		threads.coverage = ports.CollectionCoveragePartial
+		result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+		defer result.Release()
+		if !result.Counts.SharedAdmissionTracked || result.Counts.RawCommentObservations != 2_001 ||
+			result.Counts.AdmittedCommentObservations != 2_000 || result.Counts.CommentOverflowWitnesses != 1 ||
+			result.HasIssue(IssueCombinedAdmissionDeferred) {
+			t.Fatalf("overflow witness was charged as admitted work: counts=%#v issues=%#v", result.Counts, result.Issues())
+		}
+	})
+
+	t.Run("actual combined admission violation remains visible", func(t *testing.T) {
+		rest, threads := completeViews(identity)
+		rest.counts = ports.ReviewCommentCounts{
+			AdmissionTracked: true, RawCommentObservations: 1_200, AdmittedCommentObservations: 1_200,
+			NormalizedObservations: 1_200, RetainedObservations: 1,
+		}
+		rest.countsSet = true
+		threads.counts = ports.ReviewThreadCounts{
+			AdmissionTracked: true, RawThreadObservations: 1, RawCommentObservations: 1_200,
+			AdmittedCommentObservations: 1_200, NormalizedObservations: 1_200,
+			RetainedThreadObservations: 1, RetainedCommentObservations: 1,
+		}
+		threads.countsSet = true
+		result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+		defer result.Release()
+		if !result.HasIssue(IssueCombinedAdmissionDeferred) || result.Counts.AdmittedCommentObservations != 2_400 {
+			t.Fatalf("actual combined admission violation was hidden: counts=%#v issues=%#v", result.Counts, result.Issues())
+		}
+	})
+}
+
 func TestAdmissionFailurePreservesSourceConflictAccounting(t *testing.T) {
 	identity := testIdentity(t, true)
 	rest, threads := completeViews(identity)

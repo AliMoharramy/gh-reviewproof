@@ -30,9 +30,55 @@ func (source inspectCommentsSourceFunc) ListReviewComments(ctx context.Context, 
 	return source(ctx, identity)
 }
 
+type inspectAdmissionCommentsSourceFunc func(context.Context, ports.PRIdentity,
+	ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error)
+
+func (source inspectAdmissionCommentsSourceFunc) ListReviewComments(ctx context.Context,
+	identity ports.PRIdentity) (ports.ReviewCommentsView, error) {
+	return source(ctx, identity, nil)
+}
+
+func (source inspectAdmissionCommentsSourceFunc) ListReviewCommentsWithAdmission(ctx context.Context,
+	identity ports.PRIdentity, admission ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+	return source(ctx, identity, admission)
+}
+
+type inspectAdmissionThreadsSourceFunc func(context.Context, ports.PRIdentity,
+	ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error)
+
+func (source inspectAdmissionThreadsSourceFunc) ListReviewThreads(ctx context.Context,
+	identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, nil)
+}
+
+func (source inspectAdmissionThreadsSourceFunc) ListReviewThreadsWithAdmission(ctx context.Context,
+	identity ports.PRIdentity, admission ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, admission)
+}
+
+type inspectLegacyOnlyCommentsSource struct{ calls *int }
+
+func (source inspectLegacyOnlyCommentsSource) ListReviewComments(context.Context,
+	ports.PRIdentity) (ports.ReviewCommentsView, error) {
+	if source.calls != nil {
+		*source.calls++
+	}
+	return nil, nil
+}
+
+func (source inspectCommentsSourceFunc) ListReviewCommentsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	_ ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+	return source(ctx, identity)
+}
+
 type inspectThreadsSourceFunc func(context.Context, ports.PRIdentity) (ports.ReviewThreadsView, error)
 
 func (source inspectThreadsSourceFunc) ListReviewThreads(ctx context.Context, identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity)
+}
+
+func (source inspectThreadsSourceFunc) ListReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	_ ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
 	return source(ctx, identity)
 }
 
@@ -208,13 +254,26 @@ type inspectClock struct{ now time.Time }
 func (clock inspectClock) Now() time.Time { return clock.now }
 
 type inspectBudget struct {
-	mu       sync.Mutex
-	deadline time.Time
-	requests int
-	started  bool
+	mu               sync.Mutex
+	deadline         time.Time
+	requests         int
+	started          bool
+	commentAdmission ports.ReviewCommentAdmission
 }
 
 func (budget *inspectBudget) Deadline() time.Time { return budget.deadline }
+
+func (budget *inspectBudget) ReviewCommentAdmission() ports.ReviewCommentAdmission {
+	if budget == nil {
+		return nil
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.commentAdmission == nil {
+		budget.commentAdmission = ports.NewReviewCommentAdmission()
+	}
+	return budget.commentAdmission
+}
 
 func (budget *inspectBudget) RequestCount() int {
 	budget.mu.Lock()
@@ -341,6 +400,75 @@ func inspectTestDependencies(identity ports.PRIdentity,
 		Comparisons: comparisons, Blobs: blobs,
 		Admission: admission, Invocation: budget,
 		Clock: inspectClock{now: time.Now()},
+	}
+}
+
+func TestInspectorRequiresSharedAdmissionAndNeverFallsBackToLegacySource(t *testing.T) {
+	identity := testIdentity(t, true)
+	budget := &inspectBudget{deadline: time.Now().Add(time.Minute)}
+	legacyCalls := 0
+	dependencies := inspectTestDependencies(identity,
+		inspectCommentsSourceFunc(func(context.Context, ports.PRIdentity) (ports.ReviewCommentsView, error) {
+			t.Fatal("legacy function source unexpectedly used")
+			return nil, nil
+		}),
+		inspectThreadsSourceFunc(func(context.Context, ports.PRIdentity) (ports.ReviewThreadsView, error) {
+			return nil, nil
+		}),
+		inspectComparisonSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
+			return nil, nil
+		}), inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+			return nil, nil
+		}), &inspectAdmission{limit: 32 << 20}, budget)
+	dependencies.ReviewComments = inspectLegacyOnlyCommentsSource{calls: &legacyCalls}
+	if _, err := NewInspector(dependencies); !errors.Is(err, ErrInspectDependencies) {
+		t.Fatalf("NewInspector() error = %v, want shared-admission configuration failure", err)
+	}
+	if legacyCalls != 0 {
+		t.Fatalf("legacy collection calls=%d, want no fallback", legacyCalls)
+	}
+}
+
+func TestInspectorSharesAndRetainsInvocationQuotaAcrossAttempts(t *testing.T) {
+	identity := testIdentity(t, true)
+	budget := &inspectBudget{deadline: time.Now().Add(time.Minute)}
+	var restQuota, graphQuota ports.ReviewCommentAdmission
+	comments := inspectAdmissionCommentsSourceFunc(func(_ context.Context, _ ports.PRIdentity,
+		admission ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+		restQuota = admission
+		if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Error("REST fake was refused before shared quota exhaustion")
+		}
+		return nil, nil
+	})
+	threads := inspectAdmissionThreadsSourceFunc(func(_ context.Context, _ ports.PRIdentity,
+		admission ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+		graphQuota = admission
+		return nil, nil
+	})
+	dependencies := inspectTestDependencies(identity, comments, threads,
+		inspectComparisonSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
+			return nil, nil
+		}), inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+			return nil, nil
+		}), &inspectAdmission{limit: 32 << 20}, budget)
+	inspector, err := NewInspector(dependencies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		result := inspector.Inspect(context.Background(), identity.Target())
+		result.Release()
+		if budget.ReviewCommentAdmission().Admitted() != uint64(attempt+1) {
+			t.Fatalf("attempt %d reset or refunded quota; admitted=%d", attempt+1, budget.ReviewCommentAdmission().Admitted())
+		}
+	}
+	if restQuota == nil || restQuota != graphQuota || restQuota != budget.ReviewCommentAdmission() {
+		t.Fatal("REST, GraphQL and invocation owner did not share the same quota instance")
+	}
+	secondBudget := &inspectBudget{deadline: time.Now().Add(time.Minute)}
+	if secondBudget.ReviewCommentAdmission() == restQuota || secondBudget.ReviewCommentAdmission().Admitted() != 0 {
+		t.Fatal("independent invocation did not start with a fresh quota")
 	}
 }
 

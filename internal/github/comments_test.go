@@ -1743,7 +1743,7 @@ func TestCollectReviewCommentsCompletesAtExactCapWhenPaginationEnds(t *testing.T
 	}
 }
 
-func TestCollectReviewCommentsDoesNotFetchAfterCapWhenNextPageRemains(t *testing.T) {
+func TestCollectReviewCommentsProbesOnePageAfterExactCapAndStopsOnOverflowWitness(t *testing.T) {
 	requestedPages := make([]string, 0, 21)
 	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
 		page := request.URL.Query().Get("page")
@@ -1765,10 +1765,13 @@ func TestCollectReviewCommentsDoesNotFetchAfterCapWhenNextPageRemains(t *testing
 		t.Fatal("capped collection is nil")
 	}
 	defer collection.Release()
-	if err == nil || collection.Coverage() != ReviewCommentsPartial || len(requestedPages) != 20 || requestedPages[19] != "20" {
-		t.Fatalf("capped result coverage=%q requests=%v err=%v, want partial after page 20", collection.Coverage(), requestedPages, err)
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || len(requestedPages) != 21 ||
+		requestedPages[19] != "20" || requestedPages[20] != "21" {
+		t.Fatalf("capped result coverage=%q requests=%v err=%v, want one bounded page-21 overflow probe", collection.Coverage(), requestedPages, err)
 	}
-	if collection.Counts().RawCommentElements != 2000 || collection.Counts().RetainedRecords != 2000 ||
+	if collection.Counts().RawCommentElements != 2001 || collection.Counts().AdmittedCommentElements != 2000 ||
+		collection.Counts().OverflowWitnesses != 1 || collection.Counts().AdmissionRefusals != 1 ||
+		collection.Counts().RetainedRecords != 2000 ||
 		!collectionHasIssue(collection, ReviewCommentIssueResourceLimit) {
 		t.Fatalf("cap result counts=%+v issues=%v", collection.Counts(), collection.Issues())
 	}

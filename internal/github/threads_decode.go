@@ -785,14 +785,18 @@ func decodeGraphQLEnum(field graphqlJSONField, maximum int, allowed ...string) T
 }
 
 type decodedThreadCommentConnection struct {
-	nodes            []ReviewThreadCommentObservation
-	nodesState       ThreadFieldState
-	hasNext          ThreadField[bool]
-	endCursor        ThreadField[string]
-	rawCount         int64
-	crossedLimit     bool
-	enumerationError bool
-	connectionUsable bool
+	nodes             []ReviewThreadCommentObservation
+	nodesState        ThreadFieldState
+	hasNext           ThreadField[bool]
+	endCursor         ThreadField[string]
+	rawCount          int64
+	admittedCount     int64
+	normalizedCount   int64
+	overflowWitnesses int64
+	admissionRefusals int64
+	crossedLimit      bool
+	enumerationError  bool
+	connectionUsable  bool
 }
 
 type decodedThreadNode struct {
@@ -805,18 +809,22 @@ type decodedThreadNode struct {
 }
 
 type decodedOuterThreadPage struct {
-	prObservation       ThreadPRObservation
-	threads             []decodedThreadNode
-	nodesState          ThreadFieldState
-	hasNext             ThreadField[bool]
-	endCursor           ThreadField[string]
-	rawCount            int64
-	rawCommentCount     int64
-	crossedLimit        bool
-	commentLimitCrossed bool
-	connectionUsable    bool
-	traversalError      bool
-	localizedErrors     bool
+	prObservation            ThreadPRObservation
+	threads                  []decodedThreadNode
+	nodesState               ThreadFieldState
+	hasNext                  ThreadField[bool]
+	endCursor                ThreadField[string]
+	rawCount                 int64
+	rawCommentCount          int64
+	admittedCommentCount     int64
+	normalizedCommentCount   int64
+	commentOverflowWitnesses int64
+	commentAdmissionRefusals int64
+	crossedLimit             bool
+	commentLimitCrossed      bool
+	connectionUsable         bool
+	traversalError           bool
+	localizedErrors          bool
 }
 
 type decodedNestedThreadPage struct {
@@ -830,6 +838,27 @@ type decodedNestedThreadPage struct {
 
 func decodeOuterThreadPage(envelope graphqlEnvelope, page int, remainingThreads, remainingComments int64,
 	check func() error) (decodedOuterThreadPage, error) {
+	localRemaining := remainingComments
+	return decodeOuterThreadPageWithAdmitter(envelope, page, remainingThreads, func() bool {
+		if localRemaining <= 0 {
+			return false
+		}
+		localRemaining--
+		return true
+	}, check)
+}
+
+func decodeOuterThreadPageWithAdmission(envelope graphqlEnvelope, page int, remainingThreads int64,
+	admission ports.ReviewCommentAdmission, check func() error) (decodedOuterThreadPage, error) {
+	if admission == nil {
+		return decodedOuterThreadPage{}, errGraphQLMalformed
+	}
+	return decodeOuterThreadPageWithAdmitter(envelope, page, remainingThreads,
+		func() bool { return admission.Admit() == ports.ReviewCommentAdmissionAdmitted }, check)
+}
+
+func decodeOuterThreadPageWithAdmitter(envelope graphqlEnvelope, page int, remainingThreads int64,
+	admit func() bool, check func() error) (decodedOuterThreadPage, error) {
 	result := decodedOuterThreadPage{nodesState: ThreadFieldMissing}
 	if envelope.dataState != ThreadFieldValid {
 		return result, errGraphQLMalformed
@@ -867,15 +896,21 @@ func decodeOuterThreadPage(envelope graphqlEnvelope, page int, remainingThreads,
 	result.nodesState = connection[0].state
 	if connection[0].state == ThreadFieldValid {
 		allowance := minGraphQLAllowance(remainingThreads, maxGraphQLPageNodes)
-		result.threads, result.rawCount, result.crossedLimit, err = parser.threadArray(connection[0].raw, allowance, remainingComments)
-		if err != nil {
-			return result, err
-		}
+		result.threads, result.rawCount, result.crossedLimit, err = parser.threadArray(connection[0].raw, allowance, admit)
 		for _, thread := range result.threads {
 			result.rawCommentCount = saturatingAddInt64(result.rawCommentCount, thread.comments.rawCount)
+			result.admittedCommentCount = saturatingAddInt64(result.admittedCommentCount, thread.comments.admittedCount)
+			result.normalizedCommentCount = saturatingAddInt64(result.normalizedCommentCount, thread.comments.normalizedCount)
+			result.commentOverflowWitnesses = saturatingAddInt64(result.commentOverflowWitnesses,
+				thread.comments.overflowWitnesses)
+			result.commentAdmissionRefusals = saturatingAddInt64(result.commentAdmissionRefusals,
+				thread.comments.admissionRefusals)
 			if thread.comments.crossedLimit {
 				result.commentLimitCrossed = true
 			}
+		}
+		if err != nil {
+			return result, err
 		}
 		result.connectionUsable = true
 	}
@@ -887,6 +922,27 @@ func decodeOuterThreadPage(envelope graphqlEnvelope, page int, remainingThreads,
 }
 
 func decodeNestedThreadPage(envelope graphqlEnvelope, remainingComments int64, check func() error) (decodedNestedThreadPage, error) {
+	localRemaining := remainingComments
+	return decodeNestedThreadPageWithAdmitter(envelope, func() bool {
+		if localRemaining <= 0 {
+			return false
+		}
+		localRemaining--
+		return true
+	}, check)
+}
+
+func decodeNestedThreadPageWithAdmission(envelope graphqlEnvelope, admission ports.ReviewCommentAdmission,
+	check func() error) (decodedNestedThreadPage, error) {
+	if admission == nil {
+		return decodedNestedThreadPage{}, errGraphQLMalformed
+	}
+	return decodeNestedThreadPageWithAdmitter(envelope,
+		func() bool { return admission.Admit() == ports.ReviewCommentAdmissionAdmitted }, check)
+}
+
+func decodeNestedThreadPageWithAdmitter(envelope graphqlEnvelope, admit func() bool,
+	check func() error) (decodedNestedThreadPage, error) {
 	result := decodedNestedThreadPage{}
 	if envelope.dataState != ThreadFieldValid {
 		return result, errGraphQLMalformed
@@ -907,7 +963,7 @@ func decodeNestedThreadPage(envelope graphqlEnvelope, remainingComments int64, c
 	result.nodeID = decodeGraphQLOpaqueString(fields[0], maxGraphQLThreadIDBytes)
 	result.thread = decodeThreadObservation(fields[0:9])
 	result.nodeUsable = result.nodeID.state == ThreadFieldValid
-	result.comments, err = parser.commentConnection(fields[9], remainingComments, 3)
+	result.comments, err = parser.commentConnection(fields[9], maxGraphQLPageNodes, admit, 3)
 	if err != nil {
 		return result, err
 	}
@@ -924,7 +980,7 @@ func minGraphQLAllowance(remaining int64, pageMaximum int) int64 {
 	return int64(pageMaximum)
 }
 
-func (parser *graphqlJSONParser) threadArray(data []byte, allowance, remainingComments int64) ([]decodedThreadNode, int64, bool, error) {
+func (parser *graphqlJSONParser) threadArray(data []byte, allowance int64, admit func() bool) ([]decodedThreadNode, int64, bool, error) {
 	position := skipJSONWhitespace(data, 0)
 	if position >= len(data) || data[position] != '[' {
 		return nil, 0, false, errGraphQLMalformed
@@ -936,7 +992,6 @@ func (parser *graphqlJSONParser) threadArray(data []byte, allowance, remainingCo
 		return result, 0, false, nil
 	}
 	var count int64
-	commentRemaining := remainingComments
 	commentProbeUsed := false
 	for {
 		if err := checkGraphQLWork(parser.check); err != nil {
@@ -949,16 +1004,18 @@ func (parser *graphqlJSONParser) threadArray(data []byte, allowance, remainingCo
 		if err := parser.value(data, &position, 5); err != nil {
 			return result, count, false, err
 		}
-		node, err := parser.threadNode(data[start:position], int(count), commentRemaining, !commentProbeUsed)
+		node, err := parser.threadNode(data[start:position], int(count), admit, !commentProbeUsed)
 		if err != nil {
+			// The comment connection may already have admitted observations
+			// before a later part of this node (for example pageInfo) fails.
+			// Keep the partially decoded node so its raw/admitted/normalized
+			// counters are reported by the caller even though the page is not
+			// usable for retention.
+			result = append(result, node)
 			return result, count, false, err
 		}
 		result = append(result, node)
 		count++
-		commentRemaining -= node.comments.rawCount
-		if commentRemaining < 0 {
-			commentRemaining = 0
-		}
 		if node.comments.crossedLimit {
 			commentProbeUsed = true
 		}
@@ -981,7 +1038,7 @@ func (parser *graphqlJSONParser) threadArray(data []byte, allowance, remainingCo
 	}
 }
 
-func (parser *graphqlJSONParser) threadNode(data []byte, rawIndex int, remainingComments int64, decodeComments bool) (decodedThreadNode, error) {
+func (parser *graphqlJSONParser) threadNode(data []byte, rawIndex int, admit func() bool, decodeComments bool) (decodedThreadNode, error) {
 	node := decodedThreadNode{rawIndex: rawIndex}
 	fields, err := parser.object(data, []string{"id", "isResolved", "isOutdated", "path", "subjectType", "diffSide", "startDiffSide", "originalLine", "originalStartLine", "comments"}, 6)
 	if err != nil {
@@ -1002,7 +1059,7 @@ func (parser *graphqlJSONParser) threadNode(data []byte, rawIndex int, remaining
 			hasNext: ThreadField[bool]{state: ThreadFieldLimited}, endCursor: ThreadField[string]{state: ThreadFieldLimited}}
 		return node, nil
 	}
-	node.comments, err = parser.commentConnection(fields[9], remainingComments, 7)
+	node.comments, err = parser.commentConnection(fields[9], maxGraphQLPageNodes, admit, 7)
 	if err != nil {
 		return node, err
 	}
@@ -1060,7 +1117,8 @@ func hasMissingThreadField(thread ReviewThreadObservation) bool {
 	return false
 }
 
-func (parser *graphqlJSONParser) commentConnection(field graphqlJSONField, remaining int64, depth int) (decodedThreadCommentConnection, error) {
+func (parser *graphqlJSONParser) commentConnection(field graphqlJSONField, allowance int64, admit func() bool,
+	depth int) (decodedThreadCommentConnection, error) {
 	result := decodedThreadCommentConnection{nodesState: field.state}
 	if field.state != ThreadFieldValid {
 		return result, nil
@@ -1071,8 +1129,9 @@ func (parser *graphqlJSONParser) commentConnection(field graphqlJSONField, remai
 	}
 	result.nodesState = connection[0].state
 	if connection[0].state == ThreadFieldValid {
-		allowance := minGraphQLAllowance(remaining, maxGraphQLPageNodes)
-		result.nodes, result.rawCount, result.crossedLimit, err = parser.commentArray(connection[0].raw, allowance)
+		result.nodes, result.rawCount, result.admittedCount, result.normalizedCount,
+			result.overflowWitnesses, result.admissionRefusals, result.crossedLimit,
+			err = parser.commentArray(connection[0].raw, allowance, admit)
 		if err != nil {
 			return result, err
 		}
@@ -1085,48 +1144,60 @@ func (parser *graphqlJSONParser) commentConnection(field graphqlJSONField, remai
 	return result, nil
 }
 
-func (parser *graphqlJSONParser) commentArray(data []byte, allowance int64) ([]ReviewThreadCommentObservation, int64, bool, error) {
+func (parser *graphqlJSONParser) commentArray(data []byte, allowance int64, admit func() bool) (
+	[]ReviewThreadCommentObservation, int64, int64, int64, int64, int64, bool, error) {
 	position := skipJSONWhitespace(data, 0)
 	if position >= len(data) || data[position] != '[' {
-		return nil, 0, false, errGraphQLMalformed
+		return nil, 0, 0, 0, 0, 0, false, errGraphQLMalformed
 	}
 	position++
 	skipWhitespaceInto(data, &position)
 	result := make([]ReviewThreadCommentObservation, 0, minInt(int(allowance), maxGraphQLPageNodes))
 	if position < len(data) && data[position] == ']' {
-		return result, 0, false, nil
+		return result, 0, 0, 0, 0, 0, false, nil
 	}
-	var count int64
+	var count, admitted, normalized, overflowWitnesses, refusals int64
 	for {
 		if err := checkGraphQLWork(parser.check); err != nil {
-			return result, count, false, err
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, err
 		}
 		if count >= allowance {
-			return result, count + 1, true, nil
+			overflowWitnesses++
+			return result, count + 1, admitted, normalized, overflowWitnesses, refusals, true, nil
+		}
+		count++
+		if admit == nil || !admit() {
+			overflowWitnesses++
+			refusals++
+			return result, count, admitted, normalized, overflowWitnesses, refusals, true, nil
+		}
+		admitted++
+		if err := checkGraphQLWork(parser.check); err != nil {
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, err
 		}
 		start := position
 		if err := parser.value(data, &position, 8); err != nil {
-			return result, count, false, err
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, err
 		}
 		comment, err := parser.commentNode(data[start:position])
 		if err != nil {
-			return result, count, false, err
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, err
 		}
 		result = append(result, comment)
-		count++
+		normalized++
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
-			return result, count, false, errGraphQLMalformed
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, errGraphQLMalformed
 		}
 		if data[position] == ']' {
 			position++
 			if skipJSONWhitespace(data, position) != len(data) {
-				return result, count, false, errGraphQLMalformed
+				return result, count, admitted, normalized, overflowWitnesses, refusals, false, errGraphQLMalformed
 			}
-			return result, count, false, nil
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, nil
 		}
 		if data[position] != ',' {
-			return result, count, false, errGraphQLMalformed
+			return result, count, admitted, normalized, overflowWitnesses, refusals, false, errGraphQLMalformed
 		}
 		position++
 		skipWhitespaceInto(data, &position)

@@ -5,6 +5,8 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
 const (
@@ -39,6 +41,7 @@ type InvocationBudget struct {
 	finalizationRequests map[Operation]bool
 	diagnostics          []RequestDiagnostic
 	retained             *PayloadBudget
+	commentAdmission     ports.ReviewCommentAdmission
 	now                  func() time.Time
 }
 
@@ -59,6 +62,7 @@ func NewInvocationBudget(deadline time.Time) (*InvocationBudget, error) {
 		finalizationRequests: make(map[Operation]bool, finalRequestReserve),
 		diagnostics:          make([]RequestDiagnostic, 0, requestCountLimit),
 		retained:             NewPayloadBudget(),
+		commentAdmission:     ports.NewReviewCommentAdmission(),
 		now:                  time.Now,
 	}, nil
 }
@@ -99,6 +103,16 @@ func (budget *InvocationBudget) RetainedPayloads() *PayloadBudget {
 		return nil
 	}
 	return budget.retained
+}
+
+// ReviewCommentAdmission returns the invocation-wide monotonic comment quota.
+// It is separate from request count and retained-payload leases, and survives
+// BeginNextAttempt so retries cannot reset admitted acquisition work.
+func (budget *InvocationBudget) ReviewCommentAdmission() ports.ReviewCommentAdmission {
+	if budget == nil {
+		return nil
+	}
+	return budget.commentAdmission
 }
 
 // RestartFits reports whether a new ordinary acquisition of the supplied
