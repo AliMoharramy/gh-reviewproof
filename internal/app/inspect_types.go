@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -50,6 +52,14 @@ type InspectDependencies struct {
 	Clock          InspectClock
 }
 
+func (InspectDependencies) String() string { return "InspectDependencies(<provider details omitted>)" }
+func (InspectDependencies) GoString() string {
+	return "InspectDependencies(<provider details omitted>)"
+}
+func (InspectDependencies) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "InspectDependencies(<provider details omitted>)")
+}
+
 type AttemptOutcome uint8
 
 const (
@@ -85,6 +95,7 @@ const (
 	InspectIssueInvalidResponse       InspectDiagnosticCode = "invalid_response"
 	InspectIssueComparisonTruncated   InspectDiagnosticCode = "comparison_truncated_warning"
 	InspectIssueTreeCacheUnavailable  InspectDiagnosticCode = "tree_sha_cache_unavailable"
+	InspectIssueEvidenceIncomplete    InspectDiagnosticCode = "evidence_incomplete"
 )
 
 type InspectDiagnostic struct {
@@ -113,6 +124,12 @@ type ReviewCollectionSummary struct {
 	Issues            []CollectionIssueSummary
 }
 
+func (ReviewCollectionSummary) String() string   { return "ReviewCollectionSummary(<details omitted>)" }
+func (ReviewCollectionSummary) GoString() string { return "ReviewCollectionSummary(<details omitted>)" }
+func (ReviewCollectionSummary) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "ReviewCollectionSummary(<details omitted>)")
+}
+
 // ComparisonSummary retains normalized C11 observations needed by C18. It
 // never retains a provider DTO or raw comparison patch.
 type ComparisonSummary struct {
@@ -131,6 +148,12 @@ type ComparisonSummary struct {
 	SelectedMetadata  ComparisonMetadataSummary
 	AcquisitionError  ports.ComparisonFailureKind
 	Issues            []ComparisonIssueSummary
+}
+
+func (ComparisonSummary) String() string   { return "ComparisonSummary(<details omitted>)" }
+func (ComparisonSummary) GoString() string { return "ComparisonSummary(<details omitted>)" }
+func (ComparisonSummary) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "ComparisonSummary(<details omitted>)")
 }
 
 // ComparisonMetadataSummary preserves the selected row's descriptive facts
@@ -168,10 +191,23 @@ type FileEvidenceSummary struct {
 	Limitations     []ports.BlobFailureKind
 }
 
-// AttemptRecord is a provider-neutral, owned view of one reconciled logical
-// record. Review returns detached copies of the C10 record; Evidence is
-// immutable and its slice accessors return detached copies.
+func (FileEvidenceSummary) String() string   { return "FileEvidenceSummary(<details omitted>)" }
+func (FileEvidenceSummary) GoString() string { return "FileEvidenceSummary(<details omitted>)" }
+func (FileEvidenceSummary) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "FileEvidenceSummary(<details omitted>)")
+}
+
+// AttemptRecord is a borrowed handle to one record in an AttemptResult. The
+// handle is valid until Release or ClearStructuralEvidence. Review, comparison
+// issues, and file limitations are detached on access; immutable domain facts
+// are borrowed and must not be used beyond the handle lifetime.
 type AttemptRecord struct {
+	owner      *AttemptResult
+	index      int
+	generation uint64
+}
+
+type attemptRecordData struct {
 	review            LogicalReviewRecord
 	evidence          domain.Evidence
 	comparison        ComparisonSummary
@@ -185,36 +221,98 @@ type AttemptRecord struct {
 	resourceLimited   bool
 }
 
+func (attemptRecordData) String() string   { return "attemptRecordData(<review omitted>)" }
+func (attemptRecordData) GoString() string { return "attemptRecordData(<review omitted>)" }
+func (attemptRecordData) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "attemptRecordData(<review omitted>)")
+}
+
+func (record AttemptRecord) withRecord(read func(*attemptRecordData)) bool {
+	if record.owner == nil || read == nil {
+		return false
+	}
+	result := record.owner
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal ||
+		result.recordGeneration != record.generation || record.index < 0 || record.index >= len(result.records) {
+		return false
+	}
+	read(&result.records[record.index])
+	return true
+}
+
 func (record AttemptRecord) Review() LogicalReviewRecord {
-	result := record.review
-	result.Limitations = append([]IssueCode(nil), record.review.Limitations...)
-	result.Anchor.Limitations = append([]domain.Reason(nil), record.review.Anchor.Limitations...)
+	var result LogicalReviewRecord
+	record.withRecord(func(data *attemptRecordData) {
+		result = data.review
+		result.Limitations = append([]IssueCode(nil), data.review.Limitations...)
+		result.Anchor.Limitations = append([]domain.Reason(nil), data.review.Anchor.Limitations...)
+	})
 	return result
 }
 
-func (record AttemptRecord) Evidence() domain.Evidence { return record.evidence }
-
-func (record AttemptRecord) Comparison() ComparisonSummary { return record.comparison }
-
-func (record AttemptRecord) OriginalFile() FileEvidenceSummary { return record.originalFile }
-
-func (record AttemptRecord) HeadFile() FileEvidenceSummary { return record.headFile }
-
-func (record AttemptRecord) DestinationFile() FileEvidenceSummary { return record.destinationFile }
-
-func (record AttemptRecord) FileContentEqual() domain.Observation[bool] {
-	return record.fileContentEqual
+func (record AttemptRecord) Evidence() (result domain.Evidence) {
+	record.withRecord(func(data *attemptRecordData) { result = data.evidence })
+	return result
 }
 
-func (record AttemptRecord) PatchFailure() patch.VerificationFailure { return record.patchFailure }
-
-func (record AttemptRecord) PatchVerification() domain.PatchVerification {
-	return record.patchVerification
+func (record AttemptRecord) Comparison() (result ComparisonSummary) {
+	record.withRecord(func(data *attemptRecordData) {
+		result = data.comparison
+		result.Issues = append([]ComparisonIssueSummary(nil), data.comparison.Issues...)
+	})
+	return result
 }
 
-func (record AttemptRecord) PatchResult() domain.PatchResult { return record.patchResult }
+func (record AttemptRecord) OriginalFile() (result FileEvidenceSummary) {
+	record.withRecord(func(data *attemptRecordData) {
+		result = data.originalFile
+		result.Limitations = append([]ports.BlobFailureKind(nil), data.originalFile.Limitations...)
+	})
+	return result
+}
 
-func (record AttemptRecord) ResourceLimited() bool { return record.resourceLimited }
+func (record AttemptRecord) HeadFile() (result FileEvidenceSummary) {
+	record.withRecord(func(data *attemptRecordData) {
+		result = data.headFile
+		result.Limitations = append([]ports.BlobFailureKind(nil), data.headFile.Limitations...)
+	})
+	return result
+}
+
+func (record AttemptRecord) DestinationFile() (result FileEvidenceSummary) {
+	record.withRecord(func(data *attemptRecordData) {
+		result = data.destinationFile
+		result.Limitations = append([]ports.BlobFailureKind(nil), data.destinationFile.Limitations...)
+	})
+	return result
+}
+
+func (record AttemptRecord) FileContentEqual() (result domain.Observation[bool]) {
+	record.withRecord(func(data *attemptRecordData) { result = data.fileContentEqual })
+	return result
+}
+
+func (record AttemptRecord) PatchFailure() (result patch.VerificationFailure) {
+	record.withRecord(func(data *attemptRecordData) { result = data.patchFailure })
+	return result
+}
+
+func (record AttemptRecord) PatchVerification() (result domain.PatchVerification) {
+	record.withRecord(func(data *attemptRecordData) { result = data.patchVerification })
+	return result
+}
+
+func (record AttemptRecord) PatchResult() (result domain.PatchResult) {
+	record.withRecord(func(data *attemptRecordData) { result = data.patchResult })
+	return result
+}
+
+func (record AttemptRecord) ResourceLimited() (result bool) {
+	record.withRecord(func(data *attemptRecordData) { result = data.resourceLimited })
+	return result
+}
 
 type attemptReleaseState struct {
 	once     sync.Once
@@ -269,9 +367,14 @@ func (lease *serializedLease) Size() int64 {
 // AttemptResult owns C10 reconciliation memory, cached immutable evidence,
 // and its per-record result array until Release. It is an intermediate pinned
 // attempt only; FinalizationPending never asserts that head or visibility was
-// rechecked. RecordAt and diagnostics return caller-owned snapshots.
+// rechecked. RecordAt returns a borrowed generation-checked handle. Collection
+// summaries, diagnostics, review records, and list accessors return detached
+// copies owned by the caller and outside this attempt's retained-byte lease;
+// immutable domain facts remain borrowed through the handle lifetime. Admission
+// estimates cover retained data and bounded patch/correlation work, not Go
+// allocator overhead or caller-owned copies, so they are not a process RSS cap.
 type AttemptResult struct {
-	mu           sync.RWMutex
+	mu           *sync.RWMutex
 	Status       AttemptOutcome
 	Finalization AttemptFinalization
 
@@ -283,7 +386,8 @@ type AttemptResult struct {
 	reviewCollections   ReviewCollectionSummary
 	collectionLease     ports.ReconciliationLease
 	reconciliation      Result
-	records             []AttemptRecord
+	records             []attemptRecordData
+	recordGeneration    uint64
 	diagnostics         []InspectDiagnostic
 	resultLease         ports.ReconciliationLease
 	cache               *inspectCache
@@ -291,12 +395,19 @@ type AttemptResult struct {
 	release             *attemptReleaseState
 }
 
+func (result *AttemptResult) mutex() *sync.RWMutex {
+	if result != nil && result.mu != nil {
+		return result.mu
+	}
+	return &sync.RWMutex{}
+}
+
 func (result *AttemptResult) Retained() bool {
 	if result == nil || result.release == nil {
 		return false
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
 	return !result.release.released.Load()
 }
 
@@ -304,9 +415,9 @@ func (result *AttemptResult) Identity() ports.PRIdentity {
 	if result == nil {
 		return ports.PRIdentity{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return ports.PRIdentity{}
 	}
 	return result.identity
@@ -316,9 +427,9 @@ func (result *AttemptResult) Target() domain.Target {
 	if result == nil {
 		return domain.Target{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() || !result.identity.Valid() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal || !result.identity.Valid() {
 		return domain.Target{}
 	}
 	return result.identity.Target()
@@ -328,9 +439,9 @@ func (result *AttemptResult) PinnedHead() domain.SHA {
 	if result == nil {
 		return domain.SHA{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() || !result.identity.Valid() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal || !result.identity.Valid() {
 		return domain.SHA{}
 	}
 	return result.identity.HeadSHA()
@@ -340,8 +451,8 @@ func (result *AttemptResult) CaptureInterval() (time.Time, time.Time) {
 	if result == nil {
 		return time.Time{}, time.Time{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
 	if result.release == nil || result.release.released.Load() {
 		return time.Time{}, time.Time{}
 	}
@@ -352,8 +463,8 @@ func (result *AttemptResult) RequestCounts() (int, int) {
 	if result == nil {
 		return 0, 0
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
 	if result.release == nil || result.release.released.Load() {
 		return 0, 0
 	}
@@ -364,9 +475,9 @@ func (result *AttemptResult) CollectionSummary() ReviewCollectionSummary {
 	if result == nil {
 		return ReviewCollectionSummary{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return ReviewCollectionSummary{}
 	}
 	summary := result.reviewCollections
@@ -378,9 +489,9 @@ func (result *AttemptResult) ReconciliationCounts() Counts {
 	if result == nil {
 		return Counts{}
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return Counts{}
 	}
 	return result.reconciliation.Counts
@@ -390,9 +501,9 @@ func (result *AttemptResult) ReconciliationIssues() []Issue {
 	if result == nil {
 		return nil
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return nil
 	}
 	return append([]Issue(nil), result.reconciliation.Issues()...)
@@ -402,9 +513,9 @@ func (result *AttemptResult) RecordCount() int {
 	if result == nil {
 		return 0
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return 0
 	}
 	return len(result.records)
@@ -414,27 +525,21 @@ func (result *AttemptResult) RecordAt(index int) (AttemptRecord, bool) {
 	if result == nil {
 		return AttemptRecord{}, false
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() || index < 0 || index >= len(result.records) {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal ||
+		index < 0 || index >= len(result.records) {
 		return AttemptRecord{}, false
 	}
-	record := result.records[index]
-	record.review.Limitations = append([]IssueCode(nil), record.review.Limitations...)
-	record.review.Anchor.Limitations = append([]domain.Reason(nil), record.review.Anchor.Limitations...)
-	record.comparison.Issues = append([]ComparisonIssueSummary(nil), record.comparison.Issues...)
-	record.originalFile.Limitations = append([]ports.BlobFailureKind(nil), record.originalFile.Limitations...)
-	record.headFile.Limitations = append([]ports.BlobFailureKind(nil), record.headFile.Limitations...)
-	record.destinationFile.Limitations = append([]ports.BlobFailureKind(nil), record.destinationFile.Limitations...)
-	return record, true
+	return AttemptRecord{owner: result, index: index, generation: result.recordGeneration}, true
 }
 
 func (result *AttemptResult) Diagnostics() []InspectDiagnostic {
 	if result == nil {
 		return nil
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
 	if result.release == nil || result.release.released.Load() {
 		return nil
 	}
@@ -448,9 +553,9 @@ func (result *AttemptResult) InvocationBudget() InvocationBudget {
 	if result == nil {
 		return nil
 	}
-	result.mu.RLock()
-	defer result.mu.RUnlock()
-	if result.release == nil || result.release.released.Load() {
+	result.mutex().RLock()
+	defer result.mutex().RUnlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal {
 		return nil
 	}
 	return result.invocation
@@ -463,11 +568,12 @@ func (result *AttemptResult) ClearStructuralEvidence() {
 	if result == nil {
 		return
 	}
-	result.mu.Lock()
-	defer result.mu.Unlock()
+	result.mutex().Lock()
+	defer result.mutex().Unlock()
 	if result.release == nil || result.release.released.Load() {
 		return
 	}
+	result.recordGeneration++
 	for index := range result.records {
 		result.records[index].evidence = domain.Evidence{}
 		result.records[index].patchResult = domain.PatchResult{}
@@ -500,13 +606,104 @@ func (result *AttemptResult) ClearStructuralEvidence() {
 	}
 }
 
+// finalizeFatal destroys all attempt data that could feed a report while
+// preserving bounded diagnostics, status, request counts, and capture times.
+func (result *AttemptResult) finalizeFatal() {
+	if result == nil {
+		return
+	}
+	result.mutex().Lock()
+	defer result.mutex().Unlock()
+	if result.Status != AttemptFatal || result.release == nil || result.release.released.Load() {
+		return
+	}
+	result.recordGeneration++
+	for index := range result.records {
+		clear(result.records[index].review.Limitations)
+		clear(result.records[index].review.Anchor.Limitations)
+		clear(result.records[index].comparison.Issues)
+		clear(result.records[index].originalFile.Limitations)
+		clear(result.records[index].headFile.Limitations)
+		clear(result.records[index].destinationFile.Limitations)
+	}
+	clear(result.records)
+	result.records = nil
+	if result.cache != nil {
+		result.cache.Release()
+		result.cache = nil
+	}
+	result.reconciliation.Release()
+	result.reconciliation = Result{}
+	if result.resultLease != nil {
+		result.resultLease.Release()
+		result.resultLease = nil
+	}
+	if result.collectionLease != nil {
+		result.collectionLease.Release()
+		result.collectionLease = nil
+	}
+	clear(result.reviewCollections.Issues)
+	result.reviewCollections = ReviewCollectionSummary{}
+	result.identity = ports.PRIdentity{}
+	result.invocation = nil
+}
+
+func (AttemptRecord) String() string   { return "AttemptRecord(<review and evidence omitted>)" }
+func (AttemptRecord) GoString() string { return "AttemptRecord(<review and evidence omitted>)" }
+func (AttemptRecord) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "AttemptRecord(<review and evidence omitted>)")
+}
+
+func (LogicalReviewRecord) String() string   { return "LogicalReviewRecord(<review details omitted>)" }
+func (LogicalReviewRecord) GoString() string { return "LogicalReviewRecord(<review details omitted>)" }
+func (LogicalReviewRecord) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "LogicalReviewRecord(<review details omitted>)")
+}
+
+func (Result) String() string   { return "Result(<reconciliation details omitted>)" }
+func (Result) GoString() string { return "Result(<reconciliation details omitted>)" }
+func (Result) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "Result(<reconciliation details omitted>)")
+}
+
+func (evidenceGroup) String() string   { return "evidenceGroup(<anchor details omitted>)" }
+func (evidenceGroup) GoString() string { return "evidenceGroup(<anchor details omitted>)" }
+func (evidenceGroup) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "evidenceGroup(<anchor details omitted>)")
+}
+
+func (evidenceGroupResult) String() string { return "evidenceGroupResult(<evidence details omitted>)" }
+func (evidenceGroupResult) GoString() string {
+	return "evidenceGroupResult(<evidence details omitted>)"
+}
+func (evidenceGroupResult) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "evidenceGroupResult(<evidence details omitted>)")
+}
+
+func (comparisonTaskResult) String() string {
+	return "comparisonTaskResult(<comparison details omitted>)"
+}
+func (comparisonTaskResult) GoString() string {
+	return "comparisonTaskResult(<comparison details omitted>)"
+}
+func (comparisonTaskResult) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "comparisonTaskResult(<comparison details omitted>)")
+}
+
+func (AttemptResult) String() string   { return "AttemptResult(<attempt data omitted>)" }
+func (AttemptResult) GoString() string { return "AttemptResult(<attempt data omitted>)" }
+func (AttemptResult) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "AttemptResult(<attempt data omitted>)")
+}
+
 func (result *AttemptResult) Release() {
 	if result == nil || result.release == nil {
 		return
 	}
 	result.release.once.Do(func() {
-		result.mu.Lock()
-		defer result.mu.Unlock()
+		result.mutex().Lock()
+		defer result.mutex().Unlock()
+		result.recordGeneration++
 		for index := range result.records {
 			clear(result.records[index].review.Limitations)
 			clear(result.records[index].review.Anchor.Limitations)

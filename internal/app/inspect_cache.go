@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -61,17 +63,30 @@ type fileSnapshot struct {
 	resourceLimited  bool
 	fatal            bool
 	lease            ports.ReconciliationLease
-	mu               sync.Mutex
+	mu               *sync.Mutex
 	released         bool
+}
+
+var fileSnapshotMutexInit sync.Mutex
+
+func (snapshot *fileSnapshot) mutex() *sync.Mutex {
+	fileSnapshotMutexInit.Lock()
+	if snapshot.mu == nil {
+		snapshot.mu = &sync.Mutex{}
+	}
+	mutex := snapshot.mu
+	fileSnapshotMutexInit.Unlock()
+	return mutex
 }
 
 func (snapshot *fileSnapshot) Release() {
 	if snapshot == nil {
 		return
 	}
-	snapshot.mu.Lock()
+	mutex := snapshot.mutex()
+	mutex.Lock()
 	if snapshot.released {
-		snapshot.mu.Unlock()
+		mutex.Unlock()
 		return
 	}
 	clear(snapshot.content)
@@ -82,7 +97,7 @@ func (snapshot *fileSnapshot) Release() {
 	snapshot.released = true
 	lease := snapshot.lease
 	snapshot.lease = nil
-	snapshot.mu.Unlock()
+	mutex.Unlock()
 	if lease != nil {
 		lease.Release()
 	}
@@ -96,7 +111,7 @@ type fileFlight struct {
 }
 
 type inspectCache struct {
-	mu          sync.Mutex
+	mu          *sync.Mutex
 	released    bool
 	admission   ports.ReconciliationAdmission
 	comparisons map[comparisonKey]comparisonCacheEntry
@@ -104,11 +119,11 @@ type inspectCache struct {
 	inflight    map[fileKey]*fileFlight
 	patches     map[patchKey]patchCacheEntry
 	leases      []ports.ReconciliationLease
-	fileHits    atomic.Uint64
-	fileMisses  atomic.Uint64
-	fileWaits   atomic.Uint64
-	patchHits   atomic.Uint64
-	patchMisses atomic.Uint64
+	fileHits    *atomic.Uint64
+	fileMisses  *atomic.Uint64
+	fileWaits   *atomic.Uint64
+	patchHits   *atomic.Uint64
+	patchMisses *atomic.Uint64
 }
 
 type inspectCacheStats struct {
@@ -117,6 +132,42 @@ type inspectCacheStats struct {
 	FileWaits   uint64
 	PatchHits   uint64
 	PatchMisses uint64
+}
+
+func (comparisonCacheEntry) String() string   { return "comparisonCacheEntry(<details omitted>)" }
+func (comparisonCacheEntry) GoString() string { return "comparisonCacheEntry(<details omitted>)" }
+func (comparisonCacheEntry) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "comparisonCacheEntry(<details omitted>)")
+}
+
+func (comparisonSelection) String() string   { return "comparisonSelection(<patch omitted>)" }
+func (comparisonSelection) GoString() string { return "comparisonSelection(<patch omitted>)" }
+func (comparisonSelection) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "comparisonSelection(<patch omitted>)")
+}
+
+func (patchCacheEntry) String() string   { return "patchCacheEntry(<verified facts omitted>)" }
+func (patchCacheEntry) GoString() string { return "patchCacheEntry(<verified facts omitted>)" }
+func (patchCacheEntry) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "patchCacheEntry(<verified facts omitted>)")
+}
+
+func (fileSnapshot) String() string   { return "fileSnapshot(<source bytes omitted>)" }
+func (fileSnapshot) GoString() string { return "fileSnapshot(<source bytes omitted>)" }
+func (fileSnapshot) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "fileSnapshot(<source bytes omitted>)")
+}
+
+func (fileFlight) String() string   { return "fileFlight(<snapshot omitted>)" }
+func (fileFlight) GoString() string { return "fileFlight(<snapshot omitted>)" }
+func (fileFlight) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "fileFlight(<snapshot omitted>)")
+}
+
+func (inspectCache) String() string   { return "inspectCache(<cached data omitted>)" }
+func (inspectCache) GoString() string { return "inspectCache(<cached data omitted>)" }
+func (inspectCache) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "inspectCache(<cached data omitted>)")
 }
 
 func (cache *inspectCache) stats() inspectCacheStats {
@@ -129,11 +180,17 @@ func (cache *inspectCache) stats() inspectCacheStats {
 
 func newInspectCache(admission ports.ReconciliationAdmission) *inspectCache {
 	return &inspectCache{
+		mu:          &sync.Mutex{},
 		admission:   admission,
 		comparisons: make(map[comparisonKey]comparisonCacheEntry),
 		files:       make(map[fileKey]*fileSnapshot),
 		inflight:    make(map[fileKey]*fileFlight),
 		patches:     make(map[patchKey]patchCacheEntry),
+		fileHits:    &atomic.Uint64{},
+		fileMisses:  &atomic.Uint64{},
+		fileWaits:   &atomic.Uint64{},
+		patchHits:   &atomic.Uint64{},
+		patchMisses: &atomic.Uint64{},
 	}
 }
 
@@ -428,25 +485,6 @@ func estimateComparisonEntryBytes(key comparisonKey, patchBytes int) (int64, boo
 		return 0, false
 	}
 	return base + keyBytes + int64(patchBytes), true
-}
-
-func estimateVerifiedPatchBytes(result domain.PatchResult) (int64, bool) {
-	removed, removedKnown := result.RemovedOldLineIntervals()
-	insertions, insertionsKnown := result.PureInsertionBoundaries()
-	if !result.HasVerifiedFacts() || !removedKnown || !insertionsKnown {
-		return 0, false
-	}
-	const base = int64(256)
-	const perRange = int64(32)
-	const perInsertion = int64(16)
-	if int64(len(removed)) > (math.MaxInt64-base)/perRange {
-		return 0, false
-	}
-	bytes := base + int64(len(removed))*perRange
-	if int64(len(insertions)) > (math.MaxInt64-bytes)/perInsertion {
-		return 0, false
-	}
-	return bytes + int64(len(insertions))*perInsertion, true
 }
 
 func estimatePatchReplayBytes(patchBytes int) (int64, bool) {

@@ -38,9 +38,11 @@ func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
 // leaves final head and visibility confirmation pending for C17.
 func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *AttemptResult {
 	result := &AttemptResult{
+		mu:     &sync.RWMutex{},
 		Status: AttemptFatal, Finalization: FinalizationPending,
 		release: &attemptReleaseState{},
 	}
+	defer result.finalizeFatal()
 	if inspector == nil {
 		result.addDiagnostic(InspectIssueInvalidResponse, 1)
 		return result
@@ -79,7 +81,6 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 		return result
 	}
 	if localContext.Err() != nil {
-		result.Status = AttemptPartial
 		result.addContextDiagnostic(localContext)
 		result.captureFinishedAt = dependencies.Clock.Now()
 		result.requestCountAtEnd = dependencies.Invocation.RequestCount()
@@ -91,7 +92,8 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 		result.addDiagnostic(InspectIssueFatalAcquisition, 1)
 		if kind, ok := ports.FailureKindOf(err); ok && (kind == ports.FailureUnsafeDestination ||
 			kind == ports.FailureUnsafeRedirect || kind == ports.FailureTransportSecurity ||
-			kind == ports.FailureAuthenticationRejected || kind == ports.FailurePrivateRepository) {
+			kind == ports.FailureAuthenticationRejected || kind == ports.FailurePrivateRepository ||
+			kind == ports.FailureUnknownVisibility) {
 			result.addDiagnostic(InspectIssueInvalidPublicIdentity, 1)
 		}
 		result.captureFinishedAt = dependencies.Clock.Now()
@@ -171,24 +173,30 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 		result.requestCountAtEnd = dependencies.Invocation.RequestCount()
 		return result
 	}
-	result.records = make([]AttemptRecord, len(records))
+	result.records = make([]attemptRecordData, len(records))
 	for index := range records {
 		result.records[index].review = records[index]
 	}
 
 	if providerContext.Err() != nil || localContext.Err() != nil {
-		result.addContextDiagnostic(providerContext)
-		if localContext.Err() != nil && providerContext.Err() == nil {
+		canceledContext := providerContext
+		if providerContext.Err() != nil {
+			result.addContextDiagnostic(providerContext)
+		} else {
+			canceledContext = localContext
 			result.addContextDiagnostic(localContext)
 		}
 		result.Status = AttemptPartial
+		for index := range result.records {
+			inspector.correlateUnavailableRecord(canceledContext, result, index, ComparisonSummary{})
+		}
 		result.captureFinishedAt = dependencies.Clock.Now()
 		result.requestCountAtEnd = dependencies.Invocation.RequestCount()
 		return result
 	}
 	inspector.acquireStructuralEvidence(providerContext, localContext, result)
-	if result.Status == AttemptFatal {
-		result.ClearStructuralEvidence()
+	if result.Status != AttemptFatal {
+		inspector.markIncompleteRecords(result)
 	}
 	result.captureFinishedAt = dependencies.Clock.Now()
 	result.requestCountAtEnd = dependencies.Invocation.RequestCount()
@@ -349,11 +357,31 @@ func outcomeFromReconciliation(outcome Outcome) AttemptOutcome {
 
 func hasMaterialDiagnostic(diagnostics []InspectDiagnostic) bool {
 	for _, diagnostic := range diagnostics {
-		if diagnostic.Code != InspectIssueTreeCacheUnavailable {
+		if diagnostic.Code != InspectIssueTreeCacheUnavailable && diagnostic.Code != InspectIssueComparisonTruncated {
 			return true
 		}
 	}
 	return false
+}
+
+func (inspector *Inspector) markIncompleteRecords(result *AttemptResult) {
+	if inspector == nil || result == nil || result.Status == AttemptFatal {
+		return
+	}
+	var incomplete int64
+	for index := range result.records {
+		record := &result.records[index]
+		if record.evidence.Classification() == domain.EvidenceUnknown ||
+			record.evidence.RangeCoverage() != domain.CoverageComplete {
+			if incomplete < math.MaxInt64 {
+				incomplete++
+			}
+		}
+	}
+	if incomplete > 0 {
+		result.addDiagnostic(InspectIssueEvidenceIncomplete, incomplete)
+		result.Status = AttemptPartial
+	}
 }
 
 func (result *AttemptResult) addDiagnostic(code InspectDiagnosticCode, count int64) {
@@ -444,12 +472,12 @@ func boundedWorkerCount(taskCount int) int {
 	return MaximumInspectFileWorkers
 }
 
-func runBounded(ctx context.Context, taskCount int, work func(int)) {
+func runBounded(ctx context.Context, taskCount int, work func(int)) []int {
 	workers := boundedWorkerCount(taskCount)
 	if workers == 0 {
-		return
+		return nil
 	}
-	queue := make(chan int, workers*2)
+	queue := make(chan int)
 	var wait sync.WaitGroup
 	wait.Add(workers)
 	for worker := 0; worker < workers; worker++ {
@@ -460,20 +488,43 @@ func runBounded(ctx context.Context, taskCount int, work func(int)) {
 			}
 		}()
 	}
-	for index := 0; index < taskCount; index++ {
+	next := 0
+	for ; next < taskCount; next++ {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		select {
-		case queue <- index:
-		case <-ctx.Done():
-			for remaining := index; remaining < taskCount; remaining++ {
-				queue <- remaining
-			}
+		case queue <- next:
+		case <-doneChannel(ctx):
 			close(queue)
 			wait.Wait()
-			return
+			return makeTaskIndexes(next, taskCount)
 		}
 	}
 	close(queue)
 	wait.Wait()
+	if next < taskCount {
+		return makeTaskIndexes(next, taskCount)
+	}
+	return nil
+}
+
+func doneChannel(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
+}
+
+func makeTaskIndexes(start, end int) []int {
+	if start >= end {
+		return nil
+	}
+	indexes := make([]int, end-start)
+	for index := range indexes {
+		indexes[index] = start + index
+	}
+	return indexes
 }
 
 type evidenceGroupKey struct {
@@ -492,6 +543,8 @@ type evidenceGroup struct {
 	selected      comparisonSelection
 	comparison    ComparisonSummary
 	destination   domain.Observation[domain.RepoPath]
+	lineEligible  bool
+	invalidRange  bool
 	limited       bool
 }
 
@@ -516,6 +569,7 @@ type evidenceGroupResult struct {
 	patchResult     domain.PatchResult
 	patchFailure    patch.VerificationFailure
 	evidences       []domain.Evidence
+	correlated      []bool
 	resourceLimited bool
 	fatal           bool
 	issue           InspectDiagnosticCode
@@ -525,6 +579,11 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 	if result == nil || result.cache == nil {
 		return
 	}
+	defer func() {
+		if result.Status == AttemptFatal {
+			result.finalizeFatal()
+		}
+	}()
 	if !result.growResultBytes(inspectEvidenceWorkingBytes(len(result.records))) {
 		result.addDiagnostic(InspectIssueResourceAdmission, int64(maxInt(len(result.records), 1)))
 		for index := range result.records {
@@ -543,7 +602,7 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 	groupedRecords := make([]bool, len(result.records))
 	for index := range result.records {
 		anchor := result.records[index].review.Anchor
-		if !anchor.StructuralEligible || !anchor.OriginalCommit.Known() || !anchor.OriginalCommit.Value.Valid() ||
+		if !anchor.IdentityTrusted || !anchor.ProvenanceConsistent || !anchor.OriginalCommit.Known() || !anchor.OriginalCommit.Value.Valid() ||
 			!anchor.Path.Known() || !anchor.Path.Value.Valid() {
 			continue
 		}
@@ -557,6 +616,9 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 		}
 		group.indices = append(group.indices, index)
 		group.anchors = append(group.anchors, anchor)
+		group.lineEligible = group.lineEligible || anchor.StructuralEligible
+		group.invalidRange = group.invalidRange || anchor.Range.State == domain.ObservationInvalid ||
+			anchor.Range.Known() && !anchor.Range.Value.Valid()
 		groupedRecords[index] = true
 	}
 	for index, grouped := range groupedRecords {
@@ -639,13 +701,16 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 	}
 	comparisonResults := make([]comparisonTaskResult, len(tasks))
 	comparisonProviderContext, cancelComparisons := context.WithCancel(providerContext)
-	runBounded(localContext, len(tasks), func(index int) {
+	unstartedComparisons := runBounded(localContext, len(tasks), func(index int) {
 		comparisonResults[index] = inspector.readComparison(comparisonProviderContext, localContext, repository, tasks[index])
 		if comparisonResults[index].fatal {
 			cancelComparisons()
 		}
 	})
 	cancelComparisons()
+	for _, index := range unstartedComparisons {
+		comparisonResults[index] = unavailableComparisonTask(tasks[index], deadlineIssue(localContext))
+	}
 	comparisons := make(map[comparisonKey]comparisonCacheEntry, len(groups)+len(tasks))
 	for taskIndex, task := range tasks {
 		response := comparisonResults[taskIndex]
@@ -706,7 +771,11 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 	for _, group := range groups {
 		if group.comparison.Relationship.Kind == domain.CommitRelationAncestor ||
 			group.comparison.Relationship.Kind == domain.CommitRelationIdentical {
-			needsFiles = append(needsFiles, group)
+			if groupNeedsExactContent(group) || selectedFileRequiresFileLevelEvidence(group.comparison.SelectedFile) {
+				needsFiles = append(needsFiles, group)
+			} else {
+				withoutFiles = append(withoutFiles, group)
+			}
 		} else {
 			withoutFiles = append(withoutFiles, group)
 			result.addDiagnostic(InspectIssueCollectionIncomplete, 1)
@@ -722,26 +791,33 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 		return
 	}
 	if providerContext.Err() != nil || localContext.Err() != nil {
-		result.addContextDiagnostic(providerContext)
-		if localContext.Err() != nil && providerContext.Err() == nil {
+		canceledContext := providerContext
+		if providerContext.Err() != nil {
+			result.addContextDiagnostic(providerContext)
+		} else {
+			canceledContext = localContext
 			result.addContextDiagnostic(localContext)
 		}
 		result.Status = AttemptPartial
-		inspector.correlateWithoutFileReads(providerContext, result, append(groups, withoutFiles...))
+		inspector.correlateWithoutFileReads(canceledContext, result, append(groups, withoutFiles...))
 		return
 	}
 	inspector.correlateWithoutFileReads(providerContext, result, withoutFiles)
 
 	groupResults := make([]evidenceGroupResult, len(groups))
 	fileProviderContext, cancelFileProviders := context.WithCancel(providerContext)
-	runBounded(localContext, len(groups), func(index int) {
+	contentRequired := requiredContentKeys(groups)
+	unstartedGroups := runBounded(localContext, len(groups), func(index int) {
 		groupResults[index] = inspector.readEvidenceGroup(result.cache, result.resultLease, fileProviderContext, localContext,
-			repository, groups[index])
+			repository, groups[index], contentRequired)
 		if groupResults[index].fatal {
 			cancelFileProviders()
 		}
 	})
 	cancelFileProviders()
+	for _, index := range unstartedGroups {
+		groupResults[index] = unavailableEvidenceGroup(groups[index], deadlineIssue(localContext))
+	}
 	for index := range groupResults {
 		inspector.applyEvidenceGroupResult(result, groupResults[index])
 	}
@@ -750,6 +826,11 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 func (inspector *Inspector) correlateWithoutFileReads(ctx context.Context, result *AttemptResult, groups []evidenceGroup) {
 	for _, group := range groups {
 		for anchorIndex, recordIndex := range group.indices {
+			if recordIndex < 0 || recordIndex >= len(result.records) || anchorIndex >= len(group.anchors) {
+				result.Status = AttemptFatal
+				result.addDiagnostic(InspectIssueInvalidResponse, 1)
+				continue
+			}
 			record := &result.records[recordIndex]
 			record.comparison = group.comparison
 			input := domain.CorrelationInput{
@@ -760,15 +841,19 @@ func (inspector *Inspector) correlateWithoutFileReads(ctx context.Context, resul
 				Patch:           record.patchResult,
 				Limitations:     group.anchors[anchorIndex].Limitations,
 			}
-			if ctx.Err() == nil {
-				if estimate, ok := estimateCorrelationRetention(input.Patch); ok && result.resultLease != nil &&
-					result.resultLease.Grow(estimate) == nil {
-					record.evidence = domain.Correlate(input)
-					record.patchVerification = record.evidence.PatchVerification()
-				} else {
-					record.resourceLimited = true
-					result.addDiagnostic(InspectIssueResourceAdmission, 1)
-				}
+			if ctx != nil && ctx.Err() != nil {
+				result.addContextDiagnostic(ctx)
+				input.Patch = domain.PatchResult{}
+				record.patchFailure = patchFailureForIssue(deadlineIssue(ctx))
+			}
+			if estimate, ok := estimateCorrelationRetention(input.Patch, group.selected); ok && result.resultLease != nil &&
+				result.resultLease.Grow(estimate) == nil {
+				record.evidence = domain.Correlate(input)
+				record.patchVerification = record.evidence.PatchVerification()
+			} else {
+				record.resourceLimited = true
+				record.patchFailure = patch.VerifyFailureResourceLimit
+				result.addDiagnostic(InspectIssueResourceAdmission, 1)
 			}
 		}
 	}
@@ -776,11 +861,15 @@ func (inspector *Inspector) correlateWithoutFileReads(ctx context.Context, resul
 
 func (inspector *Inspector) correlateUnavailableRecord(ctx context.Context, result *AttemptResult,
 	index int, comparison ComparisonSummary) {
-	if result == nil || index < 0 || index >= len(result.records) || ctx == nil || ctx.Err() != nil {
+	if result == nil || index < 0 || index >= len(result.records) {
 		return
 	}
 	anchor := result.records[index].review.Anchor
-	if estimate, ok := estimateCorrelationRetention(domain.PatchResult{}); ok && result.resultLease != nil &&
+	if ctx != nil && ctx.Err() != nil {
+		result.addContextDiagnostic(ctx)
+		result.records[index].patchFailure = patchFailureForIssue(deadlineIssue(ctx))
+	}
+	if estimate, ok := estimateCorrelationRetention(domain.PatchResult{}, comparisonSelection{}); ok && result.resultLease != nil &&
 		result.resultLease.Grow(estimate) == nil {
 		result.records[index].comparison = comparison
 		result.records[index].evidence = domain.Correlate(domain.CorrelationInput{
@@ -790,7 +879,21 @@ func (inspector *Inspector) correlateUnavailableRecord(ctx context.Context, resu
 		result.records[index].patchVerification = result.records[index].evidence.PatchVerification()
 	} else {
 		result.records[index].resourceLimited = true
+		result.records[index].patchFailure = patch.VerifyFailureResourceLimit
 		result.addDiagnostic(InspectIssueResourceAdmission, 1)
+	}
+}
+
+func patchFailureForIssue(issue InspectDiagnosticCode) patch.VerificationFailure {
+	switch issue {
+	case InspectIssueDeadline:
+		return patch.VerifyFailureDeadline
+	case InspectIssueCanceled:
+		return patch.VerifyFailureCanceled
+	case InspectIssueResourceAdmission:
+		return patch.VerifyFailureResourceLimit
+	default:
+		return patch.VerifyFailureBaselineUnavailable
 	}
 }
 
@@ -858,6 +961,49 @@ func hasRepeatedTreePaths(groups []evidenceGroup) bool {
 		}
 	}
 	return false
+}
+
+func selectedFileRequiresFileLevelEvidence(file domain.FileComparisonObservation) bool {
+	return file.Status.Known() && (file.Status.Value == domain.ComparisonFileChangeRenamed ||
+		file.Status.Value == domain.ComparisonFileChangeRemoved)
+}
+
+func requiredContentKeys(groups []evidenceGroup) map[fileKey]bool {
+	keys := make(map[fileKey]bool, len(groups)*2)
+	for _, group := range groups {
+		if !groupNeedsExactContent(group) || selectedFileRequiresFileLevelEvidence(group.comparison.SelectedFile) {
+			continue
+		}
+		keys[fileKey{repository: group.key.repository, commit: group.key.original, path: group.path.String()}] = true
+		keys[fileKey{repository: group.key.repository, commit: group.key.head, path: group.path.String()}] = true
+	}
+	return keys
+}
+
+func groupNeedsExactContent(group evidenceGroup) bool {
+	if group.lineEligible || group.invalidRange || group.key.original == group.key.head {
+		return true
+	}
+	switch group.comparison.SelectedFile.Status.State {
+	case domain.ObservationMissing, domain.ObservationUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func unavailableComparisonTask(task comparisonTask, issue InspectDiagnosticCode) comparisonTaskResult {
+	entry := comparisonCacheEntry{summary: plannedComparison(evidenceGroupKey{repository: task.key.repository,
+		original: task.key.original, head: task.key.head})}
+	entry.selected = make(map[string]comparisonSelection, len(task.paths))
+	for _, path := range task.paths {
+		entry.selected[path.String()] = comparisonSelection{file: missingComparisonFile(), patchState: patch.PatchUnavailable}
+	}
+	return comparisonTaskResult{entry: entry, issue: issue}
+}
+
+func unavailableEvidenceGroup(group evidenceGroup, issue InspectDiagnosticCode) evidenceGroupResult {
+	return evidenceGroupResult{group: group, issue: issue, contentEqual: domain.UnknownObservation[bool]()}
 }
 
 func (inspector *Inspector) readComparison(providerContext, localContext context.Context,
@@ -1297,7 +1443,7 @@ func comparisonStatusObservation(observation domain.Observation[ports.Comparison
 
 func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease ports.ReconciliationLease,
 	providerContext, localContext context.Context, repository ports.PublicRepositoryIdentity,
-	group evidenceGroup) evidenceGroupResult {
+	group evidenceGroup, contentRequired map[fileKey]bool) evidenceGroupResult {
 	result := evidenceGroupResult{group: group, contentEqual: domain.UnknownObservation[bool]()}
 	if providerContext == nil || localContext == nil {
 		result.issue = InspectIssueCanceled
@@ -1313,7 +1459,7 @@ func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease p
 	}
 	oldKey := fileKey{repository: group.key.repository, commit: group.key.original, path: group.path.String()}
 	headKey := fileKey{repository: group.key.repository, commit: group.key.head, path: group.path.String()}
-	old, releaseOld, oldOK := inspector.readFile(cache, providerContext, localContext, repository, oldKey)
+	old, releaseOld, oldOK := inspector.readFile(cache, providerContext, localContext, repository, oldKey, contentRequired[oldKey])
 	if releaseOld != nil {
 		defer releaseOld()
 	}
@@ -1337,7 +1483,7 @@ func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease p
 		}
 		return result
 	}
-	head, releaseHead, headOK := inspector.readFile(cache, providerContext, localContext, repository, headKey)
+	head, releaseHead, headOK := inspector.readFile(cache, providerContext, localContext, repository, headKey, contentRequired[headKey])
 	if releaseHead != nil {
 		defer releaseHead()
 	}
@@ -1363,7 +1509,8 @@ func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease p
 	if group.destination.Known() {
 		destinationKey := fileKey{repository: group.key.repository, commit: group.key.head,
 			path: group.destination.Value.String()}
-		destination, releaseDestination, destinationOK := inspector.readFile(cache, providerContext, localContext, repository, destinationKey)
+		destination, releaseDestination, destinationOK := inspector.readFile(cache, providerContext, localContext, repository, destinationKey,
+			contentRequired[destinationKey])
 		if releaseDestination != nil {
 			defer releaseDestination()
 		}
@@ -1406,32 +1553,41 @@ func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease p
 			result.issue = InspectIssueCanceled
 		}
 	}
-	if result.old.Observation.Identity == domain.EndpointIdentityRegularFile &&
-		result.head.Observation.Identity == domain.EndpointIdentityRegularFile &&
-		result.old.Observation.Blob.Known() && result.head.Observation.Blob.Known() &&
-		result.old.Observation.Commit.Known() && result.head.Observation.Commit.Known() &&
-		result.old.Observation.Path.Known() && result.head.Observation.Path.Known() &&
-		result.old.Observation.Commit.Value == group.key.original && result.head.Observation.Commit.Value == group.key.head &&
-		result.old.Observation.Path.Value == group.path && result.head.Observation.Path.Value == group.path {
-		result.contentEqual = domain.KnownObservation(result.old.Observation.Blob.Value == result.head.Observation.Blob.Value)
-	}
+	result.contentEqual = exactEndpointContentEquality(localContext, old, head, group.key.original,
+		group.key.head, group.path)
 
 	result.patchResult = domain.PatchResult{}
-	if !result.fatal && group.selected.file.Status.Known() && group.selected.file.Status.Value == domain.ComparisonFileChangeModified &&
-		group.key.original != group.key.head && old != nil && head != nil {
+	if !result.fatal && groupNeedsExactContent(group) &&
+		!selectedFileRequiresFileLevelEvidence(group.comparison.SelectedFile) && old != nil && head != nil {
 		var patchLimited bool
-		result.patchResult, result.patchFailure, patchLimited = inspector.verifyPatch(cache, resultLease, localContext, group, old, head)
+		result.patchResult, result.patchFailure, patchLimited = inspector.verifyPatch(cache, resultLease, localContext,
+			group, old, head, result.contentEqual.Known() && result.contentEqual.Value)
 		result.resourceLimited = result.resourceLimited || patchLimited
 	}
 	if result.resourceLimited && result.issue == "" {
 		result.issue = InspectIssueResourceAdmission
 	}
 	result.evidences = make([]domain.Evidence, len(group.anchors))
+	result.correlated = make([]bool, len(group.anchors))
 	for anchorIndex, anchor := range group.anchors {
-		estimate, ok := estimateCorrelationRetention(result.patchResult)
+		if localContext.Err() != nil || providerContext.Err() != nil {
+			result.issue = deadlineIssue(localContext)
+			if providerContext.Err() != nil {
+				result.issue = deadlineIssue(providerContext)
+			}
+			continue
+		}
+		estimate, ok := estimateCorrelationRetention(result.patchResult, group.selected)
 		if !ok || resultLease == nil || resultLease.Grow(estimate) != nil {
 			result.resourceLimited = true
 			result.issue = InspectIssueResourceAdmission
+			continue
+		}
+		if localContext.Err() != nil || providerContext.Err() != nil {
+			result.issue = deadlineIssue(localContext)
+			if providerContext.Err() != nil {
+				result.issue = deadlineIssue(providerContext)
+			}
 			continue
 		}
 		input := domain.CorrelationInput{
@@ -1447,23 +1603,65 @@ func (inspector *Inspector) readEvidenceGroup(cache *inspectCache, resultLease p
 			Limitations:      anchor.Limitations,
 		}
 		result.evidences[anchorIndex] = domain.Correlate(input)
+		result.correlated[anchorIndex] = true
 	}
 	return result
 }
 
-func estimateCorrelationRetention(patchResult domain.PatchResult) (int64, bool) {
+func exactEndpointContentEquality(ctx context.Context, old, head *fileSnapshot,
+	oldCommit, headCommit domain.SHA, path domain.RepoPath) domain.Observation[bool] {
+	if ctx == nil || ctx.Err() != nil || old == nil || head == nil || !old.contentAvailable || !head.contentAvailable {
+		return domain.UnknownObservation[bool]()
+	}
+	for _, endpoint := range []struct {
+		snapshot *fileSnapshot
+		commit   domain.SHA
+	}{{old, oldCommit}, {head, headCommit}} {
+		file := endpoint.snapshot.summary.Observation
+		if file.Identity != domain.EndpointIdentityRegularFile || file.Text != domain.EndpointTextSupported ||
+			!file.Commit.Known() || file.Commit.Value != endpoint.commit || !file.Path.Known() || file.Path.Value != path ||
+			!file.Blob.Known() || !file.Blob.Value.Valid() {
+			return domain.UnknownObservation[bool]()
+		}
+	}
+	if len(old.content) != len(head.content) {
+		return domain.KnownObservation(false)
+	}
+	const compareChunk = 32 * 1024
+	for start := 0; start < len(old.content); start += compareChunk {
+		if ctx.Err() != nil {
+			return domain.UnknownObservation[bool]()
+		}
+		end := start + compareChunk
+		if end > len(old.content) {
+			end = len(old.content)
+		}
+		for index := start; index < end; index++ {
+			if old.content[index] != head.content[index] {
+				return domain.KnownObservation(false)
+			}
+		}
+	}
+	return domain.KnownObservation(true)
+}
+
+func estimateCorrelationRetention(patchResult domain.PatchResult, selected comparisonSelection) (int64, bool) {
 	bytes := inspectEvidenceBaseBytes
-	removed, removedKnown := patchResult.RemovedOldLineIntervals()
-	insertions, insertionsKnown := patchResult.PureInsertionBoundaries()
-	if patchResult.HasVerifiedFacts() && removedKnown && insertionsKnown {
-		if int64(len(removed)) > (math.MaxInt64-bytes)/64 {
+	if patchResult.HasVerifiedFacts() && patchResult.Verification() == domain.PatchLineReconstructionVerified {
+		if !selected.additions.Known() || !selected.deletions.Known() || selected.additions.Value < 0 || selected.deletions.Value < 0 {
 			return 0, false
 		}
-		bytes += int64(len(removed)) * 64
-		if int64(len(insertions)) > (math.MaxInt64-bytes)/32 {
+		// A deletion can add at most one interval; an insertion can add at most
+		// one boundary. The factors cover temporary getter copies and retained
+		// Evidence slices without allocating to discover their exact lengths.
+		if selected.deletions.Value > (math.MaxInt64-bytes)/64 {
 			return 0, false
 		}
-		bytes += int64(len(insertions)) * 32
+		bytes += selected.deletions.Value * 64
+		if selected.additions.Value > (math.MaxInt64-bytes)/32 {
+			return 0, false
+		}
+		bytes += selected.additions.Value * 32
 	}
 	return bytes, true
 }
@@ -1476,7 +1674,7 @@ func deadlineIssue(ctx context.Context) InspectDiagnosticCode {
 }
 
 func (inspector *Inspector) readFile(cache *inspectCache, providerContext, localContext context.Context,
-	repository ports.PublicRepositoryIdentity, key fileKey) (*fileSnapshot, func(), bool) {
+	repository ports.PublicRepositoryIdentity, key fileKey, requireContent bool) (*fileSnapshot, func(), bool) {
 	if cache == nil || providerContext == nil || localContext == nil {
 		return nil, nil, false
 	}
@@ -1487,12 +1685,12 @@ func (inspector *Inspector) readFile(cache *inspectCache, providerContext, local
 		if providerContext.Err() != nil || localContext.Err() != nil {
 			return nil, false
 		}
-		return inspector.readFileSnapshot(providerContext, repository, key)
+		return inspector.readFileSnapshot(providerContext, repository, key, requireContent)
 	})
 }
 
 func (inspector *Inspector) readFileSnapshot(ctx context.Context, repository ports.PublicRepositoryIdentity,
-	key fileKey) (*fileSnapshot, bool) {
+	key fileKey, requireContent bool) (*fileSnapshot, bool) {
 	unknown := FileEvidenceSummary{
 		Observation: domain.ImmutableFileObservation{
 			Commit: domain.UnknownObservation[domain.SHA](), Path: domain.UnknownObservation[domain.RepoPath](),
@@ -1643,7 +1841,7 @@ func (inspector *Inspector) readFileSnapshot(ctx context.Context, repository por
 	decodedSize := version.DecodedSize()
 	if metadataValid && snapshot.summary.Observation.Identity == domain.EndpointIdentityRegularFile &&
 		snapshot.summary.Observation.Blob.Known() &&
-		contentState == ports.FileContentVerifiedSupportedText && decodedSize.Known() &&
+		contentState == ports.FileContentVerifiedSupportedText && requireContent && decodedSize.Known() &&
 		decodedSize.Value >= 0 && decodedSize.Value <= patch.MaxEndpointBytes {
 		if lease.Grow(decodedSize.Value) != nil {
 			snapshot.resourceLimited = true
@@ -1668,7 +1866,7 @@ func (inspector *Inspector) readFileSnapshot(ctx context.Context, repository por
 		(snapshot.summary.Failure == ports.BlobFailurePathAbsent || hasBlobFailure(limitations, ports.BlobFailurePathAbsent))
 	regularFileVerified := snapshot.summary.Observation.Identity == domain.EndpointIdentityRegularFile &&
 		snapshot.summary.Observation.Blob.Known() && (version.ContentState() == ports.FileContentVerifiedUnsupportedText ||
-		version.ContentState() == ports.FileContentVerifiedSupportedText && snapshot.contentAvailable)
+		version.ContentState() == ports.FileContentVerifiedSupportedText && (snapshot.contentAvailable || !requireContent))
 	cacheable := !snapshot.resourceLimited && (pathAbsenceVerified || acquisitionErr == nil && metadataValid &&
 		(version.IdentityState() == ports.FileIdentityUnsupportedObject || regularFileVerified) &&
 		version.IdentityState().Valid() && version.ContentState().Valid())
@@ -1790,7 +1988,7 @@ func mergeFailureDiagnostic(current InspectDiagnosticCode, kind ports.BlobFailur
 }
 
 func (inspector *Inspector) verifyPatch(cache *inspectCache, resultLease ports.ReconciliationLease,
-	ctx context.Context, group evidenceGroup, old, head *fileSnapshot) (domain.PatchResult, patch.VerificationFailure, bool) {
+	ctx context.Context, group evidenceGroup, old, head *fileSnapshot, endpointsEqual bool) (domain.PatchResult, patch.VerificationFailure, bool) {
 	key := patchKey{repository: group.key.repository, original: group.key.original, head: group.key.head,
 		path: group.path.String(), algorithmVersion: inspectPatchAlgorithmVersion}
 	if cached, ok := cache.patch(key); ok {
@@ -1806,6 +2004,10 @@ func (inspector *Inspector) verifyPatch(cache *inspectCache, resultLease ports.R
 	if !ok {
 		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
 	}
+	factBytes, ok := estimateVerifiedPatchBytes(group.selected, endpointsEqual)
+	if !ok {
+		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
+	}
 	workspaceLease, err := inspector.dependencies.Admission.Reserve(estimate)
 	if err != nil || workspaceLease == nil {
 		if workspaceLease != nil {
@@ -1814,6 +2016,19 @@ func (inspector *Inspector) verifyPatch(cache *inspectCache, resultLease ports.R
 		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
 	}
 	defer workspaceLease.Release()
+	factLease, err := inspector.dependencies.Admission.Reserve(factBytes)
+	if err != nil || factLease == nil {
+		if factLease != nil {
+			factLease.Release()
+		}
+		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
+	}
+	factLeaseOwned := true
+	defer func() {
+		if factLeaseOwned {
+			factLease.Release()
+		}
+	}()
 	input := patch.VerificationInput{
 		Old: endpointInput(old), Head: endpointInput(head),
 		Patch:     patch.NewPatchInput(group.selected.patchState, group.selected.patchBytes),
@@ -1823,38 +2038,46 @@ func (inspector *Inspector) verifyPatch(cache *inspectCache, resultLease ports.R
 	inspector.replayCalls.Add(1)
 	verified, diagnostic := patch.Verify(ctx, input)
 	if diagnostic != nil {
-		if verified.HasVerifiedFacts() {
-			if factBytes, ok := estimateVerifiedPatchBytes(verified); !ok || resultLease == nil || resultLease.Grow(factBytes) != nil {
-				return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
-			}
+		if verified.HasVerifiedFacts() && (resultLease == nil || resultLease.Grow(factBytes) != nil) {
+			return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
 		}
 		return verified, diagnostic.Kind(), false
 	}
 	if !verified.HasVerifiedFacts() {
 		return verified, patch.VerifyFailureInvalidResponse, false
 	}
-	factBytes, ok := estimateVerifiedPatchBytes(verified)
-	if !ok {
-		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
-	}
-	factLease, err := inspector.dependencies.Admission.Reserve(factBytes)
-	if err != nil || factLease == nil {
-		if factLease != nil {
-			factLease.Release()
-		}
-		if resultLease == nil || resultLease.Grow(factBytes) != nil {
-			return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
-		}
-		return verified, "", true
-	}
 	if !cache.putPatch(key, patchCacheEntry{result: verified, lease: factLease}) {
-		// The current result remains accounted by its cache lease if retained.
+		factLeaseOwned = false // putPatch releases a lease it cannot retain.
 		if resultLease == nil || resultLease.Grow(factBytes) != nil {
 			return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
 		}
 		return verified, "", true
 	}
+	factLeaseOwned = false
 	return verified, "", false
+}
+
+func estimateVerifiedPatchBytes(selected comparisonSelection, endpointsEqual bool) (int64, bool) {
+	const base = int64(256)
+	const perDeletion = int64(48)
+	const perAddition = int64(24)
+	bytes := base
+	if endpointsEqual {
+		return bytes, true
+	}
+	if selected.additions.Known() && selected.additions.Value >= 0 {
+		if selected.additions.Value > (math.MaxInt64-bytes)/perAddition {
+			return 0, false
+		}
+		bytes += selected.additions.Value * perAddition
+	}
+	if selected.deletions.Known() && selected.deletions.Value >= 0 {
+		if selected.deletions.Value > (math.MaxInt64-bytes)/perDeletion {
+			return 0, false
+		}
+		bytes += selected.deletions.Value * perDeletion
+	}
+	return bytes, true
 }
 
 func endpointInput(snapshot *fileSnapshot) patch.EndpointInput {
@@ -1898,6 +2121,11 @@ func (inspector *Inspector) applyEvidenceGroupResult(result *AttemptResult, grou
 			result.addDiagnostic(InspectIssueInvalidResponse, 1)
 			continue
 		}
+		if anchorIndex >= len(groupResult.group.anchors) {
+			result.Status = AttemptFatal
+			result.addDiagnostic(InspectIssueInvalidResponse, 1)
+			continue
+		}
 		record := &result.records[recordIndex]
 		record.comparison = groupResult.group.comparison
 		record.originalFile = groupResult.old
@@ -1906,12 +2134,21 @@ func (inspector *Inspector) applyEvidenceGroupResult(result *AttemptResult, grou
 		record.fileContentEqual = groupResult.contentEqual
 		record.patchResult = groupResult.patchResult
 		record.patchFailure = groupResult.patchFailure
-		if anchorIndex < len(groupResult.evidences) {
+		if anchorIndex < len(groupResult.evidences) && anchorIndex < len(groupResult.correlated) && groupResult.correlated[anchorIndex] {
 			record.evidence = groupResult.evidences[anchorIndex]
 			record.patchVerification = record.evidence.PatchVerification()
 		} else if !groupResult.fatal {
 			anchor := groupResult.group.anchors[anchorIndex]
-			if estimate, ok := estimateCorrelationRetention(domain.PatchResult{}); ok && result.resultLease != nil &&
+			patchFailure := groupResult.patchFailure
+			patchForCorrelation := groupResult.patchResult
+			if groupResult.issue == InspectIssueCanceled || groupResult.issue == InspectIssueDeadline || groupResult.resourceLimited {
+				patchFailure = patchFailureForIssue(groupResult.issue)
+				if groupResult.resourceLimited {
+					patchFailure = patch.VerifyFailureResourceLimit
+				}
+				patchForCorrelation = domain.PatchResult{}
+			}
+			if estimate, ok := estimateCorrelationRetention(patchForCorrelation, groupResult.group.selected); ok && result.resultLease != nil &&
 				result.resultLease.Grow(estimate) == nil {
 				record.evidence = domain.Correlate(domain.CorrelationInput{
 					Anchor: anchor, Relationship: groupResult.group.comparison.Relationship,
@@ -1919,11 +2156,13 @@ func (inspector *Inspector) applyEvidenceGroupResult(result *AttemptResult, grou
 					DestinationFile: groupResult.dest.Observation, FileContentEqual: groupResult.contentEqual,
 					ComparisonFile:  groupResult.group.comparison.SelectedFile,
 					ComparisonFiles: groupResult.group.comparison.FileListCoverage,
-					Limitations:     anchor.Limitations,
+					Patch:           patchForCorrelation, Limitations: anchor.Limitations,
 				})
 				record.patchVerification = record.evidence.PatchVerification()
+				record.patchFailure = patchFailure
 			} else {
 				record.resourceLimited = true
+				record.patchFailure = patch.VerifyFailureResourceLimit
 				result.addDiagnostic(InspectIssueResourceAdmission, 1)
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -451,10 +452,13 @@ func TestInspectOnePinnedAttemptLeavesFinalizationPending(t *testing.T) {
 	}
 	result := inspector.Inspect(context.Background(), target)
 	defer result.Release()
-	if result.Status != AttemptComplete || result.Finalization != FinalizationPending ||
+	if result.Status != AttemptComplete || result.Finalization != FinalizationPending || result.RecordCount() != 0 ||
 		result.PinnedHead() != identity.HeadSHA() || result.Identity() != identity || commentsCalls != 1 || threadsCalls != 1 {
 		t.Fatalf("status=%v finalization=%v head=%v comments=%d threads=%d", result.Status, result.Finalization,
 			result.PinnedHead(), commentsCalls, threadsCalls)
+	}
+	if hasInspectDiagnostic(result.Diagnostics(), InspectIssueEvidenceIncomplete) {
+		t.Fatalf("empty complete attempt reported evidence incompleteness: %#v", result.Diagnostics())
 	}
 }
 
@@ -621,7 +625,7 @@ func TestInspectPreservesVerifiedEmptyContentAvailability(t *testing.T) {
 	}
 	repository := mustPublicRepository(identity)
 	snapshot, cacheable := inspector.readFileSnapshot(context.Background(), repository,
-		fileKey{repository: canonicalRepositoryKey(identity.Target()), commit: commit, path: path.String()})
+		fileKey{repository: canonicalRepositoryKey(identity.Target()), commit: commit, path: path.String()}, true)
 	if !cacheable || snapshot == nil || !snapshot.contentAvailable || len(snapshot.content) != 0 || !copySawReservation.Load() {
 		t.Fatalf("empty verified content availability=%t size=%d cacheable=%t admitted-before-copy=%t",
 			snapshot != nil && snapshot.contentAvailable, len(snapshot.content), cacheable, copySawReservation.Load())
@@ -847,7 +851,7 @@ func TestInspectComparisonPairCapPreservesEveryLogicalRecord(t *testing.T) {
 	result := newDirectInspectAttempt(t, identity, recordCount, admission)
 	defer result.Release()
 	for index := range result.records {
-		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true,
+		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true, IdentityTrusted: true, ProvenanceConsistent: true,
 			OriginalCommit: domain.KnownObservation(originals[index]), Path: domain.KnownObservation(paths[index])}
 	}
 	providerContext, cancelProvider := context.WithDeadline(context.Background(), time.Now().Add(time.Minute))
@@ -912,7 +916,7 @@ func TestInspectFileGroupCapPreservesEveryLogicalRecord(t *testing.T) {
 	result := newDirectInspectAttempt(t, identity, recordCount, admission)
 	defer result.Release()
 	for index := range result.records {
-		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true,
+		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true, IdentityTrusted: true, ProvenanceConsistent: true,
 			OriginalCommit: domain.KnownObservation(original), Path: domain.KnownObservation(paths[index])}
 	}
 	providerContext, cancelProvider := context.WithDeadline(context.Background(), time.Now().Add(time.Minute))
@@ -975,7 +979,7 @@ func TestInspectFatalBlobCancelsSiblingWorker(t *testing.T) {
 	}
 	result := newDirectInspectAttempt(t, identity, len(paths), admission)
 	for index := range result.records {
-		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true,
+		result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true, IdentityTrusted: true, ProvenanceConsistent: true,
 			OriginalCommit: domain.KnownObservation(originals[index]), Path: domain.KnownObservation(paths[index])}
 	}
 	providerContext, cancelProvider := context.WithDeadline(context.Background(), time.Now().Add(time.Minute))
@@ -1005,10 +1009,15 @@ func TestInspectFatalBlobCancelsSiblingWorker(t *testing.T) {
 		t.Fatal("fatal acquisition did not cancel its sibling provider call")
 	}
 	<-workDone
-	if result.Status != AttemptFatal || blobCalls.Load() != 2 {
+	if result.Status != AttemptFatal || blobCalls.Load() != 2 || result.Identity().Valid() || result.Target().Valid() ||
+		result.PinnedHead().Valid() || result.RecordCount() != 0 || result.InvocationBudget() != nil ||
+		result.ReconciliationCounts().LogicalReviewRecords != 0 || result.ReconciliationIssues() != nil ||
+		!reflect.DeepEqual(result.CollectionSummary(), ReviewCollectionSummary{}) || !result.Retained() {
 		t.Fatalf("fatal status=%v blob calls=%d", result.Status, blobCalls.Load())
 	}
-	result.ClearStructuralEvidence()
+	if !hasInspectDiagnostic(result.Diagnostics(), InspectIssueFatalAcquisition) {
+		t.Fatalf("fatal diagnostic was discarded: %#v", result.Diagnostics())
+	}
 	result.Release()
 	if admission.Used() != 0 {
 		t.Fatalf("fatal cancellation cleanup left %d admitted bytes", admission.Used())
@@ -1096,9 +1105,9 @@ func inspectComparisonViewForPaths(identity ports.PRIdentity, original domain.SH
 func newDirectInspectAttempt(t testing.TB, identity ports.PRIdentity, count int,
 	admission *inspectAdmission) *AttemptResult {
 	t.Helper()
-	result := &AttemptResult{Status: AttemptComplete, Finalization: FinalizationPending,
+	result := &AttemptResult{mu: &sync.RWMutex{}, Status: AttemptComplete, Finalization: FinalizationPending,
 		identity: identity, cache: newInspectCache(admission), release: &attemptReleaseState{}}
-	result.records = make([]AttemptRecord, count)
+	result.records = make([]attemptRecordData, count)
 	bytes, ok := inspectRecordAllocationBytes(count)
 	if !ok || !result.reserveResultBytes(bytes) {
 		t.Fatal("could not reserve direct attempt records")
@@ -1180,7 +1189,8 @@ func TestInspectDoesNotStartOrdinaryWorkInsideFinalizationReserve(t *testing.T) 
 	}
 	result := inspector.Inspect(context.Background(), identity.Target())
 	defer result.Release()
-	if result.Status != AttemptPartial || calls.Load() != 0 || !hasInspectDiagnostic(result.Diagnostics(), InspectIssueDeadline) {
+	if result.Status != AttemptFatal || calls.Load() != 0 || !hasInspectDiagnostic(result.Diagnostics(), InspectIssueDeadline) ||
+		result.Identity().Valid() || result.RecordCount() != 0 {
 		t.Fatalf("short invocation status=%v provider calls=%d diagnostics=%#v", result.Status, calls.Load(), result.Diagnostics())
 	}
 }
@@ -1227,6 +1237,7 @@ func TestInspectStopsAfterFatalCollectionRejection(t *testing.T) {
 	identity := testIdentity(t, true)
 	rest, threads := completeViews(identity)
 	graphqlCalls, contentCalls := atomic.Int32{}, atomic.Int32{}
+	admission := &inspectAdmission{limit: 32 << 20}
 	dependencies := inspectTestDependencies(identity,
 		inspectCommentsSourceFunc(func(context.Context, ports.PRIdentity) (ports.ReviewCommentsView, error) {
 			return rest, ports.NewReviewCollectionError(ports.CollectionFailureAuthenticationRejected, "", true)
@@ -1242,14 +1253,18 @@ func TestInspectStopsAfterFatalCollectionRejection(t *testing.T) {
 		inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
 			contentCalls.Add(1)
 			return nil, nil
-		}), &inspectAdmission{limit: 32 << 20}, &inspectBudget{deadline: time.Now().Add(time.Minute)})
+		}), admission, &inspectBudget{deadline: time.Now().Add(time.Minute)})
 	inspector, err := NewInspector(dependencies)
 	if err != nil {
 		t.Fatal(err)
 	}
 	result := inspector.Inspect(context.Background(), identity.Target())
 	defer result.Release()
-	if result.Status != AttemptFatal || graphqlCalls.Load() != 0 || contentCalls.Load() != 0 || rest.Retained() {
+	if result.Status != AttemptFatal || graphqlCalls.Load() != 0 || contentCalls.Load() != 0 || rest.Retained() ||
+		result.Identity().Valid() || result.Target().Valid() || result.PinnedHead().Valid() || result.RecordCount() != 0 ||
+		result.InvocationBudget() != nil || result.ReconciliationCounts().LogicalReviewRecords != 0 ||
+		result.ReconciliationIssues() != nil || !reflect.DeepEqual(result.CollectionSummary(), ReviewCollectionSummary{}) ||
+		!hasInspectDiagnostic(result.Diagnostics(), InspectIssueFatalAcquisition) || !result.Retained() || admission.Used() != 0 {
 		t.Fatalf("fatal status=%v graphql calls=%d content calls=%d retained REST=%t",
 			result.Status, graphqlCalls.Load(), contentCalls.Load(), rest.Retained())
 	}

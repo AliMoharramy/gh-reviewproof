@@ -148,7 +148,7 @@ func BenchmarkInspectSynthetic50PairsTwoWorkers(benchmark *testing.B) {
 		}
 		result := newDirectInspectAttempt(benchmark, identity, count, admission)
 		for index := range result.records {
-			result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true,
+			result.records[index].review.Anchor = domain.ReconciledAnchor{StructuralEligible: true, IdentityTrusted: true, ProvenanceConsistent: true,
 				OriginalCommit: domain.KnownObservation(originals[index]), Path: domain.KnownObservation(paths[index])}
 		}
 		providerContext, cancelProvider := context.WithDeadline(context.Background(), time.Now().Add(time.Minute))
