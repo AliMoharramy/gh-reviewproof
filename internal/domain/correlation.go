@@ -268,19 +268,6 @@ func admitCorrelationPatch(
 		return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
 	}
 
-	if verification == PatchIdenticalBytesVerified {
-		if !fileChanged.Known() {
-			return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
-		}
-		if fileChanged.Value {
-			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
-		}
-		if reason, contradicted := endpointLineCountContradiction(input.OriginalFile, input.HeadFile); contradicted {
-			return rejectVerifiedPatch(reasons, reason)
-		}
-		return verification
-	}
-
 	if original.text == EndpointTextUnsupported || head.text == EndpointTextUnsupported {
 		return unavailableVerifiedPatch(reasons, ReasonBinaryOrUnsupportedEncoding)
 	}
@@ -298,6 +285,18 @@ func admitCorrelationPatch(
 			return rejectVerifiedPatch(reasons, reason)
 		}
 		return unavailableVerifiedPatch(reasons, reason)
+	}
+	if verification == PatchIdenticalBytesVerified {
+		if input.OriginalFile.LineCount.Value != input.HeadFile.LineCount.Value {
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+		if !fileChanged.Known() {
+			return unavailableVerifiedPatch(reasons, ReasonBaselineUnavailable)
+		}
+		if fileChanged.Value {
+			return rejectVerifiedPatch(reasons, ReasonIdentityConflict)
+		}
+		return verification
 	}
 	if !patchFactsFitOriginalFile(removed, insertions, input.OriginalFile.LineCount.Value) ||
 		!patchFactsAgreeWithLineCounts(removed, insertions,
@@ -351,24 +350,6 @@ func correlationPatchEndpointFailure(
 		return PatchFailed, ReasonIdentityConflict, true
 	}
 	return PatchUnknown, ReasonNone, false
-}
-
-func endpointLineCountContradiction(original, head ImmutableFileObservation) (Reason, bool) {
-	for _, lineCount := range []Observation[int64]{original.LineCount, head.LineCount} {
-		if lineCount.State == ObservationConflicted {
-			return ReasonIdentityConflict, true
-		}
-		if lineCount.State == ObservationInvalid || lineCount.State == ObservationErrorAffected ||
-			lineCount.State > ObservationConflicted || lineCount.Known() && lineCount.Value < 0 {
-			return ReasonInvalidResponse, true
-		}
-	}
-	if original.Text == EndpointTextSupported && head.Text == EndpointTextSupported &&
-		original.LineCount.Known() && head.LineCount.Known() &&
-		original.LineCount.Value != head.LineCount.Value {
-		return ReasonIdentityConflict, true
-	}
-	return ReasonNone, false
 }
 
 func requiredLineCountFailure(lineCount Observation[int64]) (Reason, bool) {
@@ -944,7 +925,7 @@ func patchFactsConsistentWithBlobIdentities(
 		return false
 	}
 	if equalBlobs {
-		return len(removed) == 0 && len(insertions) == 0
+		return false
 	}
 	return len(removed) != 0 || len(insertions) != 0
 }

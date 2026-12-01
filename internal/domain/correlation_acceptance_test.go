@@ -667,6 +667,181 @@ func TestCorrelateVerifiedPatchAdmissionMatrix(t *testing.T) {
 	}
 }
 
+func TestCorrelateIdenticalBytesRequiresEligibleTextAndLineCounts(t *testing.T) {
+	tests := []struct {
+		name       string
+		mutate     func(*CorrelationInput)
+		wantState  PatchVerification
+		wantReason Reason
+	}{
+		{
+			name: "unsupported old text",
+			mutate: func(input *CorrelationInput) {
+				input.OriginalFile.Text = EndpointTextUnsupported
+				input.OriginalFile.LineCount = UnknownObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBinaryOrUnsupportedEncoding,
+		},
+		{
+			name: "unsupported head text",
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.Text = EndpointTextUnsupported
+				input.HeadFile.LineCount = UnknownObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBinaryOrUnsupportedEncoding,
+		},
+		{
+			name: "both endpoints have unsupported text",
+			mutate: func(input *CorrelationInput) {
+				input.OriginalFile.Text = EndpointTextUnsupported
+				input.OriginalFile.LineCount = UnknownObservation[int64]()
+				input.HeadFile.Text = EndpointTextUnsupported
+				input.HeadFile.LineCount = UnknownObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBinaryOrUnsupportedEncoding,
+		},
+		{
+			name: "old text eligibility is unknown",
+			mutate: func(input *CorrelationInput) {
+				input.OriginalFile.Text = EndpointTextUnknown
+				input.OriginalFile.LineCount = UnknownObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBaselineUnavailable,
+		},
+		{
+			name: "head text eligibility is unknown",
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.Text = EndpointTextUnknown
+				input.HeadFile.LineCount = UnknownObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBaselineUnavailable,
+		},
+		{
+			name: "old line count is missing",
+			mutate: func(input *CorrelationInput) {
+				input.OriginalFile.LineCount = MissingObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBaselineUnavailable,
+		},
+		{
+			name: "head line count is missing",
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.LineCount = MissingObservation[int64]()
+			},
+			wantState: PatchUnavailable, wantReason: ReasonBaselineUnavailable,
+		},
+		{
+			name: "head line count is conflicted",
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.LineCount = ConflictedObservation[int64]()
+			},
+			wantState: PatchFailed, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name: "supported endpoint line counts differ",
+			mutate: func(input *CorrelationInput) {
+				input.HeadFile.LineCount = KnownObservation[int64](41)
+			},
+			wantState: PatchFailed, wantReason: ReasonIdentityConflict,
+		},
+		{
+			name: "old line count is negative",
+			mutate: func(input *CorrelationInput) {
+				input.OriginalFile.LineCount = KnownObservation[int64](-1)
+			},
+			wantState: PatchFailed, wantReason: ReasonInvalidResponse,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.FileContentEqual = KnownObservation(true)
+			input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+			test.mutate(&input)
+
+			got := Correlate(input)
+			if got.Classification() != EvidenceUnknown {
+				t.Fatalf("classification = %q, want unknown", got.Classification())
+			}
+			if got.PatchVerification() != test.wantState {
+				t.Fatalf("patch verification = %v, want %v", got.PatchVerification(), test.wantState)
+			}
+			if changed, known := got.FileChanged().ValueIfKnown(); !known || changed {
+				t.Fatalf("file_changed = (%t,%t), want (false,true) from equal blob identities", changed, known)
+			}
+			if got.RangeCoverage() != CoveragePartial {
+				t.Fatalf("range coverage = %v, want partial", got.RangeCoverage())
+			}
+			if !containsCorrelationReason(got.Reasons(), test.wantReason) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons(), test.wantReason)
+			}
+			assertUnknownRanges(t, got)
+		})
+	}
+}
+
+func TestCorrelateLineReconstructionRejectsEqualBlobs(t *testing.T) {
+	tests := []struct {
+		name          string
+		headLineCount int64
+	}{
+		{name: "different line counts", headLineCount: 41},
+		{name: "equal line counts", headLineCount: 40},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			input := correlationFixture(t)
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.HeadFile.LineCount = KnownObservation(test.headLineCount)
+			input.FileContentEqual = KnownObservation(true)
+			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, nil)
+
+			got := Correlate(input)
+			if got.Classification() != EvidenceUnknown || got.PatchVerification() != PatchFailed {
+				t.Fatalf("classification/patch = (%q,%v), want unknown/failed", got.Classification(), got.PatchVerification())
+			}
+			if changed, known := got.FileChanged().ValueIfKnown(); !known || changed {
+				t.Fatalf("file_changed = (%t,%t), want (false,true) from equal blob identities", changed, known)
+			}
+			if got.RangeCoverage() != CoveragePartial {
+				t.Fatalf("range coverage = %v, want partial", got.RangeCoverage())
+			}
+			if !containsCorrelationReason(got.Reasons(), ReasonIdentityConflict) {
+				t.Fatalf("reasons = %v, want %q", got.Reasons(), ReasonIdentityConflict)
+			}
+			assertUnknownRanges(t, got)
+		})
+	}
+}
+
+func TestCorrelateIdenticalBytesSurviveUnsupportedAnchor(t *testing.T) {
+	input := correlationFixture(t)
+	input.HeadFile.Blob = input.OriginalFile.Blob
+	input.FileContentEqual = KnownObservation(true)
+	input.Anchor.Side = KnownObservation(SideLeft)
+	input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+
+	got := Correlate(input)
+	if got.Classification() != EvidenceUnknown || got.PatchVerification() != PatchIdenticalBytesVerified {
+		t.Fatalf("classification/patch = (%q,%v), want unknown/identical-bytes-verified", got.Classification(), got.PatchVerification())
+	}
+	if changed, known := got.FileChanged().ValueIfKnown(); !known || changed {
+		t.Fatalf("file_changed = (%t,%t), want (false,true)", changed, known)
+	}
+	if got.RangeCoverage() != CoveragePartial {
+		t.Fatalf("range coverage = %v, want partial", got.RangeCoverage())
+	}
+	if !containsCorrelationReason(got.Reasons(), ReasonUnsupportedAnchorSide) {
+		t.Fatalf("reasons = %v, want %q", got.Reasons(), ReasonUnsupportedAnchorSide)
+	}
+	assertUnknownRanges(t, got)
+}
+
 func TestCorrelatePatchFactsMustAgreeWithEndpointLineCounts(t *testing.T) {
 	maximumInt := int(^uint(0) >> 1)
 	maximumLineCount := int64(maximumInt)

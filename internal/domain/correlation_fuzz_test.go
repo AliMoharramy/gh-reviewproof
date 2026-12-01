@@ -83,27 +83,69 @@ func FuzzCorrelateIntervalsAndBoundariesAgainstReference(f *testing.F) {
 }
 
 func FuzzCorrelateRejectsImpossibleLineCountFacts(f *testing.F) {
-	f.Add(uint8(0))
-	f.Add(uint8(17))
-	f.Add(uint8(255))
-	f.Fuzz(func(t *testing.T, rawHeadLineCount uint8) {
+	f.Add(uint8(0), uint8(0))
+	f.Add(uint8(0), uint8(17))
+	f.Add(uint8(0), uint8(255))
+	f.Add(uint8(1), uint8(0))
+	f.Add(uint8(1), uint8(40))
+	f.Add(uint8(1), uint8(41))
+	f.Add(uint8(2), uint8(0))
+	f.Add(uint8(2), uint8(38))
+	f.Add(uint8(2), uint8(255))
+	f.Add(uint8(3), uint8(0))
+	f.Add(uint8(3), uint8(1))
+	f.Fuzz(func(t *testing.T, verificationCase, rawHeadLineCount uint8) {
 		input := correlationFixture(t)
-		input.OriginalFile.LineCount = KnownObservation[int64](40)
-		input.HeadFile.LineCount = KnownObservation(int64(rawHeadLineCount % 35))
-		input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+		wantFileChanged := true
+		wantVerification := PatchFailed
+		wantReason := ReasonPatchMismatch
+		switch verificationCase % 4 {
+		case 0:
+			input.OriginalFile.LineCount = KnownObservation[int64](40)
+			input.HeadFile.LineCount = KnownObservation(int64(rawHeadLineCount % 35))
+			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, []LineRange{{Start: 23, End: 27}}, nil)
+		case 1:
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.FileContentEqual = KnownObservation(true)
+			input.HeadFile.LineCount = KnownObservation(int64(rawHeadLineCount % 42))
+			input.Patch = mustCorrelationPatch(t, PatchLineReconstructionVerified, nil, nil)
+			wantFileChanged = false
+			wantReason = ReasonIdentityConflict
+		case 2:
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.FileContentEqual = KnownObservation(true)
+			input.HeadFile.LineCount = KnownObservation(int64(rawHeadLineCount % 39))
+			input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+			wantFileChanged = false
+			wantReason = ReasonIdentityConflict
+		case 3:
+			input.HeadFile.Blob = input.OriginalFile.Blob
+			input.FileContentEqual = KnownObservation(true)
+			input.HeadFile.LineCount = UnknownObservation[int64]()
+			if rawHeadLineCount%2 == 0 {
+				input.OriginalFile.Text = EndpointTextUnsupported
+				input.OriginalFile.LineCount = UnknownObservation[int64]()
+			} else {
+				input.HeadFile.Text = EndpointTextUnsupported
+			}
+			input.Patch = mustCorrelationPatch(t, PatchIdenticalBytesVerified, nil, nil)
+			wantFileChanged = false
+			wantVerification = PatchUnavailable
+			wantReason = ReasonBinaryOrUnsupportedEncoding
+		}
 
 		got := Correlate(input)
 		if !reflect.DeepEqual(got, Correlate(input)) {
 			t.Fatal("same contradictory input produced different evidence")
 		}
-		if got.Classification() != EvidenceUnknown || got.PatchVerification() != PatchFailed {
-			t.Fatalf("classification/patch = (%q,%v), want unknown/failed", got.Classification(), got.PatchVerification())
+		if got.Classification() != EvidenceUnknown || got.PatchVerification() != wantVerification {
+			t.Fatalf("classification/patch = (%q,%v), want unknown/%v", got.Classification(), got.PatchVerification(), wantVerification)
 		}
-		if !got.FileChanged().Known() || !got.FileChanged().Value {
-			t.Fatalf("file_changed = %v, want independently known true", got.FileChanged())
+		if changed, known := got.FileChanged().ValueIfKnown(); !known || changed != wantFileChanged {
+			t.Fatalf("file_changed = (%t,%t), want (%t,true)", changed, known, wantFileChanged)
 		}
-		if !containsCorrelationReason(got.Reasons(), ReasonPatchMismatch) {
-			t.Fatalf("reasons = %v, want %q", got.Reasons(), ReasonPatchMismatch)
+		if !containsCorrelationReason(got.Reasons(), wantReason) {
+			t.Fatalf("reasons = %v, want %q", got.Reasons(), wantReason)
 		}
 		assertUnknownRanges(t, got)
 		assertSemanticSafety(t, got)
