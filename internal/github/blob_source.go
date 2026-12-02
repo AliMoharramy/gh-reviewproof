@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 
@@ -24,17 +25,29 @@ const (
 
 // BlobAdapter acquires one immutable Git file version through C06's fixed
 // commit, tree, and contents routes. It cannot select a host or endpoint.
-type BlobAdapter struct{ client *Client }
+type BlobAdapter struct {
+	client *Client
+	cache  *immutableObjectCache
+}
 
 func NewBlobAdapter(client *Client) (*BlobAdapter, error) {
 	if client == nil || client.budget == nil {
 		return nil, ports.NewBlobError(ports.BlobFailureSource)
 	}
-	return &BlobAdapter{client: client}, nil
+	cache, open := client.budget.cacheForInvocation()
+	if !open {
+		return nil, ports.NewBlobError(ports.BlobFailureResourceLimit)
+	}
+	return &BlobAdapter{client: client, cache: cache}, nil
 }
 
 var _ ports.BlobSource = (*BlobAdapter)(nil)
+var _ ports.ImmutableTreeCacheCapability = (*BlobAdapter)(nil)
 var _ ports.FileVersion = (*githubFileVersion)(nil)
+
+func (adapter *BlobAdapter) SupportsImmutableTreeCache() bool {
+	return adapter != nil && adapter.cache != nil && adapter.cache.supports()
+}
 
 // ReadFile verifies the commit identity, walks each path segment through
 // non-recursive trees, and only fetches content for a regular blob entry.
@@ -78,14 +91,7 @@ func (adapter *BlobAdapter) ReadFile(
 	}
 
 	view.provenance.CommitSource = ports.BlobEndpointGitCommit
-	commitResponse, err := adapter.client.GetCommit(ctx, repository.Target(), commit)
-	if err != nil {
-		return failBlobView(view, blobTransportFailure(err))
-	}
-	commitResult, failure := decodeBlobResponse(ctx, view, commitResponse, OperationCommit,
-		func(ctx context.Context, data []byte) (decodedCommitObject, ports.BlobFailureKind) {
-			return decodeCommitObject(ctx, data, commit)
-		})
+	commitResult, failure := adapter.readCommit(ctx, view, repository, commit)
 	view.returnedCommitSHA = commitResult.returnedSHA
 	view.rootTreeSHA = commitResult.rootTreeSHA
 	if failure != "" {
@@ -104,14 +110,7 @@ func (adapter *BlobAdapter) ReadFile(
 		visited[currentTreeSHA] = struct{}{}
 
 		view.provenance.TreeSource = ports.BlobEndpointGitTree
-		response, err := adapter.client.GetTree(ctx, repository.Target(), currentTreeSHA)
-		if err != nil {
-			return failBlobView(view, blobTransportFailure(err))
-		}
-		decodedTree, failure := decodeBlobResponse(ctx, view, response, OperationTree,
-			func(ctx context.Context, data []byte) (decodedTreeObject, ports.BlobFailureKind) {
-				return decodeTreeObjectWithLease(ctx, data, currentTreeSHA, segment, view.lease)
-			})
+		decodedTree, failure := adapter.readTree(ctx, view, repository, currentTreeSHA, segment)
 		view.traversals = append(view.traversals, decodedTree.observation)
 		if index == len(segments)-1 {
 			view.terminalEntry = decodedTree.observation.Entry
@@ -170,6 +169,262 @@ func (adapter *BlobAdapter) ReadFile(
 	return failBlobView(view, ports.BlobFailureSource)
 }
 
+func (adapter *BlobAdapter) readCommit(
+	ctx context.Context,
+	view *githubFileVersion,
+	repository ports.PublicRepositoryIdentity,
+	commit domain.SHA,
+) (decodedCommitObject, ports.BlobFailureKind) {
+	if adapter.cache == nil {
+		return adapter.fetchCommit(ctx, view, repository, commit)
+	}
+	repositoryKey, repositoryOK := immutableRepository(repository)
+	commitKey, commitOK := immutableSHA(commit)
+	if !repositoryOK || !commitOK {
+		return adapter.fetchCommit(ctx, view, repository, commit)
+	}
+	key := immutableCommitKey{repository: repositoryKey, commit: commitKey}
+	lookup := adapter.cache.acquireCommit(ctx, key)
+	if lookup.failure != "" {
+		return decodedCommitObject{}, lookup.failure
+	}
+	if lookup.hit {
+		rootCopy, err := domain.ParseSHA(strings.Clone(lookup.rootTreeSHA.String()))
+		if err != nil {
+			return decodedCommitObject{}, ports.BlobFailureTreeIdentityInvalid
+		}
+		return decodedCommitObject{
+			returnedSHA: domain.KnownObservation(commit),
+			rootTreeSHA: domain.KnownObservation(rootCopy),
+		}, ""
+	}
+	if lookup.bypass || lookup.flight == nil {
+		return adapter.fetchCommit(ctx, view, repository, commit)
+	}
+	result, failure := adapter.fetchCommit(lookup.producerContext, view, repository, commit)
+	if failure == "" {
+		failure = adapter.cache.contextFailure(lookup.producerContext)
+	}
+	root := domain.SHA{}
+	if failure == "" && result.rootTreeSHA.Known() {
+		root = result.rootTreeSHA.Value
+	}
+	adapter.cache.completeCommit(lookup.flight, root, failure)
+	return result, failure
+}
+
+func (adapter *BlobAdapter) fetchCommit(
+	ctx context.Context,
+	view *githubFileVersion,
+	repository ports.PublicRepositoryIdentity,
+	commit domain.SHA,
+) (decodedCommitObject, ports.BlobFailureKind) {
+	response, err := adapter.client.GetCommit(ctx, repository.Target(), commit)
+	if err != nil {
+		return decodedCommitObject{}, blobTransportFailure(err)
+	}
+	return decodeBlobResponse(ctx, view, response, OperationCommit,
+		func(ctx context.Context, data []byte) (decodedCommitObject, ports.BlobFailureKind) {
+			return decodeCommitObject(ctx, data, commit)
+		})
+}
+
+func (adapter *BlobAdapter) readTree(
+	ctx context.Context,
+	view *githubFileVersion,
+	repository ports.PublicRepositoryIdentity,
+	treeSHA domain.SHA,
+	segment string,
+) (decodedTreeObject, ports.BlobFailureKind) {
+	if adapter.cache == nil {
+		return adapter.fetchTreeUncached(ctx, view, repository, treeSHA, segment)
+	}
+	repositoryKey, repositoryOK := immutableRepository(repository)
+	shaKey, shaOK := immutableSHA(treeSHA)
+	if !repositoryOK || !shaOK {
+		return adapter.fetchTreeUncached(ctx, view, repository, treeSHA, segment)
+	}
+	key := immutableTreeKey{repository: repositoryKey, tree: shaKey}
+	lookup := adapter.cache.acquireTree(ctx, key, treeSHA, segment)
+	if lookup.failure != "" {
+		return decodedTreeObject{}, lookup.failure
+	}
+	if lookup.sharedTree != nil {
+		if lookup.flight == nil || lookup.flight.treeReadPermit == nil {
+			return decodedTreeObject{}, ports.BlobFailureResourceLimit
+		}
+		defer adapter.cache.finishTreeWait(lookup.flight)
+		select {
+		case lookup.flight.treeReadPermit <- struct{}{}:
+			defer func() { <-lookup.flight.treeReadPermit }()
+		case <-ctx.Done():
+			return decodedTreeObject{}, blobContextFailure(ctx.Err())
+		}
+		return decodeBlobPayload(ctx, view, lookup.sharedTree.Bytes(),
+			func(ctx context.Context, data []byte) (decodedTreeObject, ports.BlobFailureKind) {
+				return decodeTreeObjectWithLease(ctx, data, treeSHA, segment, view.lease)
+			})
+	}
+	if lookup.hit {
+		return lookup.decoded, ""
+	}
+	if lookup.bypass || lookup.flight == nil {
+		return adapter.fetchTreeUncached(ctx, view, repository, treeSHA, segment)
+	}
+	response, err := adapter.client.GetTree(lookup.producerContext, repository.Target(), treeSHA)
+	if err != nil {
+		failure := blobTransportFailure(err)
+		adapter.cache.completeTree(lookup.flight, nil, 0, nil, failure)
+		return decodedTreeObject{}, failure
+	}
+	decoded, consumed, failure := decodeTreeResponseIntoCache(lookup.producerContext, view, response,
+		treeSHA, segment, lookup.flight.entryLease)
+	if !consumed {
+		adapter.cache.dropTreeCandidate(lookup.flight)
+		decoded, failure = decodeBlobResponseRetainingPayload(lookup.producerContext, view, response, OperationTree,
+			func(ctx context.Context, data []byte) (decodedTreeObject, ports.BlobFailureKind) {
+				return decodeTreeObjectWithLease(ctx, data, treeSHA, segment, view.lease)
+			})
+		if failure == "" {
+			failure = adapter.cache.contextFailure(lookup.producerContext)
+		}
+		if failure != "" {
+			if response.Payload != nil {
+				response.Payload.Release()
+			}
+			adapter.cache.completeTree(lookup.flight, nil, 0, nil, failure)
+			return decoded, failure
+		}
+		if !adapter.cache.completeTree(lookup.flight, nil, 0, response.Payload, "") && response.Payload != nil {
+			response.Payload.Release()
+		}
+		return decoded, failure
+	}
+	if failure != "" {
+		decoded.index = nil
+		adapter.cache.completeTree(lookup.flight, nil, 0, nil, failure)
+		return decoded, failure
+	}
+	if failure = adapter.cache.contextFailure(lookup.producerContext); failure != "" {
+		decoded.index = nil
+		adapter.cache.completeTree(lookup.flight, nil, 0, nil, failure)
+		return decoded, failure
+	}
+	entryCount, known := decoded.observation.EntryCount.Value, decoded.observation.EntryCount.Known()
+	index := decoded.index
+	decoded.index = nil
+	if !known {
+		index = nil
+		adapter.cache.completeTree(lookup.flight, nil, 0, nil, ports.BlobFailureInvalidMetadata)
+		return decoded, ports.BlobFailureInvalidMetadata
+	}
+	adapter.cache.completeTree(lookup.flight, &index, entryCount, nil, "")
+	return decoded, ""
+}
+
+func (adapter *BlobAdapter) fetchTreeUncached(
+	ctx context.Context,
+	view *githubFileVersion,
+	repository ports.PublicRepositoryIdentity,
+	treeSHA domain.SHA,
+	segment string,
+) (decodedTreeObject, ports.BlobFailureKind) {
+	response, err := adapter.client.GetTree(ctx, repository.Target(), treeSHA)
+	if err != nil {
+		return decodedTreeObject{}, blobTransportFailure(err)
+	}
+	return decodeBlobResponse(ctx, view, response, OperationTree,
+		func(ctx context.Context, data []byte) (decodedTreeObject, ports.BlobFailureKind) {
+			return decodeTreeObjectWithLease(ctx, data, treeSHA, segment, view.lease)
+		})
+}
+
+// decodeTreeResponseIntoCache returns consumed=false without releasing the
+// response when the bounded cache retention reservation cannot be admitted.
+// The caller then runs the existing fully validated uncached decoder.
+func decodeTreeResponseIntoCache(
+	ctx context.Context,
+	view *githubFileVersion,
+	response Response,
+	treeSHA domain.SHA,
+	segment string,
+	cacheLease *PayloadLease,
+) (decodedTreeObject, bool, ports.BlobFailureKind) {
+	if response.Operation != OperationTree || response.StatusCode != 200 || response.Payload == nil || cacheLease == nil {
+		return decodedTreeObject{}, false, ""
+	}
+	data := response.Payload.Bytes()
+	if int64(len(data)) > maxResponsePayloadBytes {
+		return decodedTreeObject{}, false, ""
+	}
+	if kind := blobContextFailure(ctx.Err()); kind != "" {
+		response.Payload.Release()
+		return decodedTreeObject{}, true, kind
+	}
+	workspace, ok := blobParseWorkspace(int64(len(data)))
+	if !ok || view.lease.Grow(workspace) != nil {
+		return decodedTreeObject{}, false, ""
+	}
+	workspaceHeld := true
+	shrinkWorkspace := func() ports.BlobFailureKind {
+		if !workspaceHeld {
+			return ""
+		}
+		workspaceHeld = false
+		if view.lease.shrink(workspace) != nil {
+			return ports.BlobFailureResourceLimit
+		}
+		return ""
+	}
+	entryCount, countValid, countFailure := countTreeEntriesForCache(ctx, data)
+	if countFailure != "" {
+		if kind := blobContextFailure(ctx.Err()); kind != "" {
+			_ = shrinkWorkspace()
+			response.Payload.Release()
+			return decodedTreeObject{}, true, kind
+		}
+		if shrinkFailure := shrinkWorkspace(); shrinkFailure != "" {
+			return decodedTreeObject{}, false, ""
+		}
+		return decodedTreeObject{}, false, ""
+	}
+	if !countValid {
+		if shrinkFailure := shrinkWorkspace(); shrinkFailure != "" {
+			return decodedTreeObject{}, false, ""
+		}
+		return decodedTreeObject{}, false, ""
+	}
+	retainedBytes, ok := immutableTreeRetentionBytes(int64(len(data)), entryCount)
+	if !ok || cacheLease.Grow(retainedBytes) != nil {
+		if shrinkFailure := shrinkWorkspace(); shrinkFailure != "" {
+			return decodedTreeObject{}, false, ""
+		}
+		return decodedTreeObject{}, false, ""
+	}
+	defer response.Payload.Release()
+	// The admitted flight lease covers the decoded map; completeTree transfers
+	// that lease to the immutable tree entry before the flight is discarded.
+	decoded, failure := decodeTreeObjectForCache(ctx, data, treeSHA, segment, cacheLease)
+	if shrinkFailure := shrinkWorkspace(); shrinkFailure != "" {
+		return decoded, true, shrinkFailure
+	}
+	if failure == "" {
+		failure = blobContextFailure(ctx.Err())
+	}
+	return decoded, true, failure
+}
+
+func immutableTreeRetentionBytes(payloadBytes, entries int64) (int64, bool) {
+	if payloadBytes < 0 || entries < 0 || entries > math.MaxInt64/immutableTreeIndexEntryBytes {
+		return 0, false
+	}
+	indexBytes := entries * immutableTreeIndexEntryBytes
+	if payloadBytes > math.MaxInt64-indexBytes {
+		return 0, false
+	}
+	return payloadBytes + indexBytes, true
+}
+
 func decodeBlobResponse[T any](
 	ctx context.Context,
 	view *githubFileVersion,
@@ -177,14 +432,34 @@ func decodeBlobResponse[T any](
 	operation Operation,
 	decode func(context.Context, []byte) (T, ports.BlobFailureKind),
 ) (result T, failure ports.BlobFailureKind) {
-	var zero T
 	if response.Payload != nil {
 		defer response.Payload.Release()
 	}
+	return decodeBlobResponseRetainingPayload(ctx, view, response, operation, decode)
+}
+
+func decodeBlobResponseRetainingPayload[T any](
+	ctx context.Context,
+	view *githubFileVersion,
+	response Response,
+	operation Operation,
+	decode func(context.Context, []byte) (T, ports.BlobFailureKind),
+) (result T, failure ports.BlobFailureKind) {
+	var zero T
 	if response.Operation != operation || response.StatusCode != 200 || response.Payload == nil {
 		return zero, ports.BlobFailureInvalidMetadata
 	}
 	data := response.Payload.Bytes()
+	return decodeBlobPayload(ctx, view, data, decode)
+}
+
+func decodeBlobPayload[T any](
+	ctx context.Context,
+	view *githubFileVersion,
+	data []byte,
+	decode func(context.Context, []byte) (T, ports.BlobFailureKind),
+) (result T, failure ports.BlobFailureKind) {
+	var zero T
 	if int64(len(data)) > maxResponsePayloadBytes {
 		return zero, ports.BlobFailureResourceLimit
 	}

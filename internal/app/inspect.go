@@ -794,7 +794,7 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 		}
 	}
 	groups = needsFiles
-	if hasRepeatedTreePaths(groups) {
+	if hasRepeatedTreePaths(groups) && !supportsImmutableTreeCache(inspector.dependencies.Blobs) {
 		result.addDiagnostic(InspectIssueTreeCacheUnavailable, 1)
 	}
 	if result.Status == AttemptFatal {
@@ -973,6 +973,11 @@ func hasRepeatedTreePaths(groups []evidenceGroup) bool {
 		}
 	}
 	return false
+}
+
+func supportsImmutableTreeCache(source ports.BlobSource) bool {
+	capability, ok := source.(ports.ImmutableTreeCacheCapability)
+	return ok && capability.SupportsImmutableTreeCache()
 }
 
 func selectedFileRequiresFileLevelEvidence(file domain.FileComparisonObservation) bool {

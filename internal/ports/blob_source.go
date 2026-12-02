@@ -321,6 +321,14 @@ type BlobSource interface {
 	ReadFile(context.Context, PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (FileVersion, error)
 }
 
+// ImmutableTreeCacheCapability reports whether a BlobSource can reuse fully
+// validated immutable Git tree indexes within its owning invocation. It does
+// not claim that a particular lookup is cached or that memory admission will
+// always allow retention.
+type ImmutableTreeCacheCapability interface {
+	SupportsImmutableTreeCache() bool
+}
+
 // FileVersion owns bounded immutable evidence for one requested file version.
 // ContentCopy returns detached bytes, so callers cannot mutate verified bytes;
 // an empty copy with true is a verified empty file. Reads are safe alongside

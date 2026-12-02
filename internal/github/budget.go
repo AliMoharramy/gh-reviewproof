@@ -34,6 +34,7 @@ type RequestDiagnostic struct {
 type InvocationBudget struct {
 	mu                   sync.Mutex
 	deadline             time.Time
+	closed               bool
 	requests             int
 	inFlight             int
 	activeOperations     int
@@ -42,6 +43,7 @@ type InvocationBudget struct {
 	diagnostics          []RequestDiagnostic
 	retained             *PayloadBudget
 	commentAdmission     ports.ReviewCommentAdmission
+	immutableCache       *immutableObjectCache
 	now                  func() time.Time
 }
 
@@ -115,6 +117,52 @@ func (budget *InvocationBudget) ReviewCommentAdmission() ports.ReviewCommentAdmi
 	return budget.commentAdmission
 }
 
+// Release ends this invocation and releases its immutable object cache. The
+// composition owner must call it after joining acquisition workers and
+// releasing their FileVersion owners. It is safe to call more than once.
+// BeginNextAttempt deliberately leaves the cache open so validated immutable
+// objects remain reusable across C17's future restart seam.
+func (budget *InvocationBudget) Release() {
+	if budget == nil {
+		return
+	}
+	budget.mu.Lock()
+	budget.closed = true
+	cache := budget.immutableCache
+	budget.mu.Unlock()
+	if cache != nil {
+		cache.release()
+	}
+}
+
+func (budget *InvocationBudget) cacheForInvocation() (*immutableObjectCache, bool) {
+	if budget == nil {
+		return nil, false
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.closed {
+		return nil, false
+	}
+	if budget.immutableCache == nil {
+		cache, available := newImmutableObjectCache(budget)
+		if !available {
+			return nil, true
+		}
+		budget.immutableCache = cache
+	}
+	return budget.immutableCache, true
+}
+
+func (budget *InvocationBudget) isClosed() bool {
+	if budget == nil {
+		return true
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	return budget.closed
+}
+
 // RestartFits reports whether a new ordinary acquisition of the supplied
 // minimum size can fit while preserving both finalization reservations.
 func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequests int, estimatedDuration time.Duration) bool {
@@ -123,7 +171,7 @@ func (budget *InvocationBudget) RestartFits(ctx context.Context, ordinaryRequest
 	}
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
-	if budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
+	if budget.closed || budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
 		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
 		return false
 	}
@@ -152,7 +200,7 @@ func (budget *InvocationBudget) BeginNextAttempt(ctx context.Context, ordinaryRe
 	}
 	budget.mu.Lock()
 	defer budget.mu.Unlock()
-	if budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
+	if budget.closed || budget.restarted || budget.inFlight != 0 || budget.activeOperations != 0 || ordinaryRequests > ordinaryRequestLimit ||
 		budget.requests > requestCountLimit-finalRequestReserve-ordinaryRequests {
 		return transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
@@ -188,6 +236,10 @@ func (budget *InvocationBudget) beginOperation(ctx context.Context, operation Op
 		return logicalOperation{}, transportError(class, operation, 0, 0)
 	}
 	budget.mu.Lock()
+	if budget.closed {
+		budget.mu.Unlock()
+		return logicalOperation{}, transportError(ErrorResourceLimit, operation, 0, 0)
+	}
 	if class := contextErrorClass(ctx.Err()); class != "" {
 		budget.mu.Unlock()
 		return logicalOperation{}, transportError(class, operation, 0, 0)
@@ -251,6 +303,10 @@ func (budget *InvocationBudget) admit(ctx context.Context, operation Operation, 
 
 	budget.mu.Lock()
 	now := budget.currentTime()
+	if budget.closed {
+		budget.mu.Unlock()
+		return requestAdmission{}, transportError(ErrorResourceLimit, operation, 0, 0)
+	}
 	sharedDeadline := earliestDeadline(budget.deadline, ctx)
 	if !sharedDeadline.After(now) {
 		budget.mu.Unlock()
@@ -390,6 +446,7 @@ func validOperation(operation Operation) bool {
 type PayloadBudget struct {
 	mu   sync.Mutex
 	used int64
+	peak int64
 }
 
 // NewPayloadBudget creates a standalone 32 MiB retained-payload counter.
@@ -405,6 +462,17 @@ func (budget *PayloadBudget) Used() int64 {
 	return budget.used
 }
 
+// PeakUsed returns the high-water mark of admitted retained-payload bytes for
+// bounded offline diagnostics. It is not a process heap or RSS measurement.
+func (budget *PayloadBudget) PeakUsed() int64 {
+	if budget == nil {
+		return 0
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	return budget.peak
+}
+
 // Reserve atomically accounts for size bytes before the caller allocates or
 // retains them. Each successful reservation has one idempotently releasable
 // owner.
@@ -418,6 +486,9 @@ func (budget *PayloadBudget) Reserve(size int64) (*PayloadLease, error) {
 		return nil, transportError(ErrorResourceLimit, OperationBudget, 0, 0)
 	}
 	budget.used += size
+	if budget.used > budget.peak {
+		budget.peak = budget.used
+	}
 	return &PayloadLease{state: &payloadLeaseState{budget: budget, size: size}}, nil
 }
 
@@ -458,6 +529,9 @@ func (lease *PayloadLease) Grow(size int64) error {
 	}
 	state.budget.used += size
 	state.size += size
+	if state.budget.used > state.budget.peak {
+		state.budget.peak = state.budget.used
+	}
 	return nil
 }
 

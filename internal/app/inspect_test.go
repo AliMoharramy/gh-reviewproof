@@ -94,6 +94,13 @@ func (source inspectBlobSourceFunc) ReadFile(ctx context.Context, repository por
 	return source(ctx, repository, commit, path)
 }
 
+type inspectCacheBlobSource struct {
+	inspectBlobSourceFunc
+	supported bool
+}
+
+func (source inspectCacheBlobSource) SupportsImmutableTreeCache() bool { return source.supported }
+
 type inspectComparisonView struct {
 	ports.ComparisonView
 	repository   ports.PublicRepositoryIdentity
@@ -723,6 +730,62 @@ func TestInspectReplaysVerifiedPatchAndReleasesAllOwnedViews(t *testing.T) {
 	result.Release()
 	if result.Retained() || admission.Used() != 0 {
 		t.Fatalf("release retained=%t admission used=%d", result.Retained(), admission.Used())
+	}
+}
+
+func TestInspectReportsTreeCacheUnavailableOnlyForUncachedProviders(t *testing.T) {
+	for _, supported := range []bool{false, true} {
+		name := "uncached provider"
+		if supported {
+			name = "immutable tree cache provider"
+		}
+		t.Run(name, func(t *testing.T) {
+			identity := testIdentity(t, true)
+			rest, threads := completeViews(identity)
+			original, _ := domain.ParseSHA("1111111111111111111111111111111111111111")
+			firstPath, _ := domain.NewRepoPath("src/one.go")
+			secondPath, _ := domain.NewRepoPath("src/two.go")
+			paths := []domain.RepoPath{firstPath, secondPath}
+			for index, path := range paths {
+				comment := restRoot(strconv.Itoa(index+1), "opaque:tree-cache:"+strconv.Itoa(index), "review-author", index+1)
+				comment.Anchor.Fields.OriginalCommit = domain.KnownObservation(original)
+				comment.Anchor.Fields.Path = domain.KnownObservation(path)
+				comment.Anchor.Fields.OriginalLine = domain.KnownObservation[int64](1)
+				comment.Anchor.Fields.Range = domain.KnownObservation(domain.LineRange{Start: 1, End: 1})
+				rest.items = append(rest.items, comment)
+			}
+			var blobCalls atomic.Int32
+			blob := inspectCacheBlobSource{supported: supported, inspectBlobSourceFunc: func(context.Context,
+				ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+				blobCalls.Add(1)
+				return nil, ports.NewBlobError(ports.BlobFailureResourceLimit)
+			}}
+			budget := &inspectBudget{deadline: time.Now().Add(time.Minute)}
+			dependencies := inspectTestDependencies(identity,
+				inspectCommentsSourceFunc(func(context.Context, ports.PRIdentity) (ports.ReviewCommentsView, error) {
+					return rest, nil
+				}),
+				inspectThreadsSourceFunc(func(context.Context, ports.PRIdentity) (ports.ReviewThreadsView, error) {
+					return threads, nil
+				}),
+				inspectComparisonSourceFunc(func(_ context.Context, _ ports.PublicRepositoryIdentity,
+					gotOriginal, _ domain.SHA) (ports.ComparisonView, error) {
+					return inspectComparisonViewForPaths(identity, gotOriginal, paths), nil
+				}), blob, &inspectAdmission{limit: 32 << 20}, budget)
+			inspector, err := NewInspector(dependencies)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := inspector.Inspect(context.Background(), identity.Target())
+			defer result.Release()
+			if result.RecordCount() != 2 || blobCalls.Load() != 4 {
+				t.Fatalf("inspect did not evaluate repeated tree paths: records=%d blobCalls=%d", result.RecordCount(), blobCalls.Load())
+			}
+			if got := hasInspectDiagnostic(result.Diagnostics(), InspectIssueTreeCacheUnavailable); got == supported {
+				t.Fatalf("tree cache diagnostic present=%t for provider capability=%t; diagnostics=%#v",
+					got, supported, result.Diagnostics())
+			}
+		})
 	}
 }
 
