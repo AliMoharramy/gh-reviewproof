@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,24 @@ type sharedReviewTransport struct {
 	fatalGraphQL    bool
 	operations      []string
 }
+
+type cancelAfterReviewAdmission struct {
+	inner  ports.ReviewCommentAdmission
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (admission *cancelAfterReviewAdmission) Admit() ports.ReviewCommentAdmissionResult {
+	result := admission.inner.Admit()
+	if result == ports.ReviewCommentAdmissionAdmitted && admission.cancel != nil {
+		admission.once.Do(admission.cancel)
+	}
+	return result
+}
+
+func (admission *cancelAfterReviewAdmission) Admitted() uint64 { return admission.inner.Admitted() }
+
+func (admission *cancelAfterReviewAdmission) Remaining() uint64 { return admission.inner.Remaining() }
 
 func (transport *sharedReviewTransport) roundTrip(request *http.Request) (*http.Response, error) {
 	if request.Method == http.MethodGet {
@@ -190,6 +209,415 @@ func checkAdapterRelease(t *testing.T, rest ports.ReviewCommentsView, threads po
 		threads.Release()
 		if used := budget.RetainedPayloads().Used(); used != 0 {
 			t.Errorf("released adapter views left %d retained payload bytes", used)
+		}
+	})
+}
+
+func TestGraphQLAdmissionRefusalStopsOuterContinuationAndPreservesCurrentPage(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		invalidID   bool
+		wantInvalid int64
+	}{
+		{name: "invalid thread identity", invalidID: true, wantInvalid: 1},
+		{name: "valid thread identity"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			quota := ports.NewReviewCommentAdmission()
+			for index := uint64(0); index < ports.MaximumReviewCommentObservations; index++ {
+				if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+					t.Fatalf("seed admission %d refused", index)
+				}
+			}
+			firstThread := testThreadNode("refusal-thread", testCommentsConnection(
+				[]string{testThreadComment("refused", "1", "null")}, false, "null"))
+			if test.invalidID {
+				firstThread = strings.Replace(firstThread, `"id":"refusal-thread"`, `"id":17`, 1)
+			}
+			secondThread := testThreadNode("valid-after-refusal", testCommentsConnection(nil, false, "null"))
+			firstPage := testOuterThreadPage([]string{firstThread, secondThread}, true, testJSONString("outer-next"),
+				"PR_node", testHeadSHA, "")
+			secondPage := testOuterThreadPage(nil, false, "null", "PR_node", testHeadSHA, "")
+			var cursors []string
+			budget := testBudget(t)
+			client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+				var envelope struct {
+					Query     string                     `json:"query"`
+					Variables map[string]json.RawMessage `json:"variables"`
+				}
+				if err := json.NewDecoder(request.Body).Decode(&envelope); err != nil {
+					t.Fatalf("decode GraphQL request: %v", err)
+				}
+				if envelope.Query != reviewThreadsQuery {
+					t.Fatalf("query=%q, want fixed outer thread query", envelope.Query)
+				}
+				var cursor string
+				if string(envelope.Variables["cursor"]) != "null" {
+					if err := json.Unmarshal(envelope.Variables["cursor"], &cursor); err != nil {
+						t.Fatalf("decode cursor: %v", err)
+					}
+				}
+				cursors = append(cursors, cursor)
+				switch cursor {
+				case "":
+					return successResponse(request, firstPage), nil
+				case "outer-next":
+					return successResponse(request, secondPage), nil
+				default:
+					t.Fatalf("unexpected outer cursor %q", cursor)
+					return nil, nil
+				}
+			})
+			source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collection, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+			if collection == nil {
+				t.Fatal("collection is nil")
+			}
+			counts := collection.Counts()
+			used := budget.RetainedPayloads().Used()
+			collection.Release()
+			if err == nil || collection.Coverage() != ThreadCollectionPartial || len(cursors) != 1 ||
+				counts.RawCommentElements != 1 || counts.AdmittedCommentElements != 0 || counts.NormalizedCommentElements != 0 ||
+				counts.OverflowWitnesses != 1 || counts.AdmissionRefusals != 1 || counts.RetainedThreads != 2 ||
+				counts.InvalidThreadObservations != test.wantInvalid || collection.ThreadCount() != 0 || used == 0 ||
+				budget.RetainedPayloads().Used() != 0 || budget.RequestCount() != 1 ||
+				quota.Admitted() != ports.MaximumReviewCommentObservations {
+				t.Fatalf("refusal did not stop pagination or preserve current-page threads: cursors=%v coverage=%v counts=%+v quota=%d used=%d remaining=%d err=%v",
+					cursors, collection.Coverage(), counts, quota.Admitted(), used, budget.RetainedPayloads().Used(), err)
+			}
+		})
+	}
+}
+
+func TestGraphQLExhaustionProbesAreBoundedForOuterAndNestedConnections(t *testing.T) {
+	newExhaustedQuota := func(t *testing.T) ports.ReviewCommentAdmission {
+		t.Helper()
+		quota := ports.NewReviewCommentAdmission()
+		for index := uint64(0); index < ports.MaximumReviewCommentObservations; index++ {
+			if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+				t.Fatalf("seed admission %d refused", index)
+			}
+		}
+		return quota
+	}
+
+	t.Run("empty nonterminal outer page stops after one probe", func(t *testing.T) {
+		quota := newExhaustedQuota(t)
+		var cursors []string
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			var envelope struct {
+				Variables map[string]json.RawMessage `json:"variables"`
+			}
+			if err := json.NewDecoder(request.Body).Decode(&envelope); err != nil {
+				t.Fatalf("decode GraphQL request: %v", err)
+			}
+			var cursor string
+			if string(envelope.Variables["cursor"]) != "null" {
+				if err := json.Unmarshal(envelope.Variables["cursor"], &cursor); err != nil {
+					t.Fatalf("decode cursor: %v", err)
+				}
+			}
+			cursors = append(cursors, cursor)
+			return successResponse(request, testOuterThreadPage(nil, true, testJSONString("outer-next"),
+				"PR_node", testHeadSHA, "")), nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		counts := collection.Counts()
+		outerCoverage := collection.OuterCoverage()
+		collection.Release()
+		if err == nil || collection.Coverage() != ThreadCollectionPartial || outerCoverage != ThreadEnumerationPartial ||
+			len(cursors) != 1 || counts.RawCommentElements != 0 || counts.OverflowWitnesses != 0 ||
+			counts.OuterPagesRequested != 1 || budget.RequestCount() != 1 || budget.RetainedPayloads().Used() != 0 {
+			t.Fatalf("outer exhaustion probe repeated or claimed completion: cursors=%v coverage=%v outer=%v counts=%+v requests=%d error=%v",
+				cursors, collection.Coverage(), outerCoverage, counts, budget.RequestCount(), err)
+		}
+	})
+
+	t.Run("empty nonterminal nested page stops after one probe", func(t *testing.T) {
+		quota := newExhaustedQuota(t)
+		outer := testOuterThreadPage([]string{testThreadNode("nested-probe-thread",
+			testCommentsConnection(nil, true, testJSONString("nested-first")))}, false, "null", "PR_node", testHeadSHA, "")
+		nested := testNestedThreadPage("nested-probe-thread", nil, true, testJSONString("nested-next"))
+		var operations []string
+		budget := testBudget(t)
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			var envelope struct {
+				Query     string                     `json:"query"`
+				Variables map[string]json.RawMessage `json:"variables"`
+			}
+			if err := json.NewDecoder(request.Body).Decode(&envelope); err != nil {
+				t.Fatalf("decode GraphQL request: %v", err)
+			}
+			switch envelope.Query {
+			case reviewThreadsQuery:
+				operations = append(operations, "outer")
+				return successResponse(request, outer), nil
+			case threadCommentsQuery:
+				operations = append(operations, "nested")
+				return successResponse(request, nested), nil
+			default:
+				t.Fatalf("unexpected query %q", envelope.Query)
+				return nil, nil
+			}
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		counts := collection.Counts()
+		nestedCoverage := collection.NestedCoverage(0)
+		outerCoverage := collection.OuterCoverage()
+		collection.Release()
+		if err == nil || collection.Coverage() != ThreadCollectionPartial || outerCoverage != ThreadEnumerationComplete ||
+			nestedCoverage != ThreadEnumerationPartial || strings.Join(operations, ",") != "outer,nested" ||
+			counts.NestedPagesRequested != 1 || counts.OverflowWitnesses != 0 || budget.RequestCount() != 2 ||
+			budget.RetainedPayloads().Used() != 0 {
+			t.Fatalf("nested exhaustion probe repeated or claimed completion: ops=%v coverage=%v outer=%v nested=%v counts=%+v requests=%d error=%v",
+				operations, collection.Coverage(), outerCoverage, nestedCoverage, counts, budget.RequestCount(), err)
+		}
+	})
+}
+
+func TestRESTZeroQuotaTerminalProbeDistinguishesEmptyAndNonemptySources(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		body           []byte
+		wantCoverage   ReviewCommentsCoverage
+		wantRaw        int64
+		wantAdmitted   int64
+		wantNormalized int64
+		wantWitnesses  int64
+		wantRefusals   int64
+	}{
+		{name: "empty terminal source", body: []byte(`[]`), wantCoverage: ReviewCommentsComplete},
+		{name: "nonempty source", body: []byte(`[{"id":1,"node_id":"refused","in_reply_to_id":null}]`),
+			wantCoverage: ReviewCommentsPartial, wantRaw: 1, wantWitnesses: 1, wantRefusals: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			quota := ports.NewReviewCommentAdmission()
+			for index := uint64(0); index < ports.MaximumReviewCommentObservations; index++ {
+				if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+					t.Fatalf("seed admission %d refused", index)
+				}
+			}
+			transport := &sharedReviewTransport{restBodies: map[int][]byte{1: test.body}}
+			source, budget := newAdmissionTestSource(t, transport)
+			view, err := source.CollectReviewCommentsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+			if view == nil {
+				t.Fatal("collection is nil")
+			}
+			counts := view.Counts()
+			operations := transport.operationsSnapshot()
+			records := view.ObservationCount()
+			view.Release()
+			if view.Coverage() != test.wantCoverage || len(operations) != 1 || budget.RequestCount() != 1 ||
+				counts.RawCommentElements != test.wantRaw || counts.AdmittedCommentElements != test.wantAdmitted ||
+				counts.NormalizedCommentElements != test.wantNormalized || counts.OverflowWitnesses != test.wantWitnesses ||
+				counts.AdmissionRefusals != test.wantRefusals || records != int(test.wantAdmitted) ||
+				budget.RetainedPayloads().Used() != 0 || (test.wantCoverage == ReviewCommentsPartial) != (err != nil) {
+				t.Fatalf("zero-quota result coverage=%v counts=%+v records=%d operations=%v requests=%d error=%v",
+					view.Coverage(), counts, records, operations, budget.RequestCount(), err)
+			}
+		})
+	}
+}
+
+func TestGraphQLRefusalWithLocalizedErrorsKeepsSingleWitnessAndPageEvidence(t *testing.T) {
+	quota := ports.NewReviewCommentAdmission()
+	for index := uint64(0); index < ports.MaximumReviewCommentObservations-1; index++ {
+		if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Fatalf("seed admission %d refused", index)
+		}
+	}
+	firstThread := testThreadNode("first-thread", testCommentsConnection([]string{
+		testThreadComment("admitted", "1", "null"),
+		testThreadComment("refused", "2", `{"id":"admitted"}`),
+		testThreadComment("later-refused", "3", `{"id":"admitted"}`),
+	}, false, "null"))
+	secondThread := testThreadNode("second-thread", testCommentsConnection([]string{
+		testThreadComment("not-normalized", "4", "null"),
+	}, false, "null"))
+	body := testOuterThreadPage([]string{firstThread, secondThread}, true, testJSONString("outer-next"),
+		"PR_node", testHeadSHA, "")
+	body = append(body[:len(body)-1], []byte(`,"errors":[{"message":"synthetic localized error","path":["repository","pullRequest","reviewThreads","nodes",0,"comments","nodes",0,"author","login"]}]}`)...)
+	requests := 0
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	counts := collection.Counts()
+	retainedThreads, retainedComments := collection.ThreadCount(), collection.CommentCount()
+	collection.Release()
+	if err == nil || collection.Coverage() != ThreadCollectionPartial || requests != 1 || budget.RequestCount() != 1 ||
+		counts.RawCommentElements != 2 || counts.AdmittedCommentElements != 1 || counts.NormalizedCommentElements != 1 ||
+		counts.OverflowWitnesses != 1 || counts.AdmissionRefusals != 1 || counts.RetainedThreads != 2 ||
+		counts.RetainedComments != 1 || retainedThreads != 2 || retainedComments != 1 || quota.Admitted() != ports.MaximumReviewCommentObservations ||
+		budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("localized refusal mishandled page or emitted repeated witness: coverage=%v requests=%d counts=%+v retained=%d/%d quota=%d remainingLease=%d err=%v",
+			collection.Coverage(), requests, counts, retainedThreads, retainedComments, quota.Admitted(), budget.RetainedPayloads().Used(), err)
+	}
+}
+
+func TestGraphQLRefusalWithMalformedOuterPageInfoStopsSource(t *testing.T) {
+	quota := ports.NewReviewCommentAdmission()
+	for index := uint64(0); index < ports.MaximumReviewCommentObservations; index++ {
+		if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Fatalf("seed admission %d refused", index)
+		}
+	}
+	thread := testThreadNode("metadata-refusal-thread", testCommentsConnection(
+		[]string{testThreadComment("refused", "1", "null")}, false, "null"))
+	body := testOuterThreadPage([]string{thread}, true, testJSONString("outer-next"),
+		"PR_node", testHeadSHA, "")
+	body = bytes.Replace(body, []byte(`"pageInfo":{"hasNextPage":true,"endCursor":"outer-next"}`),
+		[]byte(`"pageInfo":[]`), 1)
+	requests := 0
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		requests++
+		return successResponse(request, body), nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	counts := collection.Counts()
+	collection.Release()
+	if err == nil || collection.Coverage() != ThreadCollectionPartial || requests != 1 || budget.RequestCount() != 1 ||
+		counts.RawCommentElements != 1 || counts.AdmittedCommentElements != 0 || counts.NormalizedCommentElements != 0 ||
+		counts.OverflowWitnesses != 1 || counts.AdmissionRefusals != 1 || budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("malformed metadata after refusal did not remain bounded and partial: coverage=%v counts=%+v requests=%d remainingLease=%d err=%v",
+			collection.Coverage(), counts, requests, budget.RetainedPayloads().Used(), err)
+	}
+}
+
+func TestGraphQLNestedRefusalStopsOuterContinuationAndKeepsCurrentPageSibling(t *testing.T) {
+	quota := ports.NewReviewCommentAdmission()
+	for index := uint64(0); index < ports.MaximumReviewCommentObservations-1; index++ {
+		if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Fatalf("seed admission %d refused", index)
+		}
+	}
+	firstThread := testThreadNode("nested-refusal-thread", testCommentsConnection([]string{
+		testThreadComment("admitted-before-refusal", "1", "null"),
+	}, true, testJSONString("nested-first")))
+	secondThread := testThreadNode("page-sibling-thread", testCommentsConnection(nil, false, "null"))
+	outer := testOuterThreadPage([]string{firstThread, secondThread}, true, testJSONString("outer-next"),
+		"PR_node", testHeadSHA, "")
+	nested := testNestedThreadPage("nested-refusal-thread", []string{
+		testThreadComment("refused-in-nested-page", "2", `{"id":"admitted-before-refusal"}`),
+	}, false, "null")
+	transport := &sharedReviewTransport{outerBody: outer,
+		nestedBodies: map[string][]byte{"nested-refusal-thread": nested}}
+	source, budget := newAdmissionTestSource(t, transport)
+	view, err := source.CollectReviewThreadsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+	if view == nil {
+		t.Fatal("collection is nil")
+	}
+	counts := view.Counts()
+	operations := transport.operationsSnapshot()
+	nestedCoverage := view.NestedCoverage(0)
+	view.Release()
+	if err == nil || view.Coverage() != ThreadCollectionPartial || strings.Join(operations, ",") !=
+		"graphql:outer,graphql:nested:nested-refusal-thread" || budget.RequestCount() != 2 ||
+		counts.RawCommentElements != 2 || counts.AdmittedCommentElements != 1 || counts.NormalizedCommentElements != 1 ||
+		counts.OverflowWitnesses != 1 || counts.AdmissionRefusals != 1 || counts.RetainedThreads != 2 ||
+		counts.RetainedComments != 1 || nestedCoverage != ThreadEnumerationPartial || view.ThreadCount() != 0 ||
+		budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("nested refusal did not stop pagination or keep earlier evidence: operations=%v coverage=%v nested=%v counts=%+v requests=%d remainingLease=%d err=%v",
+			operations, view.Coverage(), nestedCoverage, counts, budget.RequestCount(), budget.RetainedPayloads().Used(), err)
+	}
+}
+
+func TestReviewCollectionCancellationAfterAdmissionKeepsCountsAndStopsRequests(t *testing.T) {
+	t.Run("REST", func(t *testing.T) {
+		budget := testBudget(t)
+		requests := 0
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			requests++
+			response := successResponse(request, []byte(`[{"id":1,"node_id":"rest-admitted","in_reply_to_id":null}]`))
+			response.Header.Set("Link", `<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=2&per_page=100>; rel="next"`)
+			return response, nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		admission := &cancelAfterReviewAdmission{inner: ports.NewReviewCommentAdmission(), cancel: cancel}
+		collection, err := source.CollectReviewCommentsWithAdmission(ctx, testPublicPRIdentity(t), admission)
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		counts := collection.Counts()
+		retained := collection.ObservationCount()
+		collection.Release()
+		if err == nil || collection.Coverage() != ReviewCommentsPartial || requests != 1 || budget.RequestCount() != 1 ||
+			counts.RawCommentElements != 1 || counts.AdmittedCommentElements != 1 || counts.NormalizedCommentElements != 0 ||
+			counts.OverflowWitnesses != 0 || retained != 0 || budget.RetainedPayloads().Used() != 0 {
+			t.Fatalf("REST cancellation lost admission counts or continued acquisition: coverage=%v counts=%+v retained=%d requests=%d error=%v",
+				collection.Coverage(), counts, retained, requests, err)
+		}
+	})
+
+	t.Run("GraphQL", func(t *testing.T) {
+		budget := testBudget(t)
+		requests := 0
+		body := testOuterThreadPage([]string{testThreadNode("cancel-thread", testCommentsConnection(
+			[]string{testThreadComment("graphql-admitted", "1", "null")}, false, "null"))}, true,
+			testJSONString("outer-next"), "PR_node", testHeadSHA, "")
+		client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+			requests++
+			return successResponse(request, body), nil
+		})
+		source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		admission := &cancelAfterReviewAdmission{inner: ports.NewReviewCommentAdmission(), cancel: cancel}
+		collection, err := source.CollectReviewThreadsWithAdmission(ctx, testPublicPRIdentity(t), admission)
+		if collection == nil {
+			t.Fatal("collection is nil")
+		}
+		counts := collection.Counts()
+		retained := collection.CommentCount()
+		collection.Release()
+		if err == nil || collection.Coverage() != ThreadCollectionPartial || requests != 1 || budget.RequestCount() != 1 ||
+			counts.RawCommentElements != 1 || counts.AdmittedCommentElements != 1 || counts.NormalizedCommentElements != 0 ||
+			counts.OverflowWitnesses != 0 || retained != 0 || budget.RetainedPayloads().Used() != 0 {
+			t.Fatalf("GraphQL cancellation lost admission counts or continued acquisition: coverage=%v counts=%+v retained=%d requests=%d error=%v",
+				collection.Coverage(), counts, retained, requests, err)
 		}
 	})
 }

@@ -454,6 +454,9 @@ func (source *IdentitySource) CollectReviewCommentsWithAdmission(ctx context.Con
 	indexes := reviewCommentIndexes{}
 	retention := reviewCommentRetention{}
 	page := 1
+	// Capacity exhaustion permits one following page probe. If that page is
+	// empty but nonterminal, coverage stays partial instead of chasing cursors.
+	exhaustionProbeUsed := false
 	visited := [requestCountLimit]int{}
 	visitedCount := 1
 	visited[0] = page
@@ -462,6 +465,9 @@ func (source *IdentitySource) CollectReviewCommentsWithAdmission(ctx context.Con
 			addReviewCommentWorkIssue(state, failure, page)
 			state.coverage = ReviewCommentsPartial
 			break
+		}
+		if admission.Remaining() == 0 {
+			exhaustionProbeUsed = true
 		}
 		response, err := source.client.GetReviewCommentsPage(ctx, identity.Target(), page)
 		if err != nil {
@@ -532,6 +538,14 @@ func (source *IdentitySource) CollectReviewCommentsWithAdmission(ctx context.Con
 			}
 			state.coverage = ReviewCommentsComplete
 			break
+		}
+		if admission.Remaining() == 0 {
+			if exhaustionProbeUsed {
+				state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)
+				state.coverage = ReviewCommentsPartial
+				break
+			}
+			exhaustionProbeUsed = true
 		}
 		if visitedCount >= len(visited) {
 			state.addIssue(ReviewCommentIssueResourceLimit, ReviewCommentCoverageGap, ErrorResourceLimit, page, 1)

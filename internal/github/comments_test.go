@@ -1777,6 +1777,84 @@ func TestCollectReviewCommentsProbesOnePageAfterExactCapAndStopsOnOverflowWitnes
 	}
 }
 
+func TestCollectReviewCommentsStopsAfterOneEmptyNonterminalExhaustionProbe(t *testing.T) {
+	quota := ports.NewReviewCommentAdmission()
+	for index := uint64(0); index < ports.MaximumReviewCommentObservations; index++ {
+		if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Fatalf("seed admission %d refused", index)
+		}
+	}
+	var requestedPages []string
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		page := request.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		requestedPages = append(requestedPages, page)
+		pageNumber, _ := strconv.Atoi(page)
+		response := successResponse(request, []byte(`[]`))
+		response.Header.Set("Link", fmt.Sprintf(
+			"<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=%d&per_page=100>; rel=\"next\"", pageNumber+1))
+		return response, nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewCommentsWithAdmission(context.Background(), testPublicPRIdentity(t), quota)
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	defer collection.Release()
+	counts := collection.Counts()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || len(requestedPages) != 1 ||
+		counts.RawCommentElements != 0 || counts.AdmittedCommentElements != 0 || counts.OverflowWitnesses != 0 ||
+		collection.ObservationCount() != 0 || budget.RequestCount() != 1 {
+		t.Fatalf("empty exhausted probe was repeated or misreported: pages=%v coverage=%v counts=%+v observations=%d requests=%d err=%v",
+			requestedPages, collection.Coverage(), counts, collection.ObservationCount(), budget.RequestCount(), err)
+	}
+}
+
+func TestCollectReviewCommentsStopsAfterEmptyNonterminalProbeFollowingExactLimit(t *testing.T) {
+	var requestedPages []string
+	budget := testBudget(t)
+	client := testClient(t, budget, func(request *http.Request) (*http.Response, error) {
+		page := request.URL.Query().Get("page")
+		if page == "" {
+			page = "1"
+		}
+		pageNumber, _ := strconv.Atoi(page)
+		requestedPages = append(requestedPages, page)
+		body := []byte(`[]`)
+		if pageNumber <= 20 {
+			body = commentPageBody((pageNumber-1)*100+1, 100)
+		}
+		response := successResponse(request, body)
+		response.Header.Set("Link", fmt.Sprintf(
+			"<https://api.github.com/repos/Owner/Repo_Name/pulls/42/comments?page=%d&per_page=100>; rel=\"next\"", pageNumber+1))
+		return response, nil
+	})
+	source, err := NewIdentitySourceWithClock(client, fixedCommentClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection, err := source.CollectReviewCommentsWithAdmission(context.Background(), testPublicPRIdentity(t), ports.NewReviewCommentAdmission())
+	if collection == nil {
+		t.Fatal("collection is nil")
+	}
+	counts := collection.Counts()
+	retained := collection.ObservationCount()
+	collection.Release()
+	if err == nil || collection.Coverage() != ReviewCommentsPartial || len(requestedPages) != 21 ||
+		requestedPages[20] != "21" || counts.RawCommentElements != 2000 || counts.AdmittedCommentElements != 2000 ||
+		counts.OverflowWitnesses != 0 || retained != 2000 || budget.RequestCount() != 21 ||
+		budget.RetainedPayloads().Used() != 0 {
+		t.Fatalf("exact-limit empty nonterminal probe was repeated or claimed completion: pages=%v coverage=%v counts=%+v retained=%d requests=%d error=%v",
+			requestedPages, collection.Coverage(), counts, retained, budget.RequestCount(), err)
+	}
+}
+
 func TestCollectReviewCommentsCountsOnlyExaminedObservationBeyondCap(t *testing.T) {
 	requested := 0
 	client := testClient(t, testBudget(t), func(request *http.Request) (*http.Response, error) {
