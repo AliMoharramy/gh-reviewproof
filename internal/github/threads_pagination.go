@@ -951,6 +951,9 @@ func decodeOuterThreadResponseWithAdmissions(response Response, pageNumber int, 
 			return commentAdmission.Admit() == ports.ReviewCommentAdmissionAdmitted
 		}, check)
 	if decodeErr != nil {
+		if envelope.errorsState == graphqlErrorsPresent && !applyOuterGraphQLErrors(&page, envelope) {
+			return page, envelope, decodeErr, true
+		}
 		return page, envelope, decodeErr, false
 	}
 	if envelope.errorCount > 0 && !applyOuterGraphQLErrors(&page, envelope) {
