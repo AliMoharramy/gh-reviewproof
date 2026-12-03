@@ -43,6 +43,7 @@ type InvocationBudget struct {
 	diagnostics          []RequestDiagnostic
 	retained             *PayloadBudget
 	commentAdmission     ports.ReviewCommentAdmission
+	threadAdmission      ports.ReviewThreadAdmission
 	immutableCache       *immutableObjectCache
 	now                  func() time.Time
 }
@@ -65,6 +66,7 @@ func NewInvocationBudget(deadline time.Time) (*InvocationBudget, error) {
 		diagnostics:          make([]RequestDiagnostic, 0, requestCountLimit),
 		retained:             NewPayloadBudget(),
 		commentAdmission:     ports.NewReviewCommentAdmission(),
+		threadAdmission:      ports.NewReviewThreadAdmission(),
 		now:                  time.Now,
 	}, nil
 }
@@ -115,6 +117,15 @@ func (budget *InvocationBudget) ReviewCommentAdmission() ports.ReviewCommentAdmi
 		return nil
 	}
 	return budget.commentAdmission
+}
+
+// ReviewThreadAdmission returns the separate invocation-wide monotonic quota
+// for raw GraphQL thread nodes. It survives retries and collection release.
+func (budget *InvocationBudget) ReviewThreadAdmission() ports.ReviewThreadAdmission {
+	if budget == nil {
+		return nil
+	}
+	return budget.threadAdmission
 }
 
 // Release ends this invocation and releases its immutable object cache. The

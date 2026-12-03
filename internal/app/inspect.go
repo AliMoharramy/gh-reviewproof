@@ -22,8 +22,9 @@ const (
 type Inspector struct {
 	dependencies     InspectDependencies
 	reviewComments   ports.ReviewCommentsAdmissionSource
-	reviewThreads    ports.ReviewThreadsAdmissionSource
+	reviewThreads    ports.ReviewThreadsInvocationAdmissionSource
 	commentAdmission ports.ReviewCommentAdmission
+	threadAdmission  ports.ReviewThreadAdmission
 	replayCalls      atomic.Uint64
 }
 
@@ -35,13 +36,15 @@ func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
 		return nil, ErrInspectDependencies
 	}
 	comments, commentsOK := dependencies.ReviewComments.(ports.ReviewCommentsAdmissionSource)
-	threads, threadsOK := dependencies.ReviewThreads.(ports.ReviewThreadsAdmissionSource)
+	threads, threadsOK := dependencies.ReviewThreads.(ports.ReviewThreadsInvocationAdmissionSource)
 	commentAdmission := dependencies.Invocation.ReviewCommentAdmission()
-	if !commentsOK || !threadsOK || comments == nil || threads == nil || commentAdmission == nil {
+	threadAdmission := dependencies.Invocation.ReviewThreadAdmission()
+	if !commentsOK || !threadsOK || comments == nil || threads == nil || commentAdmission == nil ||
+		threadAdmission == nil {
 		return nil, ErrInspectDependencies
 	}
 	return &Inspector{dependencies: dependencies, reviewComments: comments, reviewThreads: threads,
-		commentAdmission: commentAdmission}, nil
+		commentAdmission: commentAdmission, threadAdmission: threadAdmission}, nil
 }
 
 // Inspect performs one pinned, provider-neutral attempt. It deliberately
@@ -148,8 +151,8 @@ func (inspector *Inspector) inspect(ctx context.Context, target domain.Target, s
 	var threadsView ports.ReviewThreadsView
 	var threadsErr error
 	if !fatalCollectionResponse(restView, restErr) && providerContext.Err() == nil && localContext.Err() == nil {
-		threadsView, threadsErr = inspector.reviewThreads.ListReviewThreadsWithAdmission(providerContext, identity,
-			inspector.commentAdmission)
+		threadsView, threadsErr = inspector.reviewThreads.ListReviewThreadsWithAdmissions(providerContext, identity,
+			inspector.threadAdmission, inspector.commentAdmission)
 	} else if !fatalCollectionResponse(restView, restErr) {
 		failure := ports.CollectionFailureDeadline
 		if providerContext.Err() != nil && !errors.Is(providerContext.Err(), context.DeadlineExceeded) ||

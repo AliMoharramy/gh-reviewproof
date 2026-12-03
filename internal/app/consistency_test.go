@@ -1326,6 +1326,7 @@ func TestConsistencyCoordinatorReacquiresMutableStateAndReusesOnlyExactImmutable
 	views := make(map[string]*fakeCommentsView, 2)
 	threadViews := make(map[string]*fakeThreadsView, 2)
 	var admissions []ports.ReviewCommentAdmission
+	var threadAdmissions []ports.ReviewThreadAdmission
 	comments := inspectCommentsSourceFunc(func(_ context.Context, identity ports.PRIdentity) (ports.ReviewCommentsView, error) {
 		budget.addRequests(1)
 		admission := budget.ReviewCommentAdmission()
@@ -1342,9 +1343,14 @@ func TestConsistencyCoordinatorReacquiresMutableStateAndReusesOnlyExactImmutable
 		}
 		return views[key], nil
 	})
-	threads := inspectThreadsSourceFunc(func(_ context.Context, identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
+	threads := inspectInvocationThreadsSourceFunc(func(_ context.Context, identity ports.PRIdentity,
+		threadAdmission ports.ReviewThreadAdmission, admission ports.ReviewCommentAdmission,
+	) (ports.ReviewThreadsView, error) {
 		budget.addRequests(1)
-		admission := budget.ReviewCommentAdmission()
+		threadAdmissions = append(threadAdmissions, threadAdmission)
+		if threadAdmission.Admit() != ports.ReviewThreadAdmissionAdmitted {
+			return nil, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+		}
 		admissions = append(admissions, admission)
 		if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
 			return nil, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
@@ -1421,6 +1427,14 @@ func TestConsistencyCoordinatorReacquiresMutableStateAndReusesOnlyExactImmutable
 		admissions[0] != budget.ReviewCommentAdmission() || admissions[0].Admitted() != 4 {
 		t.Fatalf("comment quota was replaced or reset across restart: count=%d admissions=%d quota=%p want=%p",
 			admissions[0].Admitted(), len(admissions), admissions[0], budget.ReviewCommentAdmission())
+	}
+	if len(threadAdmissions) != 2 || threadAdmissions[0] == nil || threadAdmissions[1] == nil {
+		t.Fatalf("thread quota was missing across restart: admissions=%d values=%v", len(threadAdmissions), threadAdmissions)
+	}
+	if threadAdmissions[0] != threadAdmissions[1] || threadAdmissions[0] != budget.ReviewThreadAdmission() ||
+		threadAdmissions[0].Admitted() != 2 || !result.ReconciliationCounts().SharedThreadAdmissionTracked {
+		t.Fatalf("thread quota was replaced or reset across restart: values=%v admitted=%d",
+			threadAdmissions, threadAdmissions[0].Admitted())
 	}
 	if got := result.InvocationRequests(); got.Count != 2 || got.Attempts[0].FinalHeadRequests != 1 ||
 		got.Attempts[0].FinalVisibilityRequests != 1 || got.Attempts[1].FinalHeadRequests != 1 ||

@@ -28,12 +28,13 @@ type githubReviewThreadsView struct {
 }
 
 var (
-	_ ports.ReviewCommentsSource          = (*IdentitySource)(nil)
-	_ ports.ReviewThreadsSource           = (*IdentitySource)(nil)
-	_ ports.ReviewCommentsAdmissionSource = (*IdentitySource)(nil)
-	_ ports.ReviewThreadsAdmissionSource  = (*IdentitySource)(nil)
-	_ ports.ReviewCommentsView            = (*githubReviewCommentsView)(nil)
-	_ ports.ReviewThreadsView             = (*githubReviewThreadsView)(nil)
+	_ ports.ReviewCommentsSource                   = (*IdentitySource)(nil)
+	_ ports.ReviewThreadsSource                    = (*IdentitySource)(nil)
+	_ ports.ReviewCommentsAdmissionSource          = (*IdentitySource)(nil)
+	_ ports.ReviewThreadsAdmissionSource           = (*IdentitySource)(nil)
+	_ ports.ReviewThreadsInvocationAdmissionSource = (*IdentitySource)(nil)
+	_ ports.ReviewCommentsView                     = (*githubReviewCommentsView)(nil)
+	_ ports.ReviewThreadsView                      = (*githubReviewThreadsView)(nil)
 )
 
 // ListReviewComments adapts the accepted C08 collector without changing its
@@ -67,6 +68,17 @@ func (source *IdentitySource) ListReviewThreads(ctx context.Context, identity po
 func (source *IdentitySource) ListReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
 	admission ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
 	collection, err := source.CollectReviewThreadsWithAdmission(ctx, identity, admission)
+	view := newGitHubReviewThreadsView(identity, collection)
+	return view, neutralReviewThreadsError(err)
+}
+
+// ListReviewThreadsWithAdmissions is the required C16/C17 production path.
+// It passes the invocation-owned thread and comment quotas through to the
+// concrete decoder without replacing either with a local fallback.
+func (source *IdentitySource) ListReviewThreadsWithAdmissions(ctx context.Context, identity ports.PRIdentity,
+	threadAdmission ports.ReviewThreadAdmission, commentAdmission ports.ReviewCommentAdmission,
+) (ports.ReviewThreadsView, error) {
+	collection, err := source.CollectReviewThreadsWithAdmissions(ctx, identity, threadAdmission, commentAdmission)
 	view := newGitHubReviewThreadsView(identity, collection)
 	return view, neutralReviewThreadsError(err)
 }
@@ -316,30 +328,36 @@ func (view *githubReviewThreadsView) Counts() ports.ReviewThreadCounts {
 	}
 	counts := view.collection.Counts()
 	return ports.ReviewThreadCounts{
-		RawThreadObservations:       counts.RawThreadElements,
-		AdmissionTracked:            counts.AdmissionTracked,
-		RawCommentObservations:      counts.RawCommentElements,
-		AdmittedCommentObservations: counts.AdmittedCommentElements,
-		NormalizedObservations:      counts.NormalizedCommentElements,
-		OverflowWitnesses:           counts.OverflowWitnesses,
-		AdmissionRefusals:           counts.AdmissionRefusals,
-		RetainedThreadObservations:  counts.RetainedThreads,
-		RetainedCommentObservations: counts.RetainedComments,
-		ExactDuplicateThreads:       counts.ExactDuplicateThreads,
-		ExactDuplicateComments:      counts.ExactDuplicateComments,
-		ConflictedThreads:           counts.ConflictedThreads,
-		ConflictedComments:          counts.ConflictedComments,
-		InvalidThreadObservations:   counts.InvalidThreadObservations,
-		UnusableThreadObservations:  counts.UnusableThreadObservations,
-		PartialThreadIdentities:     counts.PartialThreadIdentities,
-		InvalidCommentObservations:  counts.InvalidCommentObservations,
-		UnusableCommentObservations: counts.UnusableCommentObservations,
-		PartialCommentIdentities:    counts.PartialCommentIdentities,
-		KnownRoots:                  counts.KnownRoots,
-		KnownReplies:                counts.KnownReplies,
-		UnknownRelationships:        counts.UnknownRelationships,
-		CompleteNestedConnections:   counts.CompleteNestedConnections,
-		IncompleteNestedConnections: counts.IncompleteNestedConnections,
+		RawThreadObservations:        counts.RawThreadElements,
+		ThreadAdmissionTracked:       counts.ThreadAdmissionTracked,
+		AdmittedThreadObservations:   counts.AdmittedThreadElements,
+		NormalizedThreadObservations: counts.NormalizedThreadElements,
+		UsableThreadObservations:     counts.UsableThreadElements,
+		ThreadOverflowWitnesses:      counts.ThreadOverflowWitnesses,
+		ThreadAdmissionRefusals:      counts.ThreadAdmissionRefusals,
+		AdmissionTracked:             counts.AdmissionTracked,
+		RawCommentObservations:       counts.RawCommentElements,
+		AdmittedCommentObservations:  counts.AdmittedCommentElements,
+		NormalizedObservations:       counts.NormalizedCommentElements,
+		OverflowWitnesses:            counts.OverflowWitnesses,
+		AdmissionRefusals:            counts.AdmissionRefusals,
+		RetainedThreadObservations:   counts.RetainedThreads,
+		RetainedCommentObservations:  counts.RetainedComments,
+		ExactDuplicateThreads:        counts.ExactDuplicateThreads,
+		ExactDuplicateComments:       counts.ExactDuplicateComments,
+		ConflictedThreads:            counts.ConflictedThreads,
+		ConflictedComments:           counts.ConflictedComments,
+		InvalidThreadObservations:    counts.InvalidThreadObservations,
+		UnusableThreadObservations:   counts.UnusableThreadObservations,
+		PartialThreadIdentities:      counts.PartialThreadIdentities,
+		InvalidCommentObservations:   counts.InvalidCommentObservations,
+		UnusableCommentObservations:  counts.UnusableCommentObservations,
+		PartialCommentIdentities:     counts.PartialCommentIdentities,
+		KnownRoots:                   counts.KnownRoots,
+		KnownReplies:                 counts.KnownReplies,
+		UnknownRelationships:         counts.UnknownRelationships,
+		CompleteNestedConnections:    counts.CompleteNestedConnections,
+		IncompleteNestedConnections:  counts.IncompleteNestedConnections,
 	}
 }
 

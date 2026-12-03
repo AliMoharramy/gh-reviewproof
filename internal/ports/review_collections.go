@@ -182,6 +182,15 @@ type ReviewCommentCounts struct {
 
 type ReviewThreadCounts struct {
 	RawThreadObservations int64
+	// ThreadAdmissionTracked means raw thread nodes consumed the separate
+	// invocation-wide thread quota before semantic processing. The raw count
+	// includes admitted nodes and at most one refused witness per collection.
+	ThreadAdmissionTracked       bool
+	AdmittedThreadObservations   int64
+	NormalizedThreadObservations int64
+	UsableThreadObservations     int64
+	ThreadOverflowWitnesses      int64
+	ThreadAdmissionRefusals      int64
 	// AdmissionTracked means every embedded and nested comment connection used
 	// the invocation-wide quota. Comment raw counts include admitted work and at
 	// most one refused witness for this source.
@@ -305,6 +314,16 @@ type ReviewCommentsAdmissionSource interface {
 // and nested connections must use the supplied shared invocation quota.
 type ReviewThreadsAdmissionSource interface {
 	ListReviewThreadsWithAdmission(context.Context, PRIdentity, ReviewCommentAdmission) (ReviewThreadsView, error)
+}
+
+// ReviewThreadsInvocationAdmissionSource is the production C16/C17
+// acquisition capability. Implementations must consume the supplied shared
+// thread quota before decoding each raw thread node and the independent shared
+// comment quota before decoding each comment node. Inspect requires this
+// capability and does not fall back to the legacy comment-only interface.
+type ReviewThreadsInvocationAdmissionSource interface {
+	ListReviewThreadsWithAdmissions(context.Context, PRIdentity, ReviewThreadAdmission,
+		ReviewCommentAdmission) (ReviewThreadsView, error)
 }
 
 type CollectionFailureKind uint8

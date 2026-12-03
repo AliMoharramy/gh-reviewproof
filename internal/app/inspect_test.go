@@ -56,6 +56,38 @@ func (source inspectAdmissionThreadsSourceFunc) ListReviewThreadsWithAdmission(c
 	return source(ctx, identity, admission)
 }
 
+func (source inspectAdmissionThreadsSourceFunc) ListReviewThreadsWithAdmissions(ctx context.Context,
+	identity ports.PRIdentity, _ ports.ReviewThreadAdmission, admission ports.ReviewCommentAdmission,
+) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, admission)
+}
+
+type inspectInvocationThreadsSourceFunc func(context.Context, ports.PRIdentity, ports.ReviewThreadAdmission,
+	ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error)
+
+func (source inspectInvocationThreadsSourceFunc) ListReviewThreads(ctx context.Context,
+	identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, nil, nil)
+}
+
+func (source inspectInvocationThreadsSourceFunc) ListReviewThreadsWithAdmission(ctx context.Context,
+	identity ports.PRIdentity, comment ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, nil, comment)
+}
+
+func (source inspectInvocationThreadsSourceFunc) ListReviewThreadsWithAdmissions(ctx context.Context,
+	identity ports.PRIdentity, thread ports.ReviewThreadAdmission, comment ports.ReviewCommentAdmission,
+) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity, thread, comment)
+}
+
+type inspectLegacyOnlyThreadsSource struct{}
+
+func (inspectLegacyOnlyThreadsSource) ListReviewThreads(context.Context,
+	ports.PRIdentity) (ports.ReviewThreadsView, error) {
+	return nil, nil
+}
+
 type inspectLegacyOnlyCommentsSource struct{ calls *int }
 
 func (source inspectLegacyOnlyCommentsSource) ListReviewComments(context.Context,
@@ -79,6 +111,12 @@ func (source inspectThreadsSourceFunc) ListReviewThreads(ctx context.Context, id
 
 func (source inspectThreadsSourceFunc) ListReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
 	_ ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+	return source(ctx, identity)
+}
+
+func (source inspectThreadsSourceFunc) ListReviewThreadsWithAdmissions(ctx context.Context, identity ports.PRIdentity,
+	_ ports.ReviewThreadAdmission, _ ports.ReviewCommentAdmission,
+) (ports.ReviewThreadsView, error) {
 	return source(ctx, identity)
 }
 
@@ -266,6 +304,7 @@ type inspectBudget struct {
 	requests         int
 	started          bool
 	commentAdmission ports.ReviewCommentAdmission
+	threadAdmission  ports.ReviewThreadAdmission
 }
 
 func (budget *inspectBudget) Deadline() time.Time { return budget.deadline }
@@ -280,6 +319,18 @@ func (budget *inspectBudget) ReviewCommentAdmission() ports.ReviewCommentAdmissi
 		budget.commentAdmission = ports.NewReviewCommentAdmission()
 	}
 	return budget.commentAdmission
+}
+
+func (budget *inspectBudget) ReviewThreadAdmission() ports.ReviewThreadAdmission {
+	if budget == nil {
+		return nil
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.threadAdmission == nil {
+		budget.threadAdmission = ports.NewReviewThreadAdmission()
+	}
+	return budget.threadAdmission
 }
 
 func (budget *inspectBudget) RequestCount() int {
@@ -433,6 +484,24 @@ func TestInspectorRequiresSharedAdmissionAndNeverFallsBackToLegacySource(t *test
 	}
 	if legacyCalls != 0 {
 		t.Fatalf("legacy collection calls=%d, want no fallback", legacyCalls)
+	}
+	dependencies = inspectTestDependencies(identity,
+		inspectAdmissionCommentsSourceFunc(func(context.Context, ports.PRIdentity,
+			ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+			return nil, nil
+		}),
+		inspectLegacyOnlyThreadsSource{},
+		inspectComparisonSourceFunc(func(context.Context, ports.PublicRepositoryIdentity,
+			domain.SHA, domain.SHA) (ports.ComparisonView, error) {
+			return nil, nil
+		}),
+		inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA,
+			domain.RepoPath) (ports.FileVersion, error) {
+			return nil, nil
+		}),
+		&inspectAdmission{limit: 32 << 20}, budget)
+	if _, err := NewInspector(dependencies); !errors.Is(err, ErrInspectDependencies) {
+		t.Fatalf("NewInspector() accepted legacy thread source without shared thread admission: %v", err)
 	}
 }
 

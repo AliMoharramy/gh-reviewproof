@@ -187,6 +187,16 @@ func assertAdapterAdmissionAccounting(t *testing.T, rest ports.ReviewCommentsVie
 	if !restCounts.AdmissionTracked || !threadCounts.AdmissionTracked {
 		t.Fatalf("admission tracking missing: rest=%+v threads=%+v", restCounts, threadCounts)
 	}
+	if !threadCounts.ThreadAdmissionTracked || threadCounts.AdmittedThreadObservations < 0 ||
+		uint64(threadCounts.AdmittedThreadObservations) > ports.MaximumReviewThreadObservations ||
+		threadCounts.RawThreadObservations < threadCounts.AdmittedThreadObservations ||
+		threadCounts.RawThreadObservations-threadCounts.AdmittedThreadObservations != threadCounts.ThreadOverflowWitnesses ||
+		threadCounts.NormalizedThreadObservations > threadCounts.AdmittedThreadObservations ||
+		threadCounts.UsableThreadObservations > threadCounts.NormalizedThreadObservations ||
+		threadCounts.RetainedThreadObservations > threadCounts.NormalizedThreadObservations ||
+		threadCounts.ThreadOverflowWitnesses > 1 || threadCounts.ThreadAdmissionRefusals > threadCounts.ThreadOverflowWitnesses {
+		t.Fatalf("thread-specific admission counts are inconsistent: %+v", threadCounts)
+	}
 	assertAdmissionSourceCounts(t, restCounts.RawCommentObservations, restCounts.AdmittedCommentObservations,
 		restCounts.NormalizedObservations, restCounts.OverflowWitnesses, restCounts.AdmissionRefusals,
 		restCounts.RetainedObservations)
@@ -1020,7 +1030,7 @@ func TestGraphQLRetainsAdmissionCountsWhenLaterNodeMetadataIsMalformed(t *testin
 	counts := collection.Counts()
 	if err == nil || collection.Coverage() != ThreadCollectionPartial || counts.RawCommentElements != 1 ||
 		counts.AdmittedCommentElements != 1 || counts.NormalizedCommentElements != 1 ||
-		counts.OverflowWitnesses != 0 || counts.RetainedComments != 0 || quota.Admitted() != 1 {
+		counts.OverflowWitnesses != 0 || counts.RetainedComments != 1 || quota.Admitted() != 1 {
 		t.Fatalf("later metadata failure lost earlier admission: counts=%+v coverage=%v quota=%d err=%v",
 			counts, collection.Coverage(), quota.Admitted(), err)
 	}

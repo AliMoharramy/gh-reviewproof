@@ -36,6 +36,9 @@ type InvocationBudget interface {
 	// ReviewCommentAdmission returns the single monotonic 2,000-observation
 	// quota owned by this invocation. It is not a request or payload-byte cap.
 	ReviewCommentAdmission() ports.ReviewCommentAdmission
+	// ReviewThreadAdmission returns the separate monotonic 500-node quota for
+	// raw GraphQL thread observations. It survives the C17 attempt restart.
+	ReviewThreadAdmission() ports.ReviewThreadAdmission
 	RestartFits(context.Context, int, time.Duration) bool
 	BeginNextAttempt(context.Context, int, time.Duration) error
 }

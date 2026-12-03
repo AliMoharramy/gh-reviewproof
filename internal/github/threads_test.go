@@ -911,7 +911,7 @@ func TestCollectReviewThreadsPRProvenanceReservationFailureStopsAcquisition(t *t
 	}
 	defer competitor.Release()
 	if collectErr == nil || requests != 1 || collection.Coverage() != ThreadCollectionPartial ||
-		collection.OuterCoverage() != ThreadEnumerationPartial || collection.Counts().RawThreadElements != 0 ||
+		collection.OuterCoverage() != ThreadEnumerationPartial || collection.Counts().RawThreadElements != 1 ||
 		collection.ThreadCount() != 0 || collection.CommentCount() != 0 || collection.PRObservationCount() != 0 {
 		counts := collection.Counts()
 		coverage, outerCoverage := collection.Coverage(), collection.OuterCoverage()
