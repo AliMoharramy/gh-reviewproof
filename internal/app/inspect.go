@@ -22,8 +22,9 @@ const (
 type Inspector struct {
 	dependencies     InspectDependencies
 	reviewComments   ports.ReviewCommentsAdmissionSource
-	reviewThreads    ports.ReviewThreadsAdmissionSource
+	reviewThreads    ports.ReviewThreadsInvocationAdmissionSource
 	commentAdmission ports.ReviewCommentAdmission
+	threadAdmission  ports.ReviewThreadAdmission
 	replayCalls      atomic.Uint64
 }
 
@@ -35,18 +36,26 @@ func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
 		return nil, ErrInspectDependencies
 	}
 	comments, commentsOK := dependencies.ReviewComments.(ports.ReviewCommentsAdmissionSource)
-	threads, threadsOK := dependencies.ReviewThreads.(ports.ReviewThreadsAdmissionSource)
+	threads, threadsOK := dependencies.ReviewThreads.(ports.ReviewThreadsInvocationAdmissionSource)
 	commentAdmission := dependencies.Invocation.ReviewCommentAdmission()
-	if !commentsOK || !threadsOK || comments == nil || threads == nil || commentAdmission == nil {
+	threadAdmission := dependencies.Invocation.ReviewThreadAdmission()
+	if !commentsOK || !threadsOK || comments == nil || threads == nil || commentAdmission == nil ||
+		threadAdmission == nil {
 		return nil, ErrInspectDependencies
 	}
 	return &Inspector{dependencies: dependencies, reviewComments: comments, reviewThreads: threads,
-		commentAdmission: commentAdmission}, nil
+		commentAdmission: commentAdmission, threadAdmission: threadAdmission}, nil
 }
 
 // Inspect performs one pinned, provider-neutral attempt. It deliberately
 // leaves final head and visibility confirmation pending for C17.
 func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *AttemptResult {
+	return inspector.inspect(ctx, target, nil, nil)
+}
+
+func (inspector *Inspector) inspect(ctx context.Context, target domain.Target, sharedCache *inspectCache,
+	sharedAdmission *inspectInvocationAdmission,
+) *AttemptResult {
 	result := &AttemptResult{
 		mu:     &sync.RWMutex{},
 		Status: AttemptFatal, Finalization: FinalizationPending,
@@ -118,7 +127,12 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 	}
 	result.identity = identity
 	result.Status = AttemptPartial
-	result.cache = newInspectCache(dependencies.Admission)
+	if sharedCache != nil {
+		result.cache = sharedCache
+		result.cacheBorrowed = true
+	} else {
+		result.cache = newInspectCache(dependencies.Admission)
+	}
 	if localContext.Err() != nil {
 		result.addContextDiagnostic(localContext)
 		result.captureFinishedAt = dependencies.Clock.Now()
@@ -137,8 +151,8 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 	var threadsView ports.ReviewThreadsView
 	var threadsErr error
 	if !fatalCollectionResponse(restView, restErr) && providerContext.Err() == nil && localContext.Err() == nil {
-		threadsView, threadsErr = inspector.reviewThreads.ListReviewThreadsWithAdmission(providerContext, identity,
-			inspector.commentAdmission)
+		threadsView, threadsErr = inspector.reviewThreads.ListReviewThreadsWithAdmissions(providerContext, identity,
+			inspector.threadAdmission, inspector.commentAdmission)
 	} else if !fatalCollectionResponse(restView, restErr) {
 		failure := ports.CollectionFailureDeadline
 		if providerContext.Err() != nil && !errors.Is(providerContext.Err(), context.DeadlineExceeded) ||
@@ -206,7 +220,7 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 		result.requestCountAtEnd = dependencies.Invocation.RequestCount()
 		return result
 	}
-	inspector.acquireStructuralEvidence(providerContext, localContext, result)
+	inspector.acquireStructuralEvidenceWithAdmission(providerContext, localContext, result, sharedAdmission)
 	if result.Status != AttemptFatal {
 		inspector.markIncompleteRecords(result)
 	}
@@ -546,6 +560,51 @@ type evidenceGroupKey struct {
 	path       domain.RepoPath
 }
 
+type inspectInvocationAdmission struct {
+	mu              sync.Mutex
+	comparisonPairs map[comparisonKey]struct{}
+	fileGroups      map[evidenceGroupKey]struct{}
+}
+
+func newInspectInvocationAdmission() *inspectInvocationAdmission {
+	return &inspectInvocationAdmission{
+		comparisonPairs: make(map[comparisonKey]struct{}, MaximumInspectComparisonPairs),
+		fileGroups:      make(map[evidenceGroupKey]struct{}, MaximumInspectFileGroups),
+	}
+}
+
+func (admission *inspectInvocationAdmission) admitComparisonPair(key comparisonKey) bool {
+	if admission == nil {
+		return false
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if _, exists := admission.comparisonPairs[key]; exists {
+		return true
+	}
+	if len(admission.comparisonPairs) >= MaximumInspectComparisonPairs {
+		return false
+	}
+	admission.comparisonPairs[key] = struct{}{}
+	return true
+}
+
+func (admission *inspectInvocationAdmission) admitFileGroup(key evidenceGroupKey) bool {
+	if admission == nil {
+		return false
+	}
+	admission.mu.Lock()
+	defer admission.mu.Unlock()
+	if _, exists := admission.fileGroups[key]; exists {
+		return true
+	}
+	if len(admission.fileGroups) >= MaximumInspectFileGroups {
+		return false
+	}
+	admission.fileGroups[key] = struct{}{}
+	return true
+}
+
 type evidenceGroup struct {
 	key           evidenceGroupKey
 	comparisonKey comparisonKey
@@ -588,6 +647,12 @@ type evidenceGroupResult struct {
 }
 
 func (inspector *Inspector) acquireStructuralEvidence(providerContext, localContext context.Context, result *AttemptResult) {
+	inspector.acquireStructuralEvidenceWithAdmission(providerContext, localContext, result, nil)
+}
+
+func (inspector *Inspector) acquireStructuralEvidenceWithAdmission(providerContext, localContext context.Context,
+	result *AttemptResult, invocationAdmission *inspectInvocationAdmission,
+) {
 	if result == nil || result.cache == nil {
 		return
 	}
@@ -643,18 +708,30 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 		groups = append(groups, *group)
 	}
 	sort.Slice(groups, func(left, right int) bool { return evidenceGroupLess(groups[left], groups[right]) })
-	if len(groups) > MaximumInspectFileGroups {
-		omitted := groups[MaximumInspectFileGroups:]
-		for _, group := range omitted {
-			for _, index := range group.indices {
-				result.records[index].resourceLimited = true
-				result.records[index].comparison = plannedComparison(group.key)
-			}
-			inspector.correlateUnavailableGroup(localContext, result, group, plannedComparison(group.key))
+	admittedGroups := groups[:0]
+	omittedGroups := make([]evidenceGroup, 0)
+	for _, group := range groups {
+		admitted := invocationAdmission == nil && len(admittedGroups) < MaximumInspectFileGroups
+		if invocationAdmission != nil {
+			admitted = invocationAdmission.admitFileGroup(group.key)
 		}
-		result.addDiagnostic(InspectIssueFileGroupLimit, int64(len(omitted)))
-		groups = groups[:MaximumInspectFileGroups]
+		if admitted {
+			admittedGroups = append(admittedGroups, group)
+		} else {
+			omittedGroups = append(omittedGroups, group)
+		}
 	}
+	for _, group := range omittedGroups {
+		for _, index := range group.indices {
+			result.records[index].resourceLimited = true
+			result.records[index].comparison = plannedComparison(group.key)
+		}
+		inspector.correlateUnavailableGroup(localContext, result, group, plannedComparison(group.key))
+	}
+	if len(omittedGroups) > 0 {
+		result.addDiagnostic(InspectIssueFileGroupLimit, int64(len(omittedGroups)))
+	}
+	groups = admittedGroups
 	pairPaths := make(map[comparisonKey]map[domain.RepoPath]struct{})
 	for _, group := range groups {
 		if group.key.original == group.key.head {
@@ -673,24 +750,34 @@ func (inspector *Inspector) acquireStructuralEvidence(providerContext, localCont
 	}
 	sort.Slice(pairKeys, func(left, right int) bool { return comparisonKeyLess(pairKeys[left], pairKeys[right]) })
 	acceptedPairs := make(map[comparisonKey]struct{}, len(pairKeys))
-	if len(pairKeys) > MaximumInspectComparisonPairs {
-		for _, key := range pairKeys[MaximumInspectComparisonPairs:] {
-			for index := range groups {
-				if groups[index].comparisonKey == key {
-					for _, recordIndex := range groups[index].indices {
-						result.records[recordIndex].resourceLimited = true
-						result.records[recordIndex].comparison = plannedComparison(groups[index].key)
-					}
-					inspector.correlateUnavailableGroup(localContext, result, groups[index], plannedComparison(groups[index].key))
-				}
-			}
-		}
-		result.addDiagnostic(InspectIssueComparisonPairLimit, int64(len(pairKeys)-MaximumInspectComparisonPairs))
-		pairKeys = pairKeys[:MaximumInspectComparisonPairs]
-	}
+	admittedPairKeys := make([]comparisonKey, 0, len(pairKeys))
+	omittedPairs := make(map[comparisonKey]struct{})
 	for _, key := range pairKeys {
-		acceptedPairs[key] = struct{}{}
+		admitted := invocationAdmission == nil && len(acceptedPairs) < MaximumInspectComparisonPairs
+		if invocationAdmission != nil {
+			admitted = invocationAdmission.admitComparisonPair(key)
+		}
+		if admitted {
+			acceptedPairs[key] = struct{}{}
+			admittedPairKeys = append(admittedPairKeys, key)
+		} else {
+			omittedPairs[key] = struct{}{}
+		}
 	}
+	for _, group := range groups {
+		if _, omitted := omittedPairs[group.comparisonKey]; !omitted {
+			continue
+		}
+		for _, recordIndex := range group.indices {
+			result.records[recordIndex].resourceLimited = true
+			result.records[recordIndex].comparison = plannedComparison(group.key)
+		}
+		inspector.correlateUnavailableGroup(localContext, result, group, plannedComparison(group.key))
+	}
+	if len(omittedPairs) > 0 {
+		result.addDiagnostic(InspectIssueComparisonPairLimit, int64(len(omittedPairs)))
+	}
+	pairKeys = admittedPairKeys
 	filtered := groups[:0]
 	for _, group := range groups {
 		if group.key.original != group.key.head {

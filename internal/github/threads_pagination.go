@@ -19,7 +19,8 @@ import (
 // nested pages, then advances the outer cursor. This bounds concurrent work
 // and retains earlier observations when one nested connection fails.
 func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity ports.PRIdentity) (*ReviewThreadsCollection, error) {
-	return source.CollectReviewThreadsWithAdmission(ctx, identity, ports.NewReviewCommentAdmission())
+	return source.CollectReviewThreadsWithAdmissions(ctx, identity, ports.NewReviewThreadAdmission(),
+		ports.NewReviewCommentAdmission())
 }
 
 // CollectReviewThreadsWithAdmission uses the supplied invocation-wide quota
@@ -27,6 +28,15 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 // allowance or resets consumed admissions.
 func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
 	commentAdmission ports.ReviewCommentAdmission) (*ReviewThreadsCollection, error) {
+	return source.CollectReviewThreadsWithAdmissions(ctx, identity, ports.NewReviewThreadAdmission(), commentAdmission)
+}
+
+// CollectReviewThreadsWithAdmissions consumes the supplied invocation-wide
+// thread and comment quotas before semantic decoding. The thread quota remains
+// shared across attempts; the comment quota remains independent.
+func (source *IdentitySource) CollectReviewThreadsWithAdmissions(ctx context.Context, identity ports.PRIdentity,
+	threadAdmission ports.ReviewThreadAdmission, commentAdmission ports.ReviewCommentAdmission,
+) (*ReviewThreadsCollection, error) {
 	if source == nil || source.client == nil || source.client.budget == nil || source.now == nil {
 		collection := fatalReviewThreadsCollection(nil, ThreadIssueInvalidIdentity, ErrorInvalidInput)
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
@@ -37,7 +47,7 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 		collection := fatalReviewThreadsCollection(budget.RetainedPayloads(), ThreadIssueInvalidIdentity, ErrorInvalidInput)
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
 	}
-	if commentAdmission == nil {
+	if threadAdmission == nil || commentAdmission == nil {
 		collection := fatalReviewThreadsCollection(budget.RetainedPayloads(), ThreadIssueResourceLimit, ErrorResourceLimit)
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueResourceLimit, class: ErrorResourceLimit, fatal: true}
 	}
@@ -52,6 +62,7 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 	}
 	state := collection.state
 	state.counts.AdmissionTracked = true
+	state.counts.ThreadAdmissionTracked = true
 	if createErr != nil {
 		finishReviewThreadsCollection(source.now, state)
 		return collection, reviewThreadsError(state)
@@ -74,6 +85,7 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 	// The outer connection gets one page probe after exact quota exhaustion;
 	// empty nonterminal probes remain unknown and are never followed repeatedly.
 	outerExhaustionProbeUsed := false
+	threadExhaustionProbeUsed := false
 	commentAdmissionExhausted := false
 	stopAll := false
 	var page decodedOuterThreadPage
@@ -83,6 +95,15 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 	var pendingOuterPageBytes int64
 	var pageReservationOK bool
 	for {
+		if threadAdmission.Remaining() == 0 {
+			if threadExhaustionProbeUsed {
+				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
+					ErrorResourceLimit, pageNumber, -1, 0, 1)
+				outerGap = true
+				break
+			}
+			threadExhaustionProbeUsed = true
+		}
 		if failure := threadWorkError(ctx, budget); failure != nil {
 			addThreadWorkIssue(state, failure, ThreadIssueScopeOuter, pageNumber, -1)
 			outerGap = true
@@ -115,9 +136,20 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 			stopAll = true
 			break
 		}
-		page, envelope, decodeErr, unlocalizable = decodeOuterThreadResponse(response, pageNumber,
-			reviewThreadAcquisitionLimit-state.counts.RawThreadElements, commentAdmission,
+		page, envelope, decodeErr, unlocalizable = decodeOuterThreadResponseWithAdmissions(response, pageNumber,
+			reviewThreadAcquisitionLimit-state.counts.RawThreadElements, threadAdmission, commentAdmission,
 			func() error { return threadWorkError(ctx, budget) })
+		state.counts.RawThreadElements = saturatingAddInt64(state.counts.RawThreadElements, page.rawCount)
+		state.counts.AdmittedThreadElements = saturatingAddInt64(state.counts.AdmittedThreadElements,
+			page.admittedThreadCount)
+		state.counts.NormalizedThreadElements = saturatingAddInt64(state.counts.NormalizedThreadElements,
+			page.normalizedThreadCount)
+		state.counts.UsableThreadElements = saturatingAddInt64(state.counts.UsableThreadElements,
+			page.usableThreadCount)
+		state.counts.ThreadOverflowWitnesses = saturatingAddInt64(state.counts.ThreadOverflowWitnesses,
+			page.threadOverflowWitnesses)
+		state.counts.ThreadAdmissionRefusals = saturatingAddInt64(state.counts.ThreadAdmissionRefusals,
+			page.threadAdmissionRefusals)
 		state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, page.rawCommentCount)
 		state.counts.AdmittedCommentElements = saturatingAddInt64(state.counts.AdmittedCommentElements,
 			page.admittedCommentCount)
@@ -145,10 +177,7 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 			kind, class := threadDecodeFailure(decodeErr)
 			state.addIssue(kind, ThreadIssueCoverageGap, ThreadIssueScopeOuter, class, pageNumber, -1, 0, 1)
 			outerGap = true
-			if isThreadTerminalWorkIssue(kind, class) {
-				stopAll = true
-			}
-			break
+			stopAll = true
 		}
 		if envelope.errorsState == graphqlErrorsMalformed {
 			state.addIssue(ThreadIssueMalformedErrors, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
@@ -180,7 +209,6 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 			break
 		}
 		if unlocalizable {
-			state.counts.RawThreadElements = saturatingAddInt64(state.counts.RawThreadElements, page.rawCount)
 			state.addIssue(ThreadIssueUnlocalizableGraphQLError, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
 				ErrorInvalidResponse, pageNumber, -1, 0, 1)
 			outerGap = true
@@ -201,7 +229,6 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 				ErrorInvalidResponse, pageNumber, -1, 0, 1)
 			outerGap = true
 		} else {
-			state.counts.RawThreadElements = saturatingAddInt64(state.counts.RawThreadElements, page.rawCount)
 			if page.crossedLimit {
 				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
 					ErrorResourceLimit, pageNumber, -1, 0, 1)
@@ -212,13 +239,17 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 					ErrorResourceLimit, pageNumber, -1, 0, 1)
 				commentAdmissionExhausted = true
 			}
-			allowNestedRequests := !page.crossedLimit && !page.commentLimitCrossed && prIdentityTrusted
+			allowNestedRequests := !page.crossedLimit && !page.commentLimitCrossed && !stopAll && prIdentityTrusted
 			for _, node := range page.threads {
+				if !node.admitted || !node.normalized {
+					outerGap = true
+					continue
+				}
 				if failure := threadWorkError(ctx, budget); failure != nil {
 					addThreadWorkIssue(state, failure, ThreadIssueScopeOuter, pageNumber, -1)
 					outerGap = true
 					stopAll = true
-					break
+					allowNestedRequests = false
 				}
 				threadIndex, knownID, conflicted, _, retained := retainThreadObservation(state, &retention, &indexes,
 					pageNumber, node.observation)
@@ -290,6 +321,12 @@ func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Cont
 		}
 		if !hasNext {
 			outerTerminal = true
+			break
+		}
+		if threadAdmission.Remaining() == 0 {
+			state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
+				ErrorResourceLimit, pageNumber, -1, 0, 1)
+			outerGap = true
 			break
 		}
 		if state.counts.RawThreadElements >= reviewThreadAcquisitionLimit {
@@ -886,7 +923,15 @@ func clearDecodedNestedPage(page *decodedNestedThreadPage) {
 
 func decodeOuterThreadResponse(response Response, pageNumber int, remainingThreads int64, admission ports.ReviewCommentAdmission,
 	check func() error) (page decodedOuterThreadPage, envelope graphqlEnvelope, decodeErr error, unlocalizable bool) {
-	if response.Payload == nil {
+	return decodeOuterThreadResponseWithAdmissions(response, pageNumber, remainingThreads,
+		ports.NewReviewThreadAdmission(), admission, check)
+}
+
+func decodeOuterThreadResponseWithAdmissions(response Response, pageNumber int, remainingThreads int64,
+	threadAdmission ports.ReviewThreadAdmission, commentAdmission ports.ReviewCommentAdmission,
+	check func() error,
+) (page decodedOuterThreadPage, envelope graphqlEnvelope, decodeErr error, unlocalizable bool) {
+	if response.Payload == nil || threadAdmission == nil || commentAdmission == nil {
 		return page, envelope, errGraphQLMalformed, false
 	}
 	payload := response.Payload
@@ -901,8 +946,14 @@ func decodeOuterThreadResponse(response Response, pageNumber int, remainingThrea
 	if envelope.errorsState == graphqlErrorsMalformed || envelope.dataState != ThreadFieldValid {
 		return page, envelope, nil, false
 	}
-	page, decodeErr = decodeOuterThreadPageWithAdmission(envelope, pageNumber, remainingThreads, admission, check)
+	page, decodeErr = decodeOuterThreadPageWithAdmissions(envelope, pageNumber, remainingThreads,
+		threadAdmission, func() bool {
+			return commentAdmission.Admit() == ports.ReviewCommentAdmissionAdmitted
+		}, check)
 	if decodeErr != nil {
+		if envelope.errorsState == graphqlErrorsPresent && !applyOuterGraphQLErrors(&page, envelope) {
+			return page, envelope, decodeErr, true
+		}
 		return page, envelope, decodeErr, false
 	}
 	if envelope.errorCount > 0 && !applyOuterGraphQLErrors(&page, envelope) {

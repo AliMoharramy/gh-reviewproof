@@ -277,11 +277,17 @@ func (issue ReviewThreadIssue) Count() uint64             { return issue.count }
 // counts describe live entries and become zero after fatal cleanup or Release.
 type ThreadAcquisitionCounts struct {
 	AdmissionTracked            bool
+	ThreadAdmissionTracked      bool
 	OuterPagesRequested         int64
 	OuterPagesDecoded           int64
 	NestedPagesRequested        int64
 	NestedPagesDecoded          int64
 	RawThreadElements           int64
+	AdmittedThreadElements      int64
+	NormalizedThreadElements    int64
+	UsableThreadElements        int64
+	ThreadOverflowWitnesses     int64
+	ThreadAdmissionRefusals     int64
 	RawCommentElements          int64
 	AdmittedCommentElements     int64
 	NormalizedCommentElements   int64

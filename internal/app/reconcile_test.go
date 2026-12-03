@@ -91,7 +91,18 @@ func (view *fakeThreadsView) Counts() ports.ReviewThreadCounts {
 		return view.counts
 	}
 	counts := view.counts
-	counts.RawThreadObservations = int64(view.ThreadCount())
+	rawThreads := int64(view.ThreadCount())
+	counts.RawThreadObservations = rawThreads
+	counts.ThreadAdmissionTracked = true
+	counts.AdmittedThreadObservations = rawThreads
+	counts.NormalizedThreadObservations = rawThreads
+	counts.UsableThreadObservations = 0
+	for index := 0; index < view.ThreadCount(); index++ {
+		thread, ok := view.ThreadAt(index)
+		if ok && thread.NodeID.Known() {
+			counts.UsableThreadObservations++
+		}
+	}
 	counts.RawCommentObservations = int64(len(view.comments))
 	counts.RetainedThreadObservations = int64(view.ThreadCount())
 	counts.RetainedCommentObservations = int64(len(view.comments))
@@ -478,6 +489,53 @@ func TestSharedAdmissionExcludesOverflowWitnessButStillReportsViolation(t *testi
 			t.Fatalf("actual combined admission violation was hidden: counts=%#v issues=%#v", result.Counts, result.Issues())
 		}
 	})
+}
+
+func TestReconcileReportsSeparateThreadAdmissionCounters(t *testing.T) {
+	identity := testIdentity(t, true)
+	for _, test := range []struct {
+		name            string
+		witnesses       int64
+		wantSourceIssue bool
+	}{
+		{name: "one truthful overflow witness", witnesses: 1},
+		{name: "raw and admitted counts do not reconcile", witnesses: 0, wantSourceIssue: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			rest, threads := completeViews(identity)
+			rest.items = []ports.ReviewCommentObservation{restRoot("10", "opaque:root", "root-author", 10)}
+			threads.threads = []ports.ReviewThreadObservation{thread("thread:1",
+				domain.KnownObservation(false), domain.KnownObservation(false))}
+			threads.nested = []ports.EnumerationCoverage{ports.EnumerationCoverageComplete}
+			threads.comments = []ports.ReviewThreadCommentObservation{graphqlRoot("thread:1", "opaque:root", "root-author", 10)}
+			threads.coverage = ports.CollectionCoveragePartial
+			threads.outerCoverage = ports.EnumerationCoveragePartial
+			threads.counts = ports.ReviewThreadCounts{
+				ThreadAdmissionTracked: true, RawThreadObservations: 2, AdmittedThreadObservations: 1,
+				NormalizedThreadObservations: 1, UsableThreadObservations: 1,
+				ThreadOverflowWitnesses: test.witnesses, ThreadAdmissionRefusals: test.witnesses,
+				AdmissionTracked: true, RawCommentObservations: 1, AdmittedCommentObservations: 1,
+				NormalizedObservations: 1, RetainedThreadObservations: 1, RetainedCommentObservations: 1,
+			}
+			threads.countsSet = true
+			result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
+			defer result.Release()
+			counts := result.Counts
+			if counts.SharedThreadAdmissionTracked != true || counts.SourceReportedRawGraphQLThreadObservations != 2 ||
+				counts.SourceReportedAdmittedGraphQLThreadObservations != 1 ||
+				counts.SourceReportedGraphQLThreadOverflowWitnesses != test.witnesses ||
+				counts.AdmittedGraphQLThreadObservations != 1 || counts.GraphQLThreadOverflowWitnesses != test.witnesses {
+				t.Fatalf("thread-specific source counters were conflated or dropped: %+v", counts)
+			}
+			if test.wantSourceIssue {
+				if !result.HasIssue(IssueSourceCountInconsistent) || !result.HasIssue(IssueInputLimitExceeded) {
+					t.Fatalf("inconsistent thread admission counts escaped validation: issues=%v", result.Issues())
+				}
+			} else if result.HasIssue(IssueSourceCountInconsistent) || !result.HasIssue(IssueCollectionIncomplete) {
+				t.Fatalf("truthful thread witness was rejected or marked complete: issues=%v", result.Issues())
+			}
+		})
+	}
 }
 
 func TestAdmissionFailurePreservesSourceConflictAccounting(t *testing.T) {
