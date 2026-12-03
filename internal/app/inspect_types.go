@@ -18,6 +18,7 @@ const (
 	MaximumInspectComparisonPairs = 50
 	MaximumInspectFileGroups      = 100
 	MaximumInspectFileWorkers     = 2
+	MaximumInvocationHTTPRequests = 150
 	maximumInspectComparisonRows  = 300
 	inspectFinalizationReserve    = 10 * time.Second
 	inspectPatchAlgorithmVersion  = "remote-unified-v1"

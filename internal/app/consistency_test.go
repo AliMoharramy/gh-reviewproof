@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,26 +26,495 @@ type consistencyRepositoryReply struct {
 }
 
 type consistencyFinalSource struct {
-	budget       *coordinatorBudget
-	prReplies    []consistencyPRReply
-	repoReply    []consistencyRepositoryReply
-	prCalls      int
-	repoCalls    int
-	callOrder    []string
-	prContexts   []context.Context
-	repoContexts []context.Context
+	budget          *coordinatorBudget
+	prReplies       []consistencyPRReply
+	repoReply       []consistencyRepositoryReply
+	prRequestDeltas []int
+	prCalls         int
+	repoCalls       int
+	callOrder       []string
+	prContexts      []context.Context
+	repoContexts    []context.Context
+}
+
+type consistencyFinalSourceFuncs struct {
+	pr   func(context.Context, domain.Target) (ports.PRObservation, error)
+	repo func(context.Context, domain.Target) (ports.PublicRepositoryIdentity, error)
+}
+
+func (source consistencyFinalSourceFuncs) GetFinalPR(ctx context.Context, target domain.Target) (ports.PRObservation, error) {
+	return source.pr(ctx, target)
+}
+
+func (source consistencyFinalSourceFuncs) GetFinalRepository(ctx context.Context, target domain.Target) (ports.PublicRepositoryIdentity, error) {
+	return source.repo(ctx, target)
+}
+
+type consistencyGatedClock struct {
+	entered chan struct{}
+	proceed chan struct{}
+	once    sync.Once
+	now     time.Time
+}
+
+func (clock *consistencyGatedClock) Now() time.Time {
+	clock.once.Do(func() { close(clock.entered) })
+	<-clock.proceed
+	return clock.now
 }
 
 func (source *consistencyFinalSource) GetFinalPR(ctx context.Context, _ domain.Target) (ports.PRObservation, error) {
 	source.callOrder = append(source.callOrder, "head")
 	source.prContexts = append(source.prContexts, ctx)
 	source.prCalls++
-	source.budget.addRequests(1)
+	requestDelta := 1
+	if source.prCalls <= len(source.prRequestDeltas) {
+		requestDelta = source.prRequestDeltas[source.prCalls-1]
+	}
+	source.budget.addRequests(requestDelta)
 	if source.prCalls > len(source.prReplies) {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureSource)
 	}
 	reply := source.prReplies[source.prCalls-1]
 	return reply.observation, reply.err
+}
+
+func TestConsistencyCoordinatorChecksVisibilityAfterPreAdmissionFinalHeadFailure(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	final := &consistencyFinalSource{
+		prReplies:       []consistencyPRReply{{err: ports.NewAcquisitionError(ports.FailureTransientTransport)}},
+		repoReply:       []consistencyRepositoryReply{{identity: consistencyRepository(t, target)}},
+		prRequestDeltas: []int{0},
+	}
+	coordinator := newConsistencyCoordinatorForTest(t, budget, []ports.PRIdentity{identity}, final)
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if !result.Reportable() || result.Outcome() != AttemptPartial || result.HeadConsistency() != ConsistencyUnverified ||
+		result.Identity().HeadSHA() != identity.HeadSHA() || final.repoCalls != 1 {
+		t.Fatalf("pre-admission recoverable head failure skipped safe unverified finalization: reportable=%t outcome=%v consistency=%q repoCalls=%d diagnostics=%v",
+			result.Reportable(), result.Outcome(), result.HeadConsistency(), final.repoCalls, result.Diagnostics())
+	}
+	requests := result.InvocationRequests()
+	if requests.Total != 5 || requests.Attempts[0].FinalHeadInvocations != 1 ||
+		requests.Attempts[0].FinalHeadRequests != 0 || !requests.Attempts[0].FinalHeadRecoverableWithoutAdmission ||
+		requests.Attempts[0].FinalVisibilityInvocations != 1 || requests.Attempts[0].FinalVisibilityRequests != 1 {
+		t.Fatalf("logical final call and actual attempts were not separated truthfully: %+v", requests)
+	}
+}
+
+func TestConsistencyCoordinatorRequiresAnAdmittedRequestForSuccessfulFinalHead(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	final := &consistencyFinalSource{
+		prReplies:       []consistencyPRReply{{observation: consistencyObservation(t, target, identity.HeadSHA().String(), ports.PRStateOpen, "author")}},
+		repoReply:       []consistencyRepositoryReply{{identity: consistencyRepository(t, target)}},
+		prRequestDeltas: []int{0},
+	}
+	coordinator := newConsistencyCoordinatorForTest(t, budget, []ports.PRIdentity{identity}, final)
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if result.Reportable() || result.Outcome() != AttemptFatal || final.repoCalls != 0 {
+		t.Fatalf("successful observation without an admitted request was accepted: reportable=%t outcome=%v visibilityCalls=%d",
+			result.Reportable(), result.Outcome(), final.repoCalls)
+	}
+	if got := result.Diagnostics(); len(got) != 1 || got[0].Code != ConsistencyIssueFinalHeadObservationInvalid {
+		t.Fatalf("diagnostic = %v, want invalid final-head accounting", got)
+	}
+}
+
+func TestConsistencyCoordinatorRejectsRequestCounterRegressionsOverflowAndCeiling(t *testing.T) {
+	targetIdentity := testIdentity(t, true)
+	target := targetIdentity.Target()
+	for _, test := range []struct {
+		name       string
+		initial    int
+		headDelta  []int
+		wantReason ConsistencyDiagnosticCode
+		wantFinal  int
+	}{
+		{name: "head counter regression", headDelta: []int{-1}, wantReason: ConsistencyIssueFinalHeadObservationInvalid},
+		{name: "counter overflow during identity", initial: int(^uint(0)>>1) - 1, wantReason: ConsistencyIssueInvalidAttempt},
+		{name: "invocation request ceiling", initial: MaximumInvocationHTTPRequests - 1, wantReason: ConsistencyIssueInvalidAttempt, wantFinal: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			budget := newCoordinatorBudget()
+			if test.initial != 0 {
+				budget.addRequests(test.initial)
+			}
+			final := &consistencyFinalSource{
+				prReplies:       []consistencyPRReply{{observation: consistencyObservation(t, target, targetIdentity.HeadSHA().String(), ports.PRStateOpen, "author")}},
+				repoReply:       []consistencyRepositoryReply{{identity: consistencyRepository(t, target)}},
+				prRequestDeltas: test.headDelta,
+			}
+			coordinator := newConsistencyCoordinatorForTest(t, budget, []ports.PRIdentity{targetIdentity}, final)
+			result := coordinator.Inspect(context.Background(), target)
+			defer result.Release()
+			if result.Reportable() || result.Outcome() != AttemptFatal || final.repoCalls != test.wantFinal {
+				t.Fatalf("invalid accounting produced report: reportable=%t outcome=%v visibilityCalls=%d", result.Reportable(), result.Outcome(), final.repoCalls)
+			}
+			if got := result.Diagnostics(); len(got) != 1 || got[0].Code != test.wantReason {
+				t.Fatalf("diagnostic = %v, want %q", got, test.wantReason)
+			}
+			if test.name == "invocation request ceiling" && result.InvocationRequests().Total <= MaximumInvocationHTTPRequests {
+				t.Fatalf("ceiling case did not preserve actual over-budget count: %+v", result.InvocationRequests())
+			}
+		})
+	}
+}
+
+func TestConsistencyCoordinatorKeepsComparisonPairAdmissionAcrossRestart(t *testing.T) {
+	first := testIdentity(t, true)
+	target := first.Target()
+	second := consistencyIdentity(t, target, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ports.PRStateOpen, "review-author")
+	firstKeys := consistencyEvidenceKeys(t, 40, 0, true)
+	secondKeys := consistencyEvidenceKeys(t, 20, 100, true)
+	budget := newCoordinatorBudget()
+	keysByHead := map[string][]consistencyEvidenceKey{
+		first.HeadSHA().String():  firstKeys,
+		second.HeadSHA().String(): secondKeys,
+	}
+	threadViewsByHead := make(map[string]*fakeThreadsView)
+	comments := inspectAdmissionCommentsSourceFunc(func(_ context.Context, identity ports.PRIdentity,
+		_ ports.ReviewCommentAdmission,
+	) (ports.ReviewCommentsView, error) {
+		budget.addRequests(1)
+		rest, threads := consistencyReviewViews(t, identity, keysByHead[identity.HeadSHA().String()])
+		threadViewsByHead[identity.HeadSHA().String()] = threads
+		return rest, nil
+	})
+	threads := inspectThreadsSourceFunc(func(_ context.Context, identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
+		budget.addRequests(1)
+		return threadViewsByHead[identity.HeadSHA().String()], nil
+	})
+	final := &consistencyFinalSource{
+		prReplies: []consistencyPRReply{
+			{observation: consistencyObservation(t, target, second.HeadSHA().String(), ports.PRStateOpen, "review-author")},
+			{observation: consistencyObservation(t, target, second.HeadSHA().String(), ports.PRStateOpen, "review-author")},
+		},
+		repoReply: []consistencyRepositoryReply{
+			{identity: consistencyRepository(t, target)},
+			{identity: consistencyRepository(t, target)},
+		},
+	}
+	var firstComparisonCalls, secondComparisonCalls atomic.Int32
+	comparisons := inspectComparisonSourceFunc(func(_ context.Context, _ ports.PublicRepositoryIdentity,
+		_, head domain.SHA,
+	) (ports.ComparisonView, error) {
+		budget.addRequests(1)
+		if head == first.HeadSHA() {
+			firstComparisonCalls.Add(1)
+		} else if head == second.HeadSHA() {
+			secondComparisonCalls.Add(1)
+		}
+		return nil, ports.NewComparisonError(ports.ComparisonFailureTransientTransport)
+	})
+	blobs := inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+		t.Fatal("file source ran without a verified comparison")
+		return nil, nil
+	})
+	coordinator := newConsistencyCoordinatorWithSources(t, budget, []ports.PRIdentity{first, second}, final,
+		comments, threads, comparisons, blobs, nil)
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if !result.Reportable() || result.AttemptCount() != 2 || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+		result.RecordCount() != len(secondKeys) {
+		t.Fatalf("restart result was not retained: reportable=%t attempts=%d consistency=%q records=%d diagnostics=%v",
+			result.Reportable(), result.AttemptCount(), result.HeadConsistency(), result.RecordCount(), result.Diagnostics())
+	}
+	if firstComparisonCalls.Load() != 40 || secondComparisonCalls.Load() != 10 {
+		t.Fatalf("per-attempt comparison limits multiplied: first=%d second=%d, want 40 and 10", firstComparisonCalls.Load(), secondComparisonCalls.Load())
+	}
+	limited := 0
+	for index := 0; index < result.RecordCount(); index++ {
+		record, ok := result.RecordAt(index)
+		if !ok {
+			t.Fatalf("record %d is unavailable", index)
+		}
+		if record.ResourceLimited() {
+			limited++
+		}
+	}
+	if limited != 10 {
+		t.Fatalf("resource-limited second-attempt records=%d, want 10 denied new pairs", limited)
+	}
+}
+
+func TestConsistencyCoordinatorKeepsFileGroupAdmissionAcrossRestart(t *testing.T) {
+	first := testIdentity(t, true)
+	target := first.Target()
+	second := consistencyIdentity(t, target, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ports.PRStateOpen, "review-author")
+	firstKeys := consistencyEvidenceKeys(t, 80, 0, false)
+	secondKeys := consistencyEvidenceKeys(t, 30, 0, false)
+	result, calls, budget, retainedAdmission, commentQuota := runConsistencyAdmissionScenario(t,
+		[]ports.PRIdentity{first, second}, [][]consistencyEvidenceKey{firstKeys, secondKeys},
+		[]domain.SHA{second.HeadSHA(), second.HeadSHA()}, ports.ComparisonFailureTransientTransport)
+	if !result.Reportable() || result.AttemptCount() != 2 || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+		result.RecordCount() != len(secondKeys) {
+		result.Release()
+		t.Fatalf("restart result was not retained: reportable=%t attempts=%d consistency=%q records=%d",
+			result.Reportable(), result.AttemptCount(), result.HeadConsistency(), result.RecordCount())
+	}
+	if calls[first.HeadSHA().String()] != 1 || calls[second.HeadSHA().String()] != 1 {
+		result.Release()
+		t.Fatalf("head SHA did not distinguish immutable comparison keys: calls=%v", calls)
+	}
+	limited := 0
+	for index := 0; index < result.RecordCount(); index++ {
+		record, ok := result.RecordAt(index)
+		if !ok {
+			t.Fatalf("record %d is unavailable", index)
+		}
+		if record.ResourceLimited() {
+			limited++
+		}
+	}
+	if limited != 10 {
+		result.Release()
+		t.Fatalf("resource-limited second-attempt records=%d, want 10 denied new groups", limited)
+	}
+	requests := result.InvocationRequests()
+	if requests.Total > MaximumInvocationHTTPRequests || requests.Attempts[1].RequestCountAtStart <= requests.Attempts[0].RequestCountAtStart ||
+		commentQuota.Admitted() != uint64(2*(len(firstKeys)+len(secondKeys))) {
+		result.Release()
+		t.Fatalf("shared request/comment accounting changed across restart: requests=%+v comments=%d",
+			requests, commentQuota.Admitted())
+	}
+	result.Release()
+	if retainedAdmission.Used() != 0 {
+		t.Fatalf("retained payload admission leaked after release: %d bytes", retainedAdmission.Used())
+	}
+	if budget.inspectBudget.Deadline() != budget.deadline {
+		t.Fatalf("invocation deadline changed: got=%v want=%v", budget.inspectBudget.Deadline(), budget.deadline)
+	}
+}
+
+func TestConsistencyCoordinatorReusesExactPairKeysWithoutRefundingFailures(t *testing.T) {
+	for _, failure := range []ports.ComparisonFailureKind{
+		ports.ComparisonFailureTransientTransport,
+		ports.ComparisonFailureCanceled,
+	} {
+		t.Run(string(failure), func(t *testing.T) {
+			first := testIdentity(t, true)
+			second := consistencyIdentity(t, first.Target(), first.HeadSHA().String(), ports.PRStateOpen, "review-author")
+			newHead, _ := domain.ParseSHA("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+			firstKeys := consistencyEvidenceKeys(t, 50, 0, true)
+			newPair := consistencyEvidenceKeys(t, 1, 100, true)[0]
+			secondKeys := []consistencyEvidenceKey{firstKeys[0], newPair}
+			result, calls, budget, retainedAdmission, commentQuota := runConsistencyAdmissionScenario(t,
+				[]ports.PRIdentity{first, second}, [][]consistencyEvidenceKey{firstKeys, secondKeys},
+				[]domain.SHA{newHead, second.HeadSHA()}, failure)
+			if !result.Reportable() || result.AttemptCount() != 2 || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+				result.RecordCount() != 2 || calls[first.HeadSHA().String()] != 51 {
+				result.Release()
+				t.Fatalf("exact admission was not reused or failed keys were refunded: reportable=%t attempts=%d consistency=%q records=%d calls=%v",
+					result.Reportable(), result.AttemptCount(), result.HeadConsistency(), result.RecordCount(), calls)
+			}
+			firstRecord, firstOK := result.RecordAt(0)
+			secondRecord, secondOK := result.RecordAt(1)
+			if !firstOK || !secondOK || firstRecord.ResourceLimited() || !secondRecord.ResourceLimited() {
+				result.Release()
+				t.Fatalf("exact admitted key and new key limitations = (%t,%t), want (false,true)",
+					firstOK && firstRecord.ResourceLimited(), secondOK && secondRecord.ResourceLimited())
+			}
+			if commentQuota.Admitted() != uint64(2*(len(firstKeys)+len(secondKeys))) || budget.RequestCount() > MaximumInvocationHTTPRequests {
+				result.Release()
+				t.Fatalf("comment/request admission changed: comments=%d requests=%d", commentQuota.Admitted(), budget.RequestCount())
+			}
+			result.Release()
+			if retainedAdmission.Used() != 0 {
+				t.Fatalf("retained payload admission leaked after %s: %d bytes", failure, retainedAdmission.Used())
+			}
+		})
+	}
+}
+
+func TestConsistencyCoordinatorDoesNotReuseComparisonPairAfterHeadChanges(t *testing.T) {
+	first := testIdentity(t, true)
+	newHead, _ := domain.ParseSHA("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	second := consistencyIdentity(t, first.Target(), newHead.String(), ports.PRStateOpen, "review-author")
+	firstKeys := consistencyEvidenceKeys(t, 50, 0, true)
+	secondKeys := []consistencyEvidenceKey{firstKeys[0]}
+	result, calls, _, retainedAdmission, _ := runConsistencyAdmissionScenario(t,
+		[]ports.PRIdentity{first, second}, [][]consistencyEvidenceKey{firstKeys, secondKeys},
+		[]domain.SHA{newHead, newHead}, ports.ComparisonFailureTransientTransport)
+	if !result.Reportable() || result.AttemptCount() != 2 || calls[first.HeadSHA().String()] != 50 ||
+		calls[second.HeadSHA().String()] != 0 || result.RecordCount() != 1 {
+		result.Release()
+		t.Fatalf("new head did not create a separately limited key: reportable=%t attempts=%d calls=%v records=%d",
+			result.Reportable(), result.AttemptCount(), calls, result.RecordCount())
+	}
+	record, ok := result.RecordAt(0)
+	if !ok || !record.ResourceLimited() {
+		result.Release()
+		t.Fatalf("different head SHA reused the exhausted old key: record=%+v ok=%t", record, ok)
+	}
+	result.Release()
+	if retainedAdmission.Used() != 0 {
+		t.Fatalf("retained payload admission leaked after head change: %d bytes", retainedAdmission.Used())
+	}
+}
+
+type consistencyEvidenceKey struct {
+	original domain.SHA
+	path     domain.RepoPath
+}
+
+func consistencyEvidenceKeys(t *testing.T, count, offset int, uniqueOriginals bool) []consistencyEvidenceKey {
+	t.Helper()
+	keys := make([]consistencyEvidenceKey, count)
+	for index := range keys {
+		originalIndex := offset + index + 1
+		if !uniqueOriginals {
+			originalIndex = offset + 1
+		}
+		original, err := domain.ParseSHA(fmt.Sprintf("%040x", originalIndex))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path, err := domain.NewRepoPath(fmt.Sprintf("src/evidence-%04d.go", index+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[index] = consistencyEvidenceKey{original: original, path: path}
+	}
+	return keys
+}
+
+func consistencyReviewViews(t *testing.T, identity ports.PRIdentity,
+	keys []consistencyEvidenceKey,
+) (*fakeCommentsView, *fakeThreadsView) {
+	t.Helper()
+	rest, threads := completeViews(identity)
+	rest.items = make([]ports.ReviewCommentObservation, 0, len(keys))
+	threads.threads = make([]ports.ReviewThreadObservation, 0, len(keys))
+	threads.nested = make([]ports.EnumerationCoverage, 0, len(keys))
+	threads.comments = make([]ports.ReviewThreadCommentObservation, 0, len(keys))
+	for index, key := range keys {
+		suffix := fmt.Sprintf("%04d", index+1)
+		id := fmt.Sprintf("%d", index+10)
+		nodeID := "opaque:root:" + suffix
+		threadID := "opaque:thread:" + suffix
+		comment := restRoot(id, nodeID, "root-author", index+1)
+		comment.Anchor.Fields.OriginalCommit = domain.KnownObservation(key.original)
+		comment.Anchor.Fields.Path = domain.KnownObservation(key.path)
+		comment.Anchor.Fields.OriginalLine = domain.KnownObservation[int64](1)
+		comment.Anchor.Fields.Range = domain.KnownObservation(domain.LineRange{Start: 1, End: 1})
+		rest.items = append(rest.items, comment)
+
+		threadObservation := thread(threadID, domain.KnownObservation(false), domain.KnownObservation(false))
+		threadObservation.Path = domain.KnownObservation(key.path)
+		threadObservation.OriginalLine = domain.KnownObservation[int64](1)
+		threadObservation.OriginalStartLine = domain.NullObservation[int64]()
+		threads.threads = append(threads.threads, threadObservation)
+		threads.nested = append(threads.nested, ports.EnumerationCoverageComplete)
+		graphqlComment := graphqlRoot(threadID, nodeID, "root-author", index+1)
+		graphqlComment.DatabaseID = domain.KnownObservation(id)
+		threads.comments = append(threads.comments, graphqlComment)
+	}
+	return rest, threads
+}
+
+func runConsistencyAdmissionScenario(t *testing.T, identities []ports.PRIdentity,
+	keySets [][]consistencyEvidenceKey, recheckedHeads []domain.SHA, failure ports.ComparisonFailureKind,
+) (*FinalizedResult, map[string]int, *coordinatorBudget, *inspectAdmission, ports.ReviewCommentAdmission) {
+	t.Helper()
+	if len(identities) != 2 || len(keySets) != 2 || len(recheckedHeads) != 2 {
+		t.Fatal("admission scenario requires exactly two attempts")
+	}
+	budget := newCoordinatorBudget()
+	initialDeadline := budget.Deadline()
+	commentQuotas := make([]ports.ReviewCommentAdmission, 0, 4)
+	var activeThreads *fakeThreadsView
+	var activeCommentCount int
+	commentSourceCalls := 0
+	comments := inspectAdmissionCommentsSourceFunc(func(_ context.Context, identity ports.PRIdentity,
+		admission ports.ReviewCommentAdmission,
+	) (ports.ReviewCommentsView, error) {
+		budget.addRequests(1)
+		attemptIndex := commentSourceCalls
+		commentSourceCalls++
+		if attemptIndex < 0 || attemptIndex >= len(keySets) {
+			t.Fatalf("no evidence keys for attempt %d", attemptIndex+1)
+		}
+		keys := keySets[attemptIndex]
+		for range keys {
+			if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
+				t.Fatal("synthetic REST comment exceeded the shared comment quota")
+			}
+		}
+		commentQuotas = append(commentQuotas, admission)
+		var threads *fakeThreadsView
+		var rest *fakeCommentsView
+		rest, threads = consistencyReviewViews(t, identity, keys)
+		activeThreads, activeCommentCount = threads, len(keys)
+		return rest, nil
+	})
+	threads := inspectAdmissionThreadsSourceFunc(func(_ context.Context, _ ports.PRIdentity,
+		admission ports.ReviewCommentAdmission,
+	) (ports.ReviewThreadsView, error) {
+		budget.addRequests(1)
+		for range activeCommentCount {
+			if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
+				t.Fatal("synthetic GraphQL comment exceeded the shared comment quota")
+			}
+		}
+		commentQuotas = append(commentQuotas, admission)
+		return activeThreads, nil
+	})
+	final := &consistencyFinalSource{
+		prReplies: []consistencyPRReply{
+			{observation: consistencyObservation(t, identities[0].Target(), recheckedHeads[0].String(), ports.PRStateOpen, "review-author")},
+			{observation: consistencyObservation(t, identities[0].Target(), recheckedHeads[1].String(), ports.PRStateOpen, "review-author")},
+		},
+		repoReply: []consistencyRepositoryReply{
+			{identity: consistencyRepository(t, identities[0].Target())},
+			{identity: consistencyRepository(t, identities[0].Target())},
+		},
+	}
+	var callsMu sync.Mutex
+	comparisonCalls := make(map[string]int)
+	comparisons := inspectComparisonSourceFunc(func(_ context.Context, _ ports.PublicRepositoryIdentity,
+		_, head domain.SHA,
+	) (ports.ComparisonView, error) {
+		budget.addRequests(1)
+		callsMu.Lock()
+		comparisonCalls[head.String()]++
+		callsMu.Unlock()
+		return nil, ports.NewComparisonError(failure)
+	})
+	blobs := inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+		t.Fatal("file source ran without a verified comparison")
+		return nil, nil
+	})
+	retainedAdmission := &inspectAdmission{limit: 32 << 20}
+	coordinator := newConsistencyCoordinatorWithSources(t, budget, identities, final, comments, threads,
+		comparisons, blobs, retainedAdmission)
+	result := coordinator.Inspect(context.Background(), identities[0].Target())
+	if len(commentQuotas) != 4 {
+		result.Release()
+		t.Fatalf("collected %d source quota references, want one shared instance per source per attempt", len(commentQuotas))
+	}
+	for index := 1; index < len(commentQuotas); index++ {
+		if commentQuotas[index] != commentQuotas[0] {
+			result.Release()
+			t.Fatal("restart replaced the invocation-wide comment quota")
+		}
+	}
+	if commentQuotas[0].Admitted() == 0 || budget.Deadline() != initialDeadline {
+		result.Release()
+		t.Fatalf("comment quota or original deadline changed: admitted=%d deadline=%v want=%v",
+			commentQuotas[0].Admitted(), budget.Deadline(), initialDeadline)
+	}
+	callsMu.Lock()
+	calls := make(map[string]int, len(comparisonCalls))
+	for head, count := range comparisonCalls {
+		calls[head] = count
+	}
+	callsMu.Unlock()
+	return result, calls, budget, retainedAdmission, commentQuotas[0]
 }
 
 func (source *consistencyFinalSource) GetFinalRepository(ctx context.Context, _ domain.Target) (ports.PublicRepositoryIdentity, error) {
@@ -61,15 +531,16 @@ func (source *consistencyFinalSource) GetFinalRepository(ctx context.Context, _ 
 
 type coordinatorBudget struct {
 	*inspectBudget
-	fits           bool
-	cancelAfterFit context.CancelFunc
-	beginErr       error
-	fitsCalls      int
-	beginCalls     int
-	fitRequests    []int
-	fitDurations   []time.Duration
-	beginRequests  []int
-	beginDurations []time.Duration
+	requestCountCalls atomic.Int64
+	fits              bool
+	cancelAfterFit    context.CancelFunc
+	beginErr          error
+	fitsCalls         int
+	beginCalls        int
+	fitRequests       []int
+	fitDurations      []time.Duration
+	beginRequests     []int
+	beginDurations    []time.Duration
 }
 
 func (budget *coordinatorBudget) addRequests(count int) {
@@ -79,6 +550,7 @@ func (budget *coordinatorBudget) addRequests(count int) {
 }
 
 func (budget *coordinatorBudget) RequestCount() int {
+	budget.requestCountCalls.Add(1)
 	return budget.inspectBudget.RequestCount()
 }
 
@@ -360,6 +832,164 @@ func TestConsistencyCoordinatorStableHeadFinalizesAfterPublicVisibility(t *testi
 	if requests := result.InvocationRequests(); requests.Total != 6 || requests.Attempts[0].FinalHeadRequests != 1 ||
 		requests.Attempts[0].FinalVisibilityRequests != 1 {
 		t.Fatalf("request accounting=%+v, want four ordinary requests and two final reads", requests)
+	}
+}
+
+func TestConsistencyCoordinatorAcceptsPartialAttemptBelowRestartEstimateFloor(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	budget.inspectBudget.deadline = time.Now().Add(inspectFinalizationReserve + 200*time.Millisecond)
+	final := &consistencyFinalSource{
+		prReplies: []consistencyPRReply{{observation: consistencyObservation(t, target, identity.HeadSHA().String(), ports.PRStateOpen, "author")}},
+		repoReply: []consistencyRepositoryReply{{identity: consistencyRepository(t, target)}},
+	}
+	dependencies := inspectTestDependencies(identity,
+		inspectAdmissionCommentsSourceFunc(func(context.Context, ports.PRIdentity, ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+			t.Fatal("ordinary collection started after its deadline")
+			return nil, nil
+		}),
+		inspectAdmissionThreadsSourceFunc(func(context.Context, ports.PRIdentity, ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+			t.Fatal("ordinary thread collection started after its deadline")
+			return nil, nil
+		}),
+		inspectComparisonSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
+			t.Fatal("comparison started without collection")
+			return nil, nil
+		}),
+		inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+			t.Fatal("file acquisition started without collection")
+			return nil, nil
+		}),
+		&inspectAdmission{limit: 32 << 20}, budget.inspectBudget)
+	dependencies.Invocation = budget
+	dependencies.Clock = inspectClock{now: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}
+	dependencies.PRSource = inspectPRSourceFunc(func(_ context.Context, got domain.Target) (ports.PRIdentity, error) {
+		budget.addRequests(2)
+		if !got.SameRepository(target) || got.PRNumber() != target.PRNumber() {
+			return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+		}
+		time.Sleep(250 * time.Millisecond)
+		return identity, nil
+	})
+	final.budget = budget
+	coordinator, err := NewConsistencyCoordinator(ConsistencyDependencies{Inspect: dependencies, FinalSource: final})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if !result.Reportable() || result.Outcome() != AttemptPartial || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+		result.Identity().HeadSHA() != identity.HeadSHA() || result.RecordCount() != 0 {
+		t.Fatalf("two-request partial attempt was not retained: reportable=%t outcome=%v consistency=%q identity=%v records=%d diagnostics=%v",
+			result.Reportable(), result.Outcome(), result.HeadConsistency(), result.Identity(), result.RecordCount(), result.InspectionDiagnostics())
+	}
+	requests := result.InvocationRequests()
+	if requests.Count != 1 || requests.Total != 4 || requests.Attempts[0].OrdinaryRequests != 2 ||
+		requests.Attempts[0].FinalHeadRequests != 1 || requests.Attempts[0].FinalVisibilityRequests != 1 {
+		t.Fatalf("actual request accounting = %+v, want 2 ordinary and both reserved final reads", requests)
+	}
+	if result.CollectionSummary().RESTCoverage != ports.CollectionCoverageUnknown ||
+		result.CollectionSummary().GraphQLCoverage != ports.CollectionCoverageUnknown {
+		t.Fatalf("unstarted collections have fabricated coverage: %+v", result.CollectionSummary())
+	}
+	if !hasInspectDiagnostic(result.InspectionDiagnostics(), InspectIssueDeadline) {
+		t.Fatalf("ordinary deadline limitation was lost: %v", result.InspectionDiagnostics())
+	}
+}
+
+func TestConsistencyCoordinatorAcceptsThreeRequestPartialWithUnstartedSecondCollection(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	budget.inspectBudget.deadline = time.Now().Add(inspectFinalizationReserve + 200*time.Millisecond)
+	final := &consistencyFinalSource{
+		prReplies: []consistencyPRReply{{observation: consistencyObservation(t, target, identity.HeadSHA().String(), ports.PRStateOpen, "author")}},
+		repoReply: []consistencyRepositoryReply{{identity: consistencyRepository(t, target)}},
+	}
+	dependencies := inspectTestDependencies(identity,
+		inspectAdmissionCommentsSourceFunc(func(context.Context, ports.PRIdentity, ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+			budget.addRequests(1)
+			time.Sleep(250 * time.Millisecond)
+			return nil, nil
+		}),
+		inspectAdmissionThreadsSourceFunc(func(context.Context, ports.PRIdentity, ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
+			t.Fatal("second collection source started after the first exhausted ordinary time")
+			return nil, nil
+		}),
+		inspectComparisonSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
+			t.Fatal("comparison started without collected records")
+			return nil, nil
+		}),
+		inspectBlobSourceFunc(func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
+			t.Fatal("file acquisition started without collected records")
+			return nil, nil
+		}),
+		&inspectAdmission{limit: 32 << 20}, budget.inspectBudget)
+	dependencies.Invocation = budget
+	dependencies.PRSource = inspectPRSourceFunc(func(_ context.Context, got domain.Target) (ports.PRIdentity, error) {
+		budget.addRequests(2)
+		if !got.SameRepository(target) || got.PRNumber() != target.PRNumber() {
+			return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+		}
+		return identity, nil
+	})
+	dependencies.Clock = inspectClock{now: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)}
+	final.budget = budget
+	coordinator, err := NewConsistencyCoordinator(ConsistencyDependencies{Inspect: dependencies, FinalSource: final})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if !result.Reportable() || result.Outcome() != AttemptPartial || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+		result.Identity().HeadSHA() != identity.HeadSHA() || final.repoCalls != 1 || !hasInspectDiagnostic(result.InspectionDiagnostics(), InspectIssueDeadline) {
+		t.Fatalf("three-request partial attempt lost identity or finalization: reportable=%t outcome=%v consistency=%q diagnostics=%v",
+			result.Reportable(), result.Outcome(), result.HeadConsistency(), result.InspectionDiagnostics())
+	}
+	requests := result.InvocationRequests()
+	if requests.Total != 5 || requests.Attempts[0].OrdinaryRequests != 3 || requests.Attempts[0].FinalHeadRequests != 1 ||
+		requests.Attempts[0].FinalVisibilityRequests != 1 {
+		t.Fatalf("actual three-request accounting = %+v", requests)
+	}
+}
+
+func TestConsistencyCoordinatorRetainsPartialSecondAttemptAfterRestart(t *testing.T) {
+	first := testIdentity(t, true)
+	target := first.Target()
+	second := consistencyIdentity(t, target, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ports.PRStateOpen, "author")
+	budget := newCoordinatorBudget()
+	final := &consistencyFinalSource{
+		prReplies: []consistencyPRReply{
+			{observation: consistencyObservation(t, target, second.HeadSHA().String(), ports.PRStateOpen, "author")},
+			{observation: consistencyObservation(t, target, second.HeadSHA().String(), ports.PRStateOpen, "author")},
+		},
+		repoReply: []consistencyRepositoryReply{
+			{identity: consistencyRepository(t, target)},
+			{identity: consistencyRepository(t, target)},
+		},
+	}
+	comments := inspectAdmissionCommentsSourceFunc(func(context.Context, ports.PRIdentity, ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
+		budget.addRequests(1)
+		return nil, ports.NewReviewCollectionError(ports.CollectionFailureRateLimited, "rate_limited", false)
+	})
+	coordinator := newConsistencyCoordinatorWithSources(t, budget, []ports.PRIdentity{first, second}, final,
+		comments, nil, nil, nil, nil)
+	result := coordinator.Inspect(context.Background(), target)
+	defer result.Release()
+	if !result.Reportable() || result.Outcome() != AttemptPartial || result.HeadConsistency() != ConsistencyMatchedOnRecheck ||
+		result.AttemptCount() != 2 || !result.RestartPerformed() || result.Identity().HeadSHA() != second.HeadSHA() {
+		t.Fatalf("valid partial second attempt was not retained: reportable=%t outcome=%v consistency=%q attempts=%d restarted=%t identity=%v diagnostics=%v",
+			result.Reportable(), result.Outcome(), result.HeadConsistency(), result.AttemptCount(), result.RestartPerformed(), result.Identity(), result.Diagnostics())
+	}
+	requests := result.InvocationRequests()
+	if requests.Count != 2 || requests.Total != 12 || requests.Attempts[0].OrdinaryRequests != 4 ||
+		requests.Attempts[1].OrdinaryRequests != 4 || requests.Attempts[1].RequestCountAtStart != 6 {
+		t.Fatalf("restart accounting reset or invented request counts: %+v", requests)
+	}
+	if result.CollectionSummary().RESTCoverage != ports.CollectionCoverageUnknown ||
+		result.CollectionSummary().GraphQLCoverage != ports.CollectionCoverageUnknown {
+		t.Fatalf("incomplete collection became complete after restart: %+v", result.CollectionSummary())
 	}
 }
 
@@ -857,14 +1487,18 @@ func TestConsistencyCoordinatorReuseDoesNotReleaseActiveInvocationCache(t *testi
 		t.Fatal("first invocation did not enter its initial acquisition")
 	}
 	sharedCache := coordinator.cache
-	second := coordinator.Inspect(context.Background(), target)
-	secondDiagnostics := second.Diagnostics()
-	if second.Reportable() || len(secondDiagnostics) != 1 || secondDiagnostics[0].Code != ConsistencyIssueInvocationAlreadyUsed {
-		close(proceed)
+	requestCountCalls := budget.requestCountCalls.Load()
+	for index := 0; index < 2; index++ {
+		second := coordinator.Inspect(context.Background(), target)
+		secondDiagnostics := second.Diagnostics()
+		if second.Reportable() || len(secondDiagnostics) != 1 || secondDiagnostics[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+			second.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != requestCountCalls {
+			close(proceed)
+			second.Release()
+			t.Fatal("coordinator reuse did not return a fixed, zero-accounting fatal result")
+		}
 		second.Release()
-		t.Fatal("coordinator reuse did not return a bounded fatal result")
 	}
-	second.Release()
 	sharedCache.mu.Lock()
 	releasedDuringFirst := sharedCache.released
 	sharedCache.mu.Unlock()
@@ -878,6 +1512,152 @@ func TestConsistencyCoordinatorReuseDoesNotReleaseActiveInvocationCache(t *testi
 	if !first.Reportable() || first.HeadConsistency() != ConsistencyMatchedOnRecheck {
 		t.Fatalf("first invocation was damaged by rejected reuse: reportable=%v consistency=%q diagnostics=%v",
 			first.Reportable(), first.HeadConsistency(), first.Diagnostics())
+	}
+	postCompletionRequestCountCalls := budget.requestCountCalls.Load()
+	repeated := coordinator.Inspect(context.Background(), target)
+	defer repeated.Release()
+	if repeated.Reportable() || len(repeated.Diagnostics()) != 1 ||
+		repeated.Diagnostics()[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+		repeated.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != postCompletionRequestCountCalls {
+		t.Fatal("post-completion reuse read invocation state or returned a nonfixed result")
+	}
+}
+
+func TestConsistencyCoordinatorReuseDuringSuccessfulFinalizationHasOneResultOwner(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	coordinator := newConsistencyCoordinatorForTest(t, budget, []ports.PRIdentity{identity}, &consistencyFinalSource{budget: budget})
+	gate := &consistencyGatedClock{entered: make(chan struct{}), proceed: make(chan struct{}),
+		now: time.Date(2026, 12, 3, 10, 0, 7, 0, time.UTC)}
+	coordinator.finalSource = consistencyFinalSourceFuncs{
+		pr: func(context.Context, domain.Target) (ports.PRObservation, error) {
+			budget.addRequests(1)
+			return consistencyObservation(t, target, identity.HeadSHA().String(), ports.PRStateOpen, "reviewproof-test"), nil
+		},
+		repo: func(context.Context, domain.Target) (ports.PublicRepositoryIdentity, error) {
+			budget.addRequests(1)
+			coordinator.clock = gate
+			return consistencyRepository(t, target), nil
+		},
+	}
+	sharedCache := coordinator.cache
+	firstDone := make(chan *FinalizedResult, 1)
+	go func() { firstDone <- coordinator.Inspect(context.Background(), target) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		close(gate.proceed)
+		t.Fatal("successful invocation did not reach finalization")
+	}
+	requestCountCalls := budget.requestCountCalls.Load()
+	rejected := coordinator.Inspect(context.Background(), target)
+	if rejected.Reportable() || len(rejected.Diagnostics()) != 1 ||
+		rejected.Diagnostics()[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+		rejected.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != requestCountCalls {
+		rejected.Release()
+		close(gate.proceed)
+		t.Fatal("concurrent finalization reuse read the active invocation or returned a nonfixed result")
+	}
+	rejected.Release()
+	if coordinator.cache != sharedCache {
+		close(gate.proceed)
+		t.Fatal("rejected finalization reuse took ownership of the active cache")
+	}
+	sharedCache.mu.Lock()
+	releasedDuringFinish := sharedCache.released
+	sharedCache.mu.Unlock()
+	if releasedDuringFinish {
+		close(gate.proceed)
+		t.Fatal("rejected finalization reuse released the active cache")
+	}
+	close(gate.proceed)
+	first := <-firstDone
+	defer first.Release()
+	if !first.Reportable() || first.HeadConsistency() != ConsistencyMatchedOnRecheck {
+		t.Fatalf("concurrent reuse displaced the sole reportable result: reportable=%v consistency=%q diagnostics=%v",
+			first.Reportable(), first.HeadConsistency(), first.Diagnostics())
+	}
+	postCompletionRequestCountCalls := budget.requestCountCalls.Load()
+	repeated := coordinator.Inspect(context.Background(), target)
+	defer repeated.Release()
+	if repeated.Reportable() || len(repeated.Diagnostics()) != 1 ||
+		repeated.Diagnostics()[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+		repeated.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != postCompletionRequestCountCalls {
+		t.Fatal("post-success reuse changed invocation accounting or exposed another reportable result")
+	}
+}
+
+func TestConsistencyCoordinatorReuseDuringFatalCleanupHasFixedResult(t *testing.T) {
+	identity := testIdentity(t, true)
+	target := identity.Target()
+	budget := newCoordinatorBudget()
+	coordinator := newConsistencyCoordinatorForTest(t, budget, []ports.PRIdentity{identity}, &consistencyFinalSource{budget: budget})
+	gate := &consistencyGatedClock{entered: make(chan struct{}), proceed: make(chan struct{}),
+		now: time.Date(2026, 12, 3, 10, 0, 8, 0, time.UTC)}
+	coordinator.finalSource = consistencyFinalSourceFuncs{
+		pr: func(context.Context, domain.Target) (ports.PRObservation, error) {
+			budget.addRequests(1)
+			coordinator.clock = gate
+			return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
+		},
+		repo: func(context.Context, domain.Target) (ports.PublicRepositoryIdentity, error) {
+			t.Fatal("fatal head read continued to visibility")
+			return ports.PublicRepositoryIdentity{}, nil
+		},
+	}
+	sharedCache := coordinator.cache
+	firstDone := make(chan *FinalizedResult, 1)
+	go func() { firstDone <- coordinator.Inspect(context.Background(), target) }()
+	select {
+	case <-gate.entered:
+	case <-time.After(2 * time.Second):
+		close(gate.proceed)
+		t.Fatal("fatal invocation did not enter cleanup")
+	}
+	if coordinator.cache != nil {
+		close(gate.proceed)
+		t.Fatal("fatal cleanup gate ran before the coordinator detached its cache")
+	}
+	sharedCache.mu.Lock()
+	releasedBeforeCleanupResumed := sharedCache.released
+	sharedCache.mu.Unlock()
+	if releasedBeforeCleanupResumed {
+		close(gate.proceed)
+		t.Fatal("fatal cleanup released its cache before the gate")
+	}
+	requestCountCalls := budget.requestCountCalls.Load()
+	rejected := coordinator.Inspect(context.Background(), target)
+	if rejected.Reportable() || len(rejected.Diagnostics()) != 1 ||
+		rejected.Diagnostics()[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+		rejected.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != requestCountCalls {
+		rejected.Release()
+		close(gate.proceed)
+		t.Fatalf("reuse during fatal cleanup did not return the fixed invocation-used result: %v", rejected.Diagnostics())
+	}
+	rejected.Release()
+	sharedCache.mu.Lock()
+	releasedByRejectedCall := sharedCache.released
+	sharedCache.mu.Unlock()
+	if releasedByRejectedCall {
+		close(gate.proceed)
+		t.Fatal("rejected fatal-cleanup reuse released the first invocation's cache")
+	}
+	close(gate.proceed)
+	first := <-firstDone
+	defer first.Release()
+	if first.Reportable() || first.Outcome() != AttemptFatal || len(first.Diagnostics()) != 1 ||
+		first.Diagnostics()[0].Code != ConsistencyIssueFinalHeadObservationInvalid {
+		t.Fatalf("fatal owner returned an unexpected result: reportable=%v outcome=%v diagnostics=%v",
+			first.Reportable(), first.Outcome(), first.Diagnostics())
+	}
+	postFatalRequestCountCalls := budget.requestCountCalls.Load()
+	repeated := coordinator.Inspect(context.Background(), target)
+	defer repeated.Release()
+	if repeated.Reportable() || len(repeated.Diagnostics()) != 1 ||
+		repeated.Diagnostics()[0].Code != ConsistencyIssueInvocationAlreadyUsed ||
+		repeated.InvocationRequests() != (InvocationRequestAccounting{}) || budget.requestCountCalls.Load() != postFatalRequestCountCalls {
+		t.Fatal("post-fatal reuse read invocation state or returned another result owner")
 	}
 }
 
@@ -1142,7 +1922,8 @@ func TestFinalizedResultConsistencyReasonContractAndReleasedAccessors(t *testing
 				clock: inspectClock{now: time.Date(2026, 12, 3, 10, 0, 5, 0, time.UTC)}, cache: attempt.cache}
 			accounting := InvocationRequestAccounting{Count: 1, Attempts: [2]AttemptRequestAccounting{{
 				AttemptNumber: 1, RequestCountAtStart: 0, OrdinaryRequests: 4,
-				FinalHeadRequests: 1, FinalVisibilityRequests: 1,
+				FinalHeadInvocations: 1, FinalHeadRequests: 1,
+				FinalVisibilityInvocations: 1, FinalVisibilityRequests: 1,
 			}}}
 			var rechecked domain.Observation[domain.SHA]
 			var observedAt time.Time
@@ -1188,6 +1969,106 @@ func TestFinalizedResultConsistencyReasonContractAndReleasedAccessors(t *testing
 		t.Fatal("pending result masqueraded as finalized")
 	}
 	pending.Release()
+}
+
+var finalizedRecordBenchmarkSink AttemptRecord
+
+func BenchmarkFinalizedResultRecordTraversal(b *testing.B) {
+	for _, consistency := range []HeadConsistency{
+		ConsistencyMatchedOnRecheck, ConsistencyChanged, ConsistencyUnverified,
+	} {
+		for _, count := range []int{100, 500, 2000} {
+			b.Run(fmt.Sprintf("%s/records_%d", consistency, count), func(b *testing.B) {
+				result := newFinalizedResultForBenchmark(b, count, consistency)
+				defer result.Release()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for iteration := 0; iteration < b.N; iteration++ {
+					for index := 0; index < result.RecordCount(); index++ {
+						record, ok := result.RecordAt(index)
+						if !ok {
+							b.Fatal("finalized record traversal failed")
+						}
+						finalizedRecordBenchmarkSink = record
+					}
+				}
+			})
+		}
+	}
+}
+
+func newFinalizedResultForBenchmark(b *testing.B, recordCount int, consistency HeadConsistency) *FinalizedResult {
+	b.Helper()
+	target, err := domain.NewTarget("owner", "repo", 17)
+	if err != nil {
+		b.Fatal(err)
+	}
+	repository, err := ports.NewPublicRepositoryIdentity(target)
+	if err != nil {
+		b.Fatal(err)
+	}
+	head, err := domain.ParseSHA("0123456789abcdef0123456789abcdef01234567")
+	if err != nil {
+		b.Fatal(err)
+	}
+	author, err := ports.NewAuthorLogin("review-author")
+	if err != nil {
+		b.Fatal(err)
+	}
+	observedAt := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	observation, err := ports.NewPRObservation(target, ports.PRStateOpen, author, head, observedAt)
+	if err != nil {
+		b.Fatal(err)
+	}
+	identity, err := ports.NewPRIdentity(repository, observation)
+	if err != nil {
+		b.Fatal(err)
+	}
+	budget := &coordinatorBudget{inspectBudget: &inspectBudget{
+		deadline: observedAt.Add(time.Minute), requests: 6,
+	}, fits: true}
+	started := observedAt.Add(-time.Second)
+	attempt := &AttemptResult{
+		mu: &sync.RWMutex{}, Status: AttemptComplete, Finalization: FinalizationPending,
+		identity: identity, captureStartedAt: started, captureFinishedAt: observedAt,
+		requestCountAtStart: 0, requestCountAtEnd: 4, invocation: budget,
+		cache: newInspectCache(nil), cacheBorrowed: true, release: &attemptReleaseState{},
+		records: make([]attemptRecordData, recordCount),
+	}
+	accounting := InvocationRequestAccounting{Count: 1, InitialRequestCount: 0, Total: 6,
+		Attempts: [2]AttemptRequestAccounting{{
+			AttemptNumber: 1, RequestCountAtStart: 0, OrdinaryRequests: 4,
+			FinalHeadInvocations: 1, FinalHeadRequests: 1,
+			FinalVisibilityInvocations: 1, FinalVisibilityRequests: 1,
+		}}}
+	coordinator := &ConsistencyCoordinator{invocation: budget, clock: inspectClock{now: observedAt},
+		cache: newInspectCache(nil)}
+	var rechecked domain.Observation[domain.SHA]
+	finalHeadAt := observedAt
+	var reasons []ConsistencyReason
+	switch consistency {
+	case ConsistencyMatchedOnRecheck:
+		rechecked = domain.KnownObservation(head)
+	case ConsistencyChanged:
+		changedHead, err := domain.ParseSHA("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+		if err != nil {
+			b.Fatal(err)
+		}
+		rechecked = domain.KnownObservation(changedHead)
+		reasons = []ConsistencyReason{ConsistencyReasonHeadChanged}
+	case ConsistencyUnverified:
+		finalHeadAt = time.Time{}
+		reasons = []ConsistencyReason{ConsistencyReasonHeadRecheckFailed}
+	default:
+		b.Fatalf("unsupported benchmark consistency %q", consistency)
+	}
+	result := coordinator.finish(attempt, 1, accounting, started, consistency,
+		rechecked, finalHeadAt, reasons, nil, true, RestartAdmissionDiagnostics{State: RestartNotRequired})
+	if !result.Reportable() {
+		result.Release()
+		b.Fatal("benchmark fixture did not produce a valid finalized result")
+	}
+	return result
 }
 
 func mustSHAForConsistencyTest(t *testing.T, value string) domain.SHA {

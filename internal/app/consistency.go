@@ -40,26 +40,28 @@ func NewConsistencyCoordinator(dependencies ConsistencyDependencies) (*Consisten
 		invocation:  dependencies.Inspect.Invocation,
 		clock:       dependencies.Inspect.Clock,
 		cache:       newInspectCache(dependencies.Inspect.Admission),
+		admission:   newInspectInvocationAdmission(),
 	}, nil
 }
 
 // Inspect runs one C16 pinned attempt, the mandatory final PR and visibility
 // reads, and at most one restart admitted by the same invocation budget.
 func (coordinator *ConsistencyCoordinator) Inspect(ctx context.Context, target domain.Target) *FinalizedResult {
-	if coordinator == nil || coordinator.inspector == nil || coordinator.finalSource == nil ||
-		coordinator.invocation == nil || coordinator.clock == nil || coordinator.cache == nil {
+	if coordinator == nil {
 		return fatalFinalizedResult(nil, nil, 0, InvocationRequestAccounting{}, time.Time{},
 			ConsistencyIssueInvalidAttempt)
 	}
 	if !coordinator.started.CompareAndSwap(false, true) {
-		accounting := InvocationRequestAccounting{}
-		if coordinator.invocation != nil {
-			accounting.Total = coordinator.invocation.RequestCount()
-		}
-		return fatalFinalizedResult(nil, nil, 0, accounting, time.Time{}, ConsistencyIssueInvocationAlreadyUsed)
+		return fatalFinalizedResult(nil, nil, 0, InvocationRequestAccounting{}, time.Time{},
+			ConsistencyIssueInvocationAlreadyUsed)
+	}
+	if coordinator.inspector == nil || coordinator.finalSource == nil || coordinator.invocation == nil ||
+		coordinator.clock == nil || coordinator.cache == nil || coordinator.admission == nil {
+		return coordinator.fatal(nil, 0, InvocationRequestAccounting{}, time.Time{},
+			ConsistencyIssueInvalidAttempt, RestartAdmissionDiagnostics{State: RestartNotRequired})
 	}
 
-	first := coordinator.inspector.inspect(ctx, target, coordinator.cache)
+	first := coordinator.inspector.inspect(ctx, target, coordinator.cache, coordinator.admission)
 	firstStarted, _ := first.CaptureInterval()
 	if !coordinator.validAttempt(first, target) {
 		return coordinator.fatal(first, 1, coordinator.initialAccounting(first), firstStarted,
@@ -125,7 +127,7 @@ func (coordinator *ConsistencyCoordinator) Inspect(ctx context.Context, target d
 	first.Release()
 
 	restartAdmission.State = RestartPerformed
-	second := coordinator.inspector.inspect(ctx, target, coordinator.cache)
+	second := coordinator.inspector.inspect(ctx, target, coordinator.cache, coordinator.admission)
 	coordinator.recordAttempt(&accounting, 1, second)
 	if !coordinator.validAttempt(second, target) {
 		return coordinator.fatal(second, 2, accounting, firstStarted, ConsistencyIssueInvalidAttempt,
@@ -237,6 +239,9 @@ func restartAdmissionEstimate(attempt *AttemptResult) (int, time.Duration, bool)
 
 func (coordinator *ConsistencyCoordinator) initialAccounting(attempt *AttemptResult) InvocationRequestAccounting {
 	var accounting InvocationRequestAccounting
+	if attempt != nil {
+		accounting.InitialRequestCount, _ = attempt.RequestCounts()
+	}
 	coordinator.recordAttempt(&accounting, 0, attempt)
 	return accounting
 }
@@ -263,20 +268,30 @@ func (coordinator *ConsistencyCoordinator) recordAttempt(accounting *InvocationR
 func (coordinator *ConsistencyCoordinator) readFinalHead(ctx context.Context, target domain.Target,
 	accounting *InvocationRequestAccounting, index int,
 ) finalHeadCheck {
+	if accounting != nil && index >= 0 && index < len(accounting.Attempts) {
+		accounting.Attempts[index].FinalHeadInvocations = 1
+	}
 	before := coordinator.invocation.RequestCount()
 	observation, err := coordinator.finalSource.GetFinalPR(ctx, target)
 	after := coordinator.invocation.RequestCount()
-	if index >= 0 && index < len(accounting.Attempts) {
-		accounting.Attempts[index].FinalHeadRequests = requestDelta(before, after)
+	delta, validDelta := admittedRequestDelta(before, after)
+	if accounting != nil && index >= 0 && index < len(accounting.Attempts) && validDelta {
+		accounting.Attempts[index].FinalHeadRequests = delta
 	}
-	if requestDelta(before, after) != 1 {
+	if !validDelta || delta > 1 {
 		return finalHeadCheck{diagnostic: ConsistencyIssueFinalHeadObservationInvalid, fatal: true}
 	}
 	if err != nil {
 		if fatalFinalHeadFailure(err) {
 			return finalHeadCheck{diagnostic: ConsistencyIssueFinalHeadObservationInvalid, fatal: true}
 		}
+		if delta == 0 && accounting != nil && index >= 0 && index < len(accounting.Attempts) {
+			accounting.Attempts[index].FinalHeadRecoverableWithoutAdmission = true
+		}
 		return finalHeadCheck{err: err}
+	}
+	if delta != 1 {
+		return finalHeadCheck{diagnostic: ConsistencyIssueFinalHeadObservationInvalid, fatal: true}
 	}
 	if !observation.Valid() {
 		return finalHeadCheck{diagnostic: ConsistencyIssueFinalHeadObservationInvalid, fatal: true}
@@ -306,13 +321,17 @@ func fatalFinalHeadFailure(err error) bool {
 func (coordinator *ConsistencyCoordinator) readFinalVisibility(ctx context.Context, target domain.Target,
 	accounting *InvocationRequestAccounting, index int,
 ) (bool, ConsistencyDiagnosticCode) {
+	if accounting != nil && index >= 0 && index < len(accounting.Attempts) {
+		accounting.Attempts[index].FinalVisibilityInvocations = 1
+	}
 	before := coordinator.invocation.RequestCount()
 	identity, err := coordinator.finalSource.GetFinalRepository(ctx, target)
 	after := coordinator.invocation.RequestCount()
-	if index >= 0 && index < len(accounting.Attempts) {
-		accounting.Attempts[index].FinalVisibilityRequests = requestDelta(before, after)
+	delta, validDelta := admittedRequestDelta(before, after)
+	if accounting != nil && index >= 0 && index < len(accounting.Attempts) && validDelta {
+		accounting.Attempts[index].FinalVisibilityRequests = delta
 	}
-	if requestDelta(before, after) != 1 {
+	if !validDelta || delta != 1 {
 		return false, ConsistencyIssueFinalVisibilityUnavailable
 	}
 	if err != nil {
@@ -327,11 +346,11 @@ func (coordinator *ConsistencyCoordinator) readFinalVisibility(ctx context.Conte
 	return true, ""
 }
 
-func requestDelta(before, after int) int {
+func admittedRequestDelta(before, after int) (int, bool) {
 	if before < 0 || after < before {
-		return 0
+		return 0, false
 	}
-	return after - before
+	return after - before, true
 }
 
 func (coordinator *ConsistencyCoordinator) finish(attempt *AttemptResult, attemptCount int,
@@ -368,7 +387,7 @@ func (coordinator *ConsistencyCoordinator) finish(attempt *AttemptResult, attemp
 		requests: accounting, captureStartedAt: captureStarted, captureFinishedAt: captureFinished,
 		release: &finalizedReleaseState{},
 	}
-	if !result.Reportable() {
+	if !result.validateAndCachePublication() {
 		result.Release()
 		return coordinator.fatal(nil, attemptCount, accounting, captureStarted, ConsistencyIssueInvalidAttempt, restart)
 	}

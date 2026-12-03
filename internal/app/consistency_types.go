@@ -28,6 +28,7 @@ type ConsistencyCoordinator struct {
 	invocation  InvocationBudget
 	clock       InspectClock
 	cache       *inspectCache
+	admission   *inspectInvocationAdmission
 	started     atomic.Bool
 }
 
@@ -88,17 +89,21 @@ type ConsistencyDiagnostic struct {
 }
 
 type AttemptRequestAccounting struct {
-	AttemptNumber           int
-	RequestCountAtStart     int
-	OrdinaryRequests        int
-	FinalHeadRequests       int
-	FinalVisibilityRequests int
+	AttemptNumber                        int
+	RequestCountAtStart                  int
+	OrdinaryRequests                     int
+	FinalHeadInvocations                 int
+	FinalHeadRequests                    int
+	FinalHeadRecoverableWithoutAdmission bool
+	FinalVisibilityInvocations           int
+	FinalVisibilityRequests              int
 }
 
 type InvocationRequestAccounting struct {
-	Attempts [2]AttemptRequestAccounting
-	Count    int
-	Total    int
+	Attempts            [2]AttemptRequestAccounting
+	Count               int
+	InitialRequestCount int
+	Total               int
 }
 
 type finalizedReleaseState struct {
@@ -129,6 +134,7 @@ type FinalizedResult struct {
 	requests            InvocationRequestAccounting
 	captureStartedAt    time.Time
 	captureFinishedAt   time.Time
+	validated           bool
 	release             *finalizedReleaseState
 }
 
@@ -147,6 +153,20 @@ func (result *FinalizedResult) Reportable() bool {
 	}
 	result.mutex().RLock()
 	defer result.mutex().RUnlock()
+	return result.validated && !result.release.released.Load()
+}
+
+func (result *FinalizedResult) validateAndCachePublication() bool {
+	if result == nil || result.release == nil || result.release.released.Load() {
+		return false
+	}
+	result.mutex().Lock()
+	defer result.mutex().Unlock()
+	result.validated = result.validForPublicationLocked()
+	return result.validated
+}
+
+func (result *FinalizedResult) validForPublicationLocked() bool {
 	if result.attempt == nil || !result.attempt.Retained() || !result.publicConfirmed ||
 		result.finalization == FinalizationPending || result.finalization == FinalizationUnknown ||
 		result.finalization == FinalizationFatal || result.status == AttemptFatal ||
@@ -177,29 +197,44 @@ func (result *FinalizedResult) Reportable() bool {
 }
 
 func (result *FinalizedResult) finalReadAccountingValid() bool {
-	if result.attemptCount < 1 || result.attemptCount > 2 || result.requests.Count != result.attemptCount {
+	if result.attemptCount < 1 || result.attemptCount > 2 || result.requests.Count != result.attemptCount ||
+		result.requests.InitialRequestCount < 0 || result.requests.Total < result.requests.InitialRequestCount ||
+		result.requests.Total > MaximumInvocationHTTPRequests {
 		return false
 	}
 	maximumInt := int(^uint(0) >> 1)
-	previousAttemptEnd := 0
-	finalRequestEnd := 0
+	expectedRequestStart := result.requests.InitialRequestCount
 	for index := 0; index < result.attemptCount; index++ {
 		attempt := result.requests.Attempts[index]
-		if attempt.AttemptNumber != index+1 || attempt.RequestCountAtStart < 0 ||
-			attempt.OrdinaryRequests < minimumRestartOrdinaryRequests ||
-			attempt.FinalHeadRequests != 1 || attempt.FinalVisibilityRequests != 1 ||
-			attempt.RequestCountAtStart < previousAttemptEnd ||
+		if attempt.AttemptNumber != index+1 || attempt.RequestCountAtStart != expectedRequestStart ||
+			attempt.OrdinaryRequests < 0 || attempt.FinalHeadInvocations != 1 ||
+			attempt.FinalVisibilityInvocations != 1 || attempt.FinalVisibilityRequests != 1 ||
+			attempt.FinalHeadRequests < 0 || attempt.FinalHeadRequests > 1 ||
+			attempt.FinalHeadRequests == 0 && (!attempt.FinalHeadRecoverableWithoutAdmission ||
+				result.consistency != ConsistencyUnverified) ||
+			attempt.FinalHeadRequests == 1 && attempt.FinalHeadRecoverableWithoutAdmission ||
 			attempt.OrdinaryRequests > maximumInt-attempt.RequestCountAtStart {
 			return false
 		}
 		ordinaryEnd := attempt.RequestCountAtStart + attempt.OrdinaryRequests
-		if ordinaryEnd > maximumInt-2 {
+		if ordinaryEnd > maximumInt-attempt.FinalHeadRequests {
 			return false
 		}
-		finalRequestEnd = ordinaryEnd + 2
-		previousAttemptEnd = finalRequestEnd
+		headEnd := ordinaryEnd + attempt.FinalHeadRequests
+		if headEnd > maximumInt-attempt.FinalVisibilityRequests {
+			return false
+		}
+		expectedRequestStart = headEnd + attempt.FinalVisibilityRequests
+		if expectedRequestStart > MaximumInvocationHTTPRequests {
+			return false
+		}
 	}
-	return result.requests.Total >= finalRequestEnd
+	for index := result.attemptCount; index < len(result.requests.Attempts); index++ {
+		if result.requests.Attempts[index] != (AttemptRequestAccounting{}) {
+			return false
+		}
+	}
+	return result.requests.Total == expectedRequestStart
 }
 
 func (result *FinalizedResult) recordsHaveReason(reason ConsistencyReason) bool {
@@ -443,6 +478,7 @@ func (result *FinalizedResult) Release() {
 		result.requests = InvocationRequestAccounting{}
 		result.captureStartedAt = time.Time{}
 		result.captureFinishedAt = time.Time{}
+		result.validated = false
 		result.mu.Unlock()
 		if attempt != nil {
 			attempt.Release()
