@@ -79,6 +79,10 @@ type AttemptFinalization uint8
 const (
 	FinalizationUnknown AttemptFinalization = iota
 	FinalizationPending
+	FinalizationMatchedOnRecheck
+	FinalizationChanged
+	FinalizationUnverified
+	FinalizationFatal
 )
 
 type InspectDiagnosticCode string
@@ -211,17 +215,18 @@ type AttemptRecord struct {
 }
 
 type attemptRecordData struct {
-	review            LogicalReviewRecord
-	evidence          domain.Evidence
-	comparison        ComparisonSummary
-	originalFile      FileEvidenceSummary
-	headFile          FileEvidenceSummary
-	destinationFile   FileEvidenceSummary
-	fileContentEqual  domain.Observation[bool]
-	patchResult       domain.PatchResult
-	patchFailure      patch.VerificationFailure
-	patchVerification domain.PatchVerification
-	resourceLimited   bool
+	review             LogicalReviewRecord
+	evidence           domain.Evidence
+	comparison         ComparisonSummary
+	originalFile       FileEvidenceSummary
+	headFile           FileEvidenceSummary
+	destinationFile    FileEvidenceSummary
+	fileContentEqual   domain.Observation[bool]
+	patchResult        domain.PatchResult
+	patchFailure       patch.VerificationFailure
+	patchVerification  domain.PatchVerification
+	resourceLimited    bool
+	consistencyReasons []ConsistencyReason
 }
 
 func (attemptRecordData) String() string   { return "attemptRecordData(<review omitted>)" }
@@ -317,6 +322,15 @@ func (record AttemptRecord) ResourceLimited() (result bool) {
 	return result
 }
 
+// ConsistencyReasons returns detached C17 limitations for this retained
+// record. It is empty on stable results and unavailable after handle invalidation.
+func (record AttemptRecord) ConsistencyReasons() (result []ConsistencyReason) {
+	record.withRecord(func(data *attemptRecordData) {
+		result = append([]ConsistencyReason(nil), data.consistencyReasons...)
+	})
+	return result
+}
+
 type attemptReleaseState struct {
 	once     sync.Once
 	released atomic.Bool
@@ -394,6 +408,7 @@ type AttemptResult struct {
 	diagnostics         []InspectDiagnostic
 	resultLease         ports.ReconciliationLease
 	cache               *inspectCache
+	cacheBorrowed       bool
 	invocation          InvocationBudget
 	release             *attemptReleaseState
 }
@@ -568,13 +583,24 @@ func (result *AttemptResult) InvocationBudget() InvocationBudget {
 // identity, platform state, anchors, and source provenance while replacing all
 // endpoint-derived structural conclusions with unknown evidence.
 func (result *AttemptResult) ClearStructuralEvidence() {
+	result.clearStructuralEvidence(ConsistencyReasonNone, false, true)
+}
+
+func (result *AttemptResult) invalidateForConsistency(reason ConsistencyReason) bool {
+	if reason != ConsistencyReasonNone && !reason.Valid() {
+		return false
+	}
+	return result.clearStructuralEvidence(reason, true, false)
+}
+
+func (result *AttemptResult) clearStructuralEvidence(reason ConsistencyReason, consistencyInvalidation, releaseOwnedCache bool) bool {
 	if result == nil {
-		return
+		return false
 	}
 	result.mutex().Lock()
-	defer result.mutex().Unlock()
 	if result.release == nil || result.release.released.Load() {
-		return
+		result.mutex().Unlock()
+		return false
 	}
 	result.recordGeneration++
 	for index := range result.records {
@@ -602,11 +628,67 @@ func (result *AttemptResult) ClearStructuralEvidence() {
 		result.records[index].comparison.Issues = nil
 		result.records[index].patchVerification = domain.PatchUnavailable
 		result.records[index].patchFailure = ""
+		if consistencyInvalidation {
+			result.records[index].consistencyReasons = appendUniqueConsistencyReason(result.records[index].consistencyReasons, reason)
+		}
 	}
-	if result.cache != nil {
-		result.cache.Release()
+	if consistencyInvalidation {
+		result.Status = AttemptPartial
+	}
+	cache := result.cache
+	releaseCache := cache != nil && !result.cacheBorrowed && releaseOwnedCache
+	if releaseCache {
 		result.cache = nil
+		result.cacheBorrowed = false
 	}
+	result.mutex().Unlock()
+	if releaseCache {
+		cache.Release()
+		return true
+	}
+	if cache != nil && consistencyInvalidation && !cache.discardAttemptStructural() {
+		return false
+	}
+	return true
+}
+
+func appendUniqueConsistencyReason(reasons []ConsistencyReason, reason ConsistencyReason) []ConsistencyReason {
+	if reason == ConsistencyReasonNone {
+		return reasons
+	}
+	for _, existing := range reasons {
+		if existing == reason {
+			return reasons
+		}
+	}
+	return append(reasons, reason)
+}
+
+func (result *AttemptResult) setFinalization(finalization AttemptFinalization) bool {
+	if result == nil || finalization < FinalizationMatchedOnRecheck || finalization > FinalizationUnverified {
+		return false
+	}
+	result.mutex().Lock()
+	defer result.mutex().Unlock()
+	if result.release == nil || result.release.released.Load() || result.Status == AttemptFatal ||
+		result.Finalization != FinalizationPending {
+		return false
+	}
+	result.Finalization = finalization
+	return true
+}
+
+func (result *AttemptResult) setFatalFinalization() {
+	if result == nil {
+		return
+	}
+	result.mutex().Lock()
+	defer result.mutex().Unlock()
+	if result.release == nil || result.release.released.Load() {
+		return
+	}
+	result.Status = AttemptFatal
+	result.Finalization = FinalizationFatal
 }
 
 // finalizeFatal destroys all attempt data that could feed a report while
@@ -628,12 +710,16 @@ func (result *AttemptResult) finalizeFatal() {
 		clear(result.records[index].originalFile.Limitations)
 		clear(result.records[index].headFile.Limitations)
 		clear(result.records[index].destinationFile.Limitations)
+		clear(result.records[index].consistencyReasons)
 	}
 	clear(result.records)
 	result.records = nil
 	if result.cache != nil {
-		result.cache.Release()
+		if !result.cacheBorrowed {
+			result.cache.Release()
+		}
 		result.cache = nil
+		result.cacheBorrowed = false
 	}
 	result.reconciliation.Release()
 	result.reconciliation = Result{}
@@ -714,10 +800,11 @@ func (result *AttemptResult) Release() {
 			clear(result.records[index].originalFile.Limitations)
 			clear(result.records[index].headFile.Limitations)
 			clear(result.records[index].destinationFile.Limitations)
+			clear(result.records[index].consistencyReasons)
 		}
 		clear(result.records)
 		result.records = nil
-		if result.cache != nil {
+		if result.cache != nil && !result.cacheBorrowed {
 			result.cache.Release()
 		}
 		clear(result.diagnostics)
@@ -728,6 +815,7 @@ func (result *AttemptResult) Release() {
 		}
 		result.resultLease = nil
 		result.cache = nil
+		result.cacheBorrowed = false
 		result.reconciliation = Result{}
 		result.identity = ports.PRIdentity{}
 		result.captureStartedAt = time.Time{}

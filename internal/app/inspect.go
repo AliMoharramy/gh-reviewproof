@@ -47,6 +47,10 @@ func NewInspector(dependencies InspectDependencies) (*Inspector, error) {
 // Inspect performs one pinned, provider-neutral attempt. It deliberately
 // leaves final head and visibility confirmation pending for C17.
 func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *AttemptResult {
+	return inspector.inspect(ctx, target, nil)
+}
+
+func (inspector *Inspector) inspect(ctx context.Context, target domain.Target, sharedCache *inspectCache) *AttemptResult {
 	result := &AttemptResult{
 		mu:     &sync.RWMutex{},
 		Status: AttemptFatal, Finalization: FinalizationPending,
@@ -118,7 +122,12 @@ func (inspector *Inspector) Inspect(ctx context.Context, target domain.Target) *
 	}
 	result.identity = identity
 	result.Status = AttemptPartial
-	result.cache = newInspectCache(dependencies.Admission)
+	if sharedCache != nil {
+		result.cache = sharedCache
+		result.cacheBorrowed = true
+	} else {
+		result.cache = newInspectCache(dependencies.Admission)
+	}
 	if localContext.Err() != nil {
 		result.addContextDiagnostic(localContext)
 		result.captureFinishedAt = dependencies.Clock.Now()

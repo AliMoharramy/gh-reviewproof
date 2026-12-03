@@ -298,6 +298,54 @@ func (cache *inspectCache) putPatch(key patchKey, entry patchCacheEntry) bool {
 	return true
 }
 
+// discardAttemptStructural drops comparisons, patch facts and raw patch bytes
+// after a pinned head changes while retaining only exact immutable file
+// snapshots eligible for the next attempt's commit/path keys. Inspect joins
+// all workers before this method is called, so no reader may borrow these maps.
+func (cache *inspectCache) discardAttemptStructural() bool {
+	if cache == nil {
+		return false
+	}
+	cache.mu.Lock()
+	if cache.released {
+		cache.mu.Unlock()
+		return true
+	}
+	if len(cache.inflight) != 0 {
+		cache.mu.Unlock()
+		return false
+	}
+	leases := append([]ports.ReconciliationLease(nil), cache.leases...)
+	for key, entry := range cache.comparisons {
+		if entry.lease != nil {
+			leases = append(leases, entry.lease)
+		}
+		clear(entry.summary.Issues)
+		for path, selected := range entry.selected {
+			clear(selected.patchBytes)
+			selected.patchBytes = nil
+			entry.selected[path] = selected
+		}
+		clear(entry.selected)
+		delete(cache.comparisons, key)
+	}
+	for key, entry := range cache.patches {
+		if entry.lease != nil {
+			leases = append(leases, entry.lease)
+		}
+		delete(cache.patches, key)
+	}
+	clear(cache.leases)
+	cache.leases = nil
+	cache.mu.Unlock()
+	for _, lease := range leases {
+		if lease != nil {
+			lease.Release()
+		}
+	}
+	return true
+}
+
 // file obtains an immutable per-attempt snapshot. Successful verified facts
 // stay cached until attempt release. Failed or incomplete acquisitions are
 // shared only with callers already waiting on that producer.
@@ -361,6 +409,10 @@ func (cache *inspectCache) file(
 	if cacheable && snapshot != nil && !cache.released {
 		snapshot.cacheable = true
 		cache.files[key] = snapshot
+		// The snapshot is now the source of truth for later callers. Existing
+		// waiters retain their local flight pointer, so completed cacheable loads
+		// no longer belong in the active-reader set used during C17 invalidation.
+		delete(cache.inflight, key)
 		flight.ephemeral = false
 	} else {
 		delete(cache.inflight, key)
