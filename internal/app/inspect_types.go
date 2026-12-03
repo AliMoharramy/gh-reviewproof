@@ -109,9 +109,20 @@ const (
 	InspectIssueEvidenceIncomplete    InspectDiagnosticCode = "evidence_incomplete"
 )
 
+// InspectDiagnosticScope identifies whether a resource-admission diagnostic
+// limits the invocation as a whole or one or more logical records.
+type InspectDiagnosticScope string
+
+const (
+	InspectDiagnosticScopeUnspecified InspectDiagnosticScope = ""
+	InspectDiagnosticScopeGlobal      InspectDiagnosticScope = "global"
+	InspectDiagnosticScopeRecord      InspectDiagnosticScope = "record"
+)
+
 type InspectDiagnostic struct {
 	Code  InspectDiagnosticCode
 	Count int64
+	Scope InspectDiagnosticScope
 }
 
 type CollectionIssueSummary struct {
@@ -122,12 +133,15 @@ type CollectionIssueSummary struct {
 	Page     int
 	Position int
 	Count    uint64
+	ThreadID domain.Observation[string]
 }
 
 type ReviewCollectionSummary struct {
 	RESTCoverage      ports.CollectionCoverage
 	GraphQLCoverage   ports.CollectionCoverage
 	OuterCoverage     ports.EnumerationCoverage
+	RESTFailure       domain.Observation[ports.CollectionFailureKind]
+	GraphQLFailure    domain.Observation[ports.CollectionFailureKind]
 	CommentCounts     ports.ReviewCommentCounts
 	ThreadCounts      ports.ReviewThreadCounts
 	RESTProvenance    ports.ReviewCollectionProvenance
