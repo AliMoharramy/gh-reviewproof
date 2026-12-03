@@ -134,7 +134,7 @@ func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Re
 	if err := mapCollectionIssues(fullRecords, collections.Issues, coverageReasons); err != nil {
 		return zero, err
 	}
-	if err := addUnmaterializedReconciliationReasons(coverageReasons, result.ReconciliationIssues(), fullRecords); err != nil {
+	if err := addUnmaterializedReconciliationReasons(coverageReasons, result.ReconciliationIssues(), counts); err != nil {
 		return zero, err
 	}
 	if err := assignRecordIDs(fullRecords); err != nil {
@@ -150,6 +150,19 @@ func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Re
 			continue
 		}
 		selected = append(selected, built.record)
+		coverageReasons.addAll(built.deferredReasons)
+		switch built.identityKind {
+		case app.RecordMatched:
+		case app.RecordRESTOnly, app.RecordGraphQLOnly:
+			// The v0.1.0 validator does not allow unmatched_comment alongside
+			// definitive record evidence. Keep the specific limitation at report
+			// scope, and only while an affected record remains selected.
+			coverageReasons.add(ReasonUnmatchedComment)
+		case app.RecordAmbiguous, app.RecordIdentityUnknown:
+			coverageReasons.add(ReasonIdentityConflict)
+		default:
+			return zero, ErrBuildInvariant
+		}
 	}
 	if omitted > int64(len(fullRecords)) || int64(len(selected)) > int64(len(fullRecords)) {
 		return zero, ErrBuildInvariant
@@ -198,17 +211,18 @@ func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Re
 }
 
 type builtRecord struct {
-	record            Record
-	canonical         []byte
-	pathKnown         bool
-	path              string
-	startKnown        bool
-	start             int64
-	commentKnown      bool
-	commentID         string
-	graphKnown        bool
-	graphID           string
-	reviewLimitations []app.IssueCode
+	record          Record
+	canonical       []byte
+	identityKind    app.RecordIdentityKind
+	deferredReasons []Reason
+	pathKnown       bool
+	path            string
+	startKnown      bool
+	start           int64
+	commentKnown    bool
+	commentID       string
+	graphKnown      bool
+	graphID         string
 }
 
 func mapPRState(state ports.PRState) (PRState, bool) {

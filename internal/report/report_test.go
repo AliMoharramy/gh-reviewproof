@@ -155,6 +155,7 @@ func TestDecodeRejectsContractViolations(t *testing.T) {
 		{name: "uppercase SHA is not canonical", mutate: func(doc map[string]any) { doc["head_sha"] = strings.Repeat("A", 40) }},
 		{name: "invalid decimal comment ID", mutate: func(doc map[string]any) { setRecord(doc, "comment_id", "01") }},
 		{name: "invalid source URL", mutate: func(doc map[string]any) { doc["source_url"] = "https://github.com/example/synthetic/pull/1?x=1" }},
+		{name: "malformed URI escape", mutate: func(doc map[string]any) { doc["source_url"] = "https://github.com/example/synthetic/pull/1%zz" }},
 		{name: "source URL repository mismatch", mutate: func(doc map[string]any) { doc["source_url"] = "https://github.com/other/repo/pull/1" }},
 		{name: "invalid repository target with matching URL", mutate: func(doc map[string]any) {
 			doc["repository"] = "_example/synthetic"

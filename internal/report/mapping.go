@@ -56,6 +56,12 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		Outdated:            mapBoolObservation(review.Platform.Outdated),
 		AuthorReplyObserved: mapBoolObservation(review.Platform.AuthorReplyObserved),
 	}
+	_, prAuthorKnown := identity.Author().Value()
+	if !prAuthorKnown {
+		// A reply cannot be attributed to an unavailable PR author. Keep the
+		// observation unknown; Build records the missing PR author globally.
+		platform.AuthorReplyObserved = Null[bool]()
+	}
 	replyCoverage, ok := mapCoverage(review.Coverage.ReplyRelationships)
 	if !ok {
 		return result, ErrBuildInvariant
@@ -156,17 +162,10 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		reasons.add(ReasonBaselineUnavailable)
 	}
 	if !platform.Resolved.Known || !platform.Outdated.Known || !platform.AuthorReplyObserved.Known {
-		if !platform.AuthorReplyObserved.Known && len(review.Limitations) > 0 {
-			for _, limitation := range review.Limitations {
-				if limitation == app.IssueAuthorReplyUnknown {
-					reasons.add(ReasonMissingAuthor)
-				}
-			}
-		}
 		if !platform.Resolved.Known || !platform.Outdated.Known {
 			reasons.add(ReasonIncompleteThreads)
 		}
-		if !platform.AuthorReplyObserved.Known && !reasons.has(ReasonMissingAuthor) {
+		if !platform.AuthorReplyObserved.Known && prAuthorKnown {
 			if review.Coverage.RESTEnumeration != domain.CoverageComplete {
 				reasons.add(ReasonIncompleteComments)
 			} else {
@@ -193,6 +192,7 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		SemanticVerification: "unknown", RequiresHumanReview: true,
 	}
 	result.record = publicRecord
+	result.identityKind = review.Identity.Kind
 	result.pathKnown = anchor.Path.Known
 	if result.pathKnown {
 		result.path = anchor.Path.Value
@@ -213,7 +213,6 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 	if !utf8.ValidString(sourceURL) || !utf8.ValidString(result.path) || !utf8.ValidString(result.graphID) {
 		return builtRecord{}, ErrBuildInvariant
 	}
-	result.reviewLimitations = append([]app.IssueCode(nil), review.Limitations...)
 	return result, nil
 }
 
@@ -496,7 +495,10 @@ func mapProvenance(review app.LogicalReviewRecord, comparison app.ComparisonSumm
 	if comparison.Relationship.Kind == domain.CommitRelationIdentical && !actualComparison && comparison.AcquisitionError == "" {
 		fileListCoverage = CompareNotApplicable
 	}
-	if comparison.Relationship.Kind == domain.CommitRelationAncestor || comparison.AcquisitionError != "" || actualComparison {
+	if comparison.Relationship.Kind == domain.CommitRelationAncestor || actualComparison || comparison.ReturnedBase.Known() ||
+		comparison.MergeBase.Known() || comparison.ProviderStatus.Known() || comparison.FileListPresent.Known() ||
+		comparison.SelectedFile.Status.Known() || comparison.SelectedFile.OriginalPath.Known() ||
+		comparison.SelectedFile.DestinationPath.Known() {
 		actualComparison = true
 	}
 	oldBlob := mapSHAObservation(original.Observation.Blob)
@@ -569,7 +571,9 @@ func addCollectionFailureReason(reasons *reasonSet, observation domain.Observati
 			return ErrBuildInvariant
 		}
 		reasons.add(reason)
-	case domain.ObservationUnknown, domain.ObservationMissing, domain.ObservationNull:
+	case domain.ObservationUnknown:
+		reasons.add(ReasonInvalidResponse)
+	case domain.ObservationMissing, domain.ObservationNull:
 	case domain.ObservationLimited:
 		reasons.add(ReasonLimitExceeded)
 	case domain.ObservationConflicted:
@@ -744,8 +748,10 @@ func blobFailureReasons(kind ports.BlobFailureKind) []Reason {
 		return []Reason{ReasonAPIVersionUnsupported}
 	case ports.BlobFailureCanceled, ports.BlobFailureDeadline, ports.BlobFailureTransport:
 		return []Reason{ReasonTransientFailure}
-	case ports.BlobFailureUnsupportedObjectType, ports.BlobFailureUnsupportedContentEncoding,
-		ports.BlobFailureInvalidBase64, ports.BlobFailureUnsupportedTextEncoding, ports.BlobFailureLFSAmbiguity:
+	case ports.BlobFailureUnsupportedObjectType:
+		return []Reason{ReasonUnsupportedFileType}
+	case ports.BlobFailureUnsupportedContentEncoding, ports.BlobFailureInvalidBase64,
+		ports.BlobFailureUnsupportedTextEncoding, ports.BlobFailureLFSAmbiguity:
 		return []Reason{ReasonBinaryOrUnsupportedEncoding}
 	case ports.BlobFailurePathAbsent:
 		return []Reason{ReasonFileRemoved}
@@ -764,8 +770,6 @@ func blobFailureReasons(kind ports.BlobFailureKind) []Reason {
 
 func reconciliationIssueReason(code app.IssueCode) (Reason, bool) {
 	switch code {
-	case app.IssueAuthorReplyUnknown:
-		return ReasonMissingAuthor, true
 	case app.IssueUnmatchedRESTRoot, app.IssueUnmatchedGraphQLThread, app.IssueUnidentifiedObservation,
 		app.IssueParentUnknown, app.IssueCrossThreadParent:
 		return ReasonUnmatchedComment, true
@@ -872,14 +876,29 @@ func mapCollectionIssues(records []builtRecord, issues []app.CollectionIssueSumm
 		if issue.ThreadID.Known() {
 			matches = byThreadID[issue.ThreadID.Value]
 		}
-		scoped := issue.Impact == ports.CollectionIssueRecordLimitation ||
-			issue.Scope == ports.CollectionIssueScopeNested && issue.ThreadID.Known()
-		if scoped && len(matches) > 0 {
-			for _, index := range matches {
-				set := newReasonSet()
-				set.addAll(records[index].record.Coverage.Reasons)
-				set.add(reason)
-				records[index].record.Coverage.Reasons = set.values()
+		threadScoped := issue.ThreadID.Known() && len(matches) == 1 &&
+			(issue.Scope == ports.CollectionIssueScopeNested || issue.Scope == ports.CollectionIssueScopeField)
+		if threadScoped && (issue.Impact == ports.CollectionIssueRecordLimitation || issue.Impact == ports.CollectionIssueCoverageGap) {
+			index := matches[0]
+			set := newReasonSet()
+			set.addAll(records[index].record.Coverage.Reasons)
+			localReason := reason
+			if issue.Scope == ports.CollectionIssueScopeNested {
+				localReason = ReasonIncompleteThreads
+			} else if issue.Scope == ports.CollectionIssueScopeField {
+				if issue.Source == "rest" {
+					localReason = ReasonIncompleteComments
+				} else {
+					localReason = ReasonIncompleteThreads
+				}
+			}
+			if !validReason(localReason) {
+				return ErrBuildInvariant
+			}
+			set.add(localReason)
+			records[index].record.Coverage.Reasons = set.values()
+			if reason != localReason {
+				records[index].deferredReasons = append(records[index].deferredReasons, reason)
 			}
 			continue
 		}
@@ -901,7 +920,7 @@ func mapCollectionIssues(records []builtRecord, issues []app.CollectionIssueSumm
 func assignRecordIDs(records []builtRecord) error {
 	for index := range records {
 		records[index].record.RecordID = ""
-		canonical, err := json.Marshal(records[index].record)
+		canonical, err := json.Marshal(recordIDProjectionFor(records[index].record))
 		if err != nil {
 			return ErrBuildInvariant
 		}
@@ -1016,26 +1035,95 @@ func (set warningSet) values() []Warning {
 	return result
 }
 
-func addUnmaterializedReconciliationReasons(reasons *reasonSet, issues []app.Issue, records []builtRecord) error {
+func addUnmaterializedReconciliationReasons(reasons *reasonSet, issues []app.Issue, counts app.Counts) error {
 	if reasons == nil {
 		return ErrBuildInvariant
 	}
-	materialized := make(map[app.IssueCode]int64)
-	for _, record := range records {
-		for _, code := range record.reviewLimitations {
-			materialized[code]++
-		}
+	if counts.UnaccountedLogicalObservations < 0 || counts.UnmaterializedConflictObservations < 0 {
+		return ErrBuildInvariant
 	}
 	for _, issue := range issues {
 		if issue.Count < 0 {
 			return ErrBuildInvariant
 		}
-		if issue.Count > materialized[issue.Code] {
-			reason, ok := reconciliationIssueReason(issue.Code)
-			if ok {
-				reasons.add(reason)
-			}
+		if reason, ok := reconciliationGlobalIssueReason(issue.Code); ok && issue.Count > 0 {
+			reasons.add(reason)
 		}
 	}
+	if counts.UnaccountedLogicalObservations > 0 {
+		reasons.add(ReasonUnmatchedComment)
+	}
+	if counts.UnmaterializedConflictObservations > 0 {
+		reasons.add(ReasonIdentityConflict)
+	}
 	return nil
+}
+
+func reconciliationGlobalIssueReason(code app.IssueCode) (Reason, bool) {
+	switch code {
+	case app.IssueInvalidPublicIdentity, app.IssueFatalAcquisition, app.IssueCollectionReleased,
+		app.IssueProvenanceMissing, app.IssueProvenanceMismatch,
+		app.IssueHeadInconsistent, app.IssueSourceCountInconsistent:
+		return ReasonInvalidResponse, true
+	case app.IssueGraphQLPRIdentityConflict:
+		return ReasonIdentityConflict, true
+	case app.IssueResourceAdmission, app.IssueCombinedAdmissionDeferred, app.IssueInputLimitExceeded,
+		app.IssueDiagnosticLimit:
+		return ReasonLimitExceeded, true
+	case app.IssueDeadline, app.IssueCanceled:
+		return ReasonTransientFailure, true
+	default:
+		// Reconciliation identity, parent, author-reply, and collection
+		// completeness issues can be attached to a record. Their aggregate
+		// counts do not prove a separate global failure; explicit Counts fields
+		// above preserve unmaterialized observations and conflicts.
+		return "", false
+	}
+}
+
+type recordIDProjection struct {
+	ThreadID             Nullable[string]             `json:"thread_id"`
+	CommentID            Nullable[string]             `json:"comment_id"`
+	CommentNodeID        Nullable[string]             `json:"comment_node_id"`
+	SourceURL            string                       `json:"source_url"`
+	Anchor               Anchor                       `json:"anchor"`
+	PlatformState        PlatformState                `json:"platform_state"`
+	Coverage             RecordCoverage               `json:"coverage"`
+	Evidence             Evidence                     `json:"evidence"`
+	Provenance           recordIDProvenanceProjection `json:"provenance"`
+	SemanticVerification string                       `json:"semantic_verification"`
+	RequiresHumanReview  bool                         `json:"requires_human_review"`
+}
+
+type recordIDProvenanceProjection struct {
+	Provider                Provider                `json:"provider"`
+	AlgorithmVersion        AlgorithmVersion        `json:"algorithm_version"`
+	ComparisonType          ComparisonType          `json:"comparison_type"`
+	RESTAPIVersion          RESTAPIVersion          `json:"rest_api_version"`
+	Relation                Relation                `json:"relation"`
+	CompareFileListCoverage CompareFileListCoverage `json:"compare_file_list_coverage"`
+	OldBlob                 Nullable[string]        `json:"old_blob"`
+	HeadBlob                Nullable[string]        `json:"head_blob"`
+	HeadSHA                 string                  `json:"head_sha"`
+	Sources                 []Source                `json:"sources"`
+}
+
+// recordIDProjectionFor includes admitted report facts and excludes only the
+// generated record ID and observation timestamp. Timestamps remain in the
+// public report but do not perturb identity or the final deterministic tie-breaker.
+func recordIDProjectionFor(record Record) recordIDProjection {
+	provenance := record.Provenance
+	return recordIDProjection{
+		ThreadID: record.ThreadID, CommentID: record.CommentID, CommentNodeID: record.CommentNodeID,
+		SourceURL: record.SourceURL, Anchor: record.Anchor, PlatformState: record.PlatformState,
+		Coverage: record.Coverage, Evidence: record.Evidence,
+		Provenance: recordIDProvenanceProjection{
+			Provider: provenance.Provider, AlgorithmVersion: provenance.AlgorithmVersion,
+			ComparisonType: provenance.ComparisonType, RESTAPIVersion: provenance.RESTAPIVersion,
+			Relation: provenance.Relation, CompareFileListCoverage: provenance.CompareFileListCoverage,
+			OldBlob: provenance.OldBlob, HeadBlob: provenance.HeadBlob, HeadSHA: provenance.HeadSHA,
+			Sources: provenance.Sources,
+		},
+		SemanticVerification: record.SemanticVerification, RequiresHumanReview: record.RequiresHumanReview,
+	}
 }

@@ -1,6 +1,7 @@
 package report
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +30,43 @@ func TestMapCollectionIssuesScopesNestedFailuresToMatchingThread(t *testing.T) {
 	if len(records[0].record.Coverage.Reasons) != 0 {
 		t.Fatalf("unrelated thread received issue reason: %v", records[0].record.Coverage.Reasons)
 	}
-	if got := records[1].record.Coverage.Reasons; len(got) != 1 || got[0] != ReasonRateLimited {
-		t.Fatalf("matched thread reasons = %v, want rate_limited", got)
+	if got := records[1].record.Coverage.Reasons; len(got) != 1 || got[0] != ReasonIncompleteThreads {
+		t.Fatalf("matched thread reasons = %v, want incomplete_threads independent of structural evidence", got)
+	}
+	if !reflect.DeepEqual(records[1].deferredReasons, []Reason{ReasonRateLimited}) {
+		t.Fatalf("selected report reasons = %v, want rate_limited", records[1].deferredReasons)
+	}
+}
+
+func TestMapCollectionIssuesScopesFieldFailuresBySource(t *testing.T) {
+	cases := []struct {
+		name     string
+		source   string
+		local    Reason
+		deferred Reason
+	}{
+		{name: "REST field", source: "rest", local: ReasonIncompleteComments, deferred: ReasonInvalidResponse},
+		{name: "GraphQL field", source: "graphql", local: ReasonIncompleteThreads, deferred: ReasonPermissionDenied},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			records := []builtRecord{{record: Record{
+				ThreadID: Some("THREAD_A"), Coverage: RecordCoverage{Reasons: []Reason{}},
+			}}}
+			global := newReasonSet()
+			issues := []app.CollectionIssueSummary{{
+				Source: test.source, Code: string(test.deferred), Impact: ports.CollectionIssueRecordLimitation,
+				Scope: ports.CollectionIssueScopeField, Count: 1, ThreadID: domain.KnownObservation("THREAD_A"),
+			}}
+			if err := mapCollectionIssues(records, issues, global); err != nil {
+				t.Fatal(err)
+			}
+			if len(global.values()) != 0 || !reflect.DeepEqual(records[0].record.Coverage.Reasons, []Reason{test.local}) ||
+				!reflect.DeepEqual(records[0].deferredReasons, []Reason{test.deferred}) {
+				t.Fatalf("field scope source=%s local=%v deferred=%v global=%v", test.source,
+					records[0].record.Coverage.Reasons, records[0].deferredReasons, global.values())
+			}
+		})
 	}
 }
 
@@ -46,6 +82,50 @@ func TestMapCollectionIssuesPromotesUnmatchedNestedFailureToGlobal(t *testing.T)
 	}
 	if got := global.values(); len(got) != 1 || got[0] != ReasonPermissionDenied {
 		t.Fatalf("unmatched nested issue global reasons = %v, want permission_denied", got)
+	}
+}
+
+func TestMapCollectionIssuesPromotesDuplicateThreadMatchesToGlobal(t *testing.T) {
+	records := []builtRecord{
+		{record: Record{ThreadID: Some("THREAD_DUP"), Coverage: RecordCoverage{Reasons: []Reason{}}}},
+		{record: Record{ThreadID: Some("THREAD_DUP"), Coverage: RecordCoverage{Reasons: []Reason{}}}},
+	}
+	global := newReasonSet()
+	issues := []app.CollectionIssueSummary{{
+		Source: "graphql", Code: "rate_limited", Impact: ports.CollectionIssueRecordLimitation,
+		Scope: ports.CollectionIssueScopeNested, Count: 1, ThreadID: domain.KnownObservation("THREAD_DUP"),
+	}}
+	if err := mapCollectionIssues(records, issues, global); err != nil {
+		t.Fatal(err)
+	}
+	if len(records[0].record.Coverage.Reasons) != 0 || len(records[1].record.Coverage.Reasons) != 0 ||
+		!global.has(ReasonRateLimited) {
+		t.Fatalf("ambiguous thread scope was assigned to records: local=(%v,%v) global=%v",
+			records[0].record.Coverage.Reasons, records[1].record.Coverage.Reasons, global.values())
+	}
+}
+
+func TestSortBuiltRecordsOrdersNullKeysBeforeKnownKeys(t *testing.T) {
+	records := []builtRecord{
+		{record: Record{RecordID: "known-path"}, pathKnown: true, path: "a", canonical: []byte("0")},
+		{record: Record{RecordID: "missing-path-z"}, canonical: []byte("z")},
+		{record: Record{RecordID: "missing-path-a"}, canonical: []byte("a")},
+		{record: Record{RecordID: "start-null-z"}, pathKnown: true, path: "a", canonical: []byte("z")},
+		{record: Record{RecordID: "start-null-a"}, pathKnown: true, path: "a", canonical: []byte("a")},
+		{record: Record{RecordID: "comment-null"}, pathKnown: true, path: "a", startKnown: true, start: 2, canonical: []byte("a")},
+		{record: Record{RecordID: "graph-known"}, pathKnown: true, path: "a", startKnown: true, start: 2, graphKnown: true, graphID: "g", canonical: []byte("b")},
+		{record: Record{RecordID: "comment-known"}, pathKnown: true, path: "a", startKnown: true, start: 2, commentKnown: true, commentID: "10", canonical: []byte("c")},
+	}
+	sortBuiltRecords(records)
+	want := []string{
+		"missing-path-a", "missing-path-z", "known-path", "start-null-a", "start-null-z", "comment-null", "graph-known", "comment-known",
+	}
+	got := make([]string, len(records))
+	for index := range records {
+		got[index] = records[index].record.RecordID
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("null-key ordering = %v, want %v", got, want)
 	}
 }
 
@@ -70,6 +150,30 @@ func TestMapIdentityObservationsPreservesNullAndConflictStates(t *testing.T) {
 	}
 	if _, _, err := mapCommentID(domain.KnownObservation("0")); err == nil {
 		t.Fatal("zero numeric comment identity was accepted")
+	}
+}
+
+func TestUnmaterializedReconciliationDoesNotTreatDuplicateRecordIssueCountsAsGlobal(t *testing.T) {
+	reasons := newReasonSet()
+	if err := addUnmaterializedReconciliationReasons(reasons,
+		[]app.Issue{{Code: app.IssueParentUnknown, Count: 2}}, app.Counts{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(reasons.values()) != 0 {
+		t.Fatalf("multiple parent observations on one materialized record became global: %v", reasons.values())
+	}
+}
+
+func TestUnmaterializedReconciliationUsesExplicitGlobalCountsAlongsideLocalIssue(t *testing.T) {
+	reasons := newReasonSet()
+	counts := app.Counts{UnaccountedLogicalObservations: 1, UnmaterializedConflictObservations: 2}
+	if err := addUnmaterializedReconciliationReasons(reasons,
+		[]app.Issue{{Code: app.IssueParentUnknown, Count: 2}, {Code: app.IssueIdentityConflict, Count: 3}}, counts); err != nil {
+		t.Fatal(err)
+	}
+	want := []Reason{ReasonIdentityConflict, ReasonUnmatchedComment}
+	if !reflect.DeepEqual(reasons.values(), want) {
+		t.Fatalf("global reasons = %v, want explicit unmaterialized counts %v", reasons.values(), want)
 	}
 }
 
@@ -347,6 +451,35 @@ func TestMapProvenanceUsesConservativeRelationAndVerifiedBlobs(t *testing.T) {
 		!hasProvenanceSource(provenance.Sources, SourceRESTGitTree) || !hasProvenanceSource(provenance.Sources, SourceRESTGitBlob) ||
 		!hasProvenanceSource(provenance.Sources, SourceRESTContents) {
 		t.Fatalf("acquisition source attribution omitted observed endpoints: %v", provenance.Sources)
+	}
+}
+
+func TestMapProvenanceDoesNotClaimCompareSourceFromUnadmittedFailure(t *testing.T) {
+	head, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	comparison := app.ComparisonSummary{
+		AcquisitionError: ports.ComparisonFailureTransientTransport,
+		FileListCoverage: domain.ComparisonFileListUnknown,
+	}
+	got, err := mapProvenance(app.LogicalReviewRecord{}, comparison,
+		app.FileEvidenceSummary{}, app.FileEvidenceSummary{}, app.FileEvidenceSummary{}, head, domain.Evidence{},
+		time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Sources) != 1 || got.Sources[0] != SourceRESTPR {
+		t.Fatalf("failed comparison without response evidence claimed sources %v", got.Sources)
+	}
+}
+
+func TestBlobFailureReasonsDistinguishUnsupportedObjectFromText(t *testing.T) {
+	if got := blobFailureReasons(ports.BlobFailureUnsupportedObjectType); len(got) != 1 || got[0] != ReasonUnsupportedFileType {
+		t.Fatalf("unsupported object type reason = %v, want unsupported_file_type", got)
+	}
+	if got := blobFailureReasons(ports.BlobFailureUnsupportedTextEncoding); len(got) != 1 || got[0] != ReasonBinaryOrUnsupportedEncoding {
+		t.Fatalf("unsupported text encoding reason = %v, want binary_or_unsupported_encoding", got)
 	}
 }
 
