@@ -159,7 +159,15 @@ type ReviewCommentObservation struct {
 }
 
 type ReviewCommentCounts struct {
+	// AdmissionTracked means this source used the invocation-wide quota. Raw is
+	// admitted work plus at most one refused overflow witness; normalized and
+	// retained counts exclude an unprocessed witness.
+	AdmissionTracked            bool
 	RawCommentObservations      int64
+	AdmittedCommentObservations int64
+	NormalizedObservations      int64
+	OverflowWitnesses           int64
+	AdmissionRefusals           int64
 	UsableObservations          int64
 	ExactDuplicateObservations  int64
 	ConflictedObservations      int64
@@ -173,8 +181,16 @@ type ReviewCommentCounts struct {
 }
 
 type ReviewThreadCounts struct {
-	RawThreadObservations       int64
+	RawThreadObservations int64
+	// AdmissionTracked means every embedded and nested comment connection used
+	// the invocation-wide quota. Comment raw counts include admitted work and at
+	// most one refused witness for this source.
+	AdmissionTracked            bool
 	RawCommentObservations      int64
+	AdmittedCommentObservations int64
+	NormalizedObservations      int64
+	OverflowWitnesses           int64
+	AdmissionRefusals           int64
 	RetainedThreadObservations  int64
 	RetainedCommentObservations int64
 	ExactDuplicateThreads       int64
@@ -274,6 +290,21 @@ type ReviewCommentsSource interface {
 
 type ReviewThreadsSource interface {
 	ListReviewThreads(context.Context, PRIdentity) (ReviewThreadsView, error)
+}
+
+// ReviewCommentsAdmissionSource is the quota-aware C16 collection capability.
+// The supplied invocation-owned admission must be used before normalizing or
+// retaining each REST comment observation. Implementations must not fall back
+// to ReviewCommentsSource when this capability is unavailable.
+type ReviewCommentsAdmissionSource interface {
+	ListReviewCommentsWithAdmission(context.Context, PRIdentity, ReviewCommentAdmission) (ReviewCommentsView, error)
+}
+
+// ReviewThreadsAdmissionSource is the quota-aware C16 collection capability.
+// Thread nodes do not consume comment admission; every raw comment in embedded
+// and nested connections must use the supplied shared invocation quota.
+type ReviewThreadsAdmissionSource interface {
+	ListReviewThreadsWithAdmission(context.Context, PRIdentity, ReviewCommentAdmission) (ReviewThreadsView, error)
 }
 
 type CollectionFailureKind uint8

@@ -40,6 +40,7 @@ type decodedCommitObject struct {
 
 type decodedTreeObject struct {
 	observation ports.FileTreeTraversalObservation
+	index       map[string]immutableTreeValue
 }
 
 type treeEntriesResult struct {
@@ -48,6 +49,7 @@ type treeEntriesResult struct {
 	matched  ports.FileTreeEntry
 	found    bool
 	conflict bool
+	index    map[string]immutableTreeValue
 }
 
 func decodeCommitObject(ctx context.Context, data []byte, requested domain.SHA) (decodedCommitObject, ports.BlobFailureKind) {
@@ -158,6 +160,92 @@ func decodeTreeObjectWithLease(
 	requestedSegment string,
 	lease *PayloadLease,
 ) (decodedTreeObject, ports.BlobFailureKind) {
+	return decodeTreeObjectUsingLeases(ctx, data, requestedTree, requestedSegment, lease, nil)
+}
+
+func decodeTreeObjectForCache(
+	ctx context.Context,
+	data []byte,
+	requestedTree domain.SHA,
+	requestedSegment string,
+	cacheLease *PayloadLease,
+) (decodedTreeObject, ports.BlobFailureKind) {
+	return decodeTreeObjectUsingLeases(ctx, data, requestedTree, requestedSegment, nil, cacheLease)
+}
+
+// countTreeEntriesForCache makes a bounded no-retention pass so the full tree
+// index lease can be admitted before the validating decoder allocates names or
+// map buckets. Any malformed shape falls back to the existing uncached path.
+func countTreeEntriesForCache(ctx context.Context, data []byte) (int64, bool, ports.BlobFailureKind) {
+	var total int64
+	decoder := blobJSONDecoder(data)
+	failure := decodeBlobJSONObject(ctx, decoder, maximumJSONObjectFields, func(key string) ports.BlobFailureKind {
+		if key != "tree" {
+			return skipBlobJSONValue(ctx, decoder)
+		}
+		count, valid, kind := countTreeArrayEntries(ctx, decoder)
+		if kind != "" {
+			return kind
+		}
+		if valid {
+			if count > int64(maximumTreeEntries)-total {
+				return ports.BlobFailureResourceLimit
+			}
+			total += count
+		}
+		return ""
+	})
+	if failure == "" {
+		failure = finishBlobJSON(ctx, decoder)
+	}
+	if failure != "" {
+		return 0, false, failure
+	}
+	return total, true, ""
+}
+
+func countTreeArrayEntries(ctx context.Context, decoder *json.Decoder) (int64, bool, ports.BlobFailureKind) {
+	token, failure := nextBlobJSONToken(ctx, decoder)
+	if failure != "" {
+		return 0, false, failure
+	}
+	if delimiter, ok := token.(json.Delim); !ok || delimiter != '[' {
+		if failure := skipBlobJSONContainer(ctx, decoder, token); failure != "" {
+			return 0, false, failure
+		}
+		return 0, false, ""
+	}
+	var count int64
+	for decoder.More() {
+		if kind := blobContextFailure(ctx.Err()); kind != "" {
+			return 0, false, kind
+		}
+		if count >= maximumTreeEntries {
+			return 0, false, ports.BlobFailureResourceLimit
+		}
+		if failure := skipBlobJSONValue(ctx, decoder); failure != "" {
+			return 0, false, failure
+		}
+		count++
+	}
+	closing, failure := nextBlobJSONToken(ctx, decoder)
+	if failure != "" {
+		return 0, false, failure
+	}
+	if delimiter, ok := closing.(json.Delim); !ok || delimiter != ']' {
+		return 0, false, ports.BlobFailureInvalidMetadata
+	}
+	return count, true, ""
+}
+
+func decodeTreeObjectUsingLeases(
+	ctx context.Context,
+	data []byte,
+	requestedTree domain.SHA,
+	requestedSegment string,
+	temporaryLease *PayloadLease,
+	cacheLease *PayloadLease,
+) (decodedTreeObject, ports.BlobFailureKind) {
 	result := decodedTreeObject{observation: ports.FileTreeTraversalObservation{
 		RequestedTreeSHA: requestedTree,
 		ReturnedTreeSHA:  domain.MissingObservation[domain.SHA](),
@@ -202,7 +290,7 @@ func decodeTreeObjectWithLease(
 			}
 			treeSeen = true
 			var kind ports.BlobFailureKind
-			entries, kind = decodeTreeEntries(ctx, decoder, requestedSegment, lease)
+			entries, kind = decodeTreeEntries(ctx, decoder, requestedSegment, temporaryLease, cacheLease)
 			return kind
 		default:
 			return skipBlobJSONValue(ctx, decoder)
@@ -215,6 +303,7 @@ func decodeTreeObjectWithLease(
 	result.observation.Truncated = truncated
 	result.observation.EntryCount = entries.count
 	if failure != "" {
+		result.index = nil
 		if entries.conflict {
 			result.observation.Entry = domain.ConflictedObservation[ports.FileTreeEntry]()
 		}
@@ -222,37 +311,50 @@ func decodeTreeObjectWithLease(
 	}
 	if result.observation.ReturnedTreeSHA.State == domain.ObservationConflicted ||
 		result.observation.Truncated.State == domain.ObservationConflicted || entries.conflict {
+		result.index = nil
 		if entries.conflict {
 			result.observation.Entry = domain.ConflictedObservation[ports.FileTreeEntry]()
 		}
 		return result, ports.BlobFailureConflictingObservation
 	}
 	if !result.observation.ReturnedTreeSHA.Known() {
+		result.index = nil
 		return result, ports.BlobFailureTreeIdentityInvalid
 	}
 	if result.observation.ReturnedTreeSHA.Value != requestedTree {
+		result.index = nil
 		return result, ports.BlobFailureTreeIdentityConflict
 	}
 	if !result.observation.Truncated.Known() {
+		result.index = nil
 		return result, ports.BlobFailureInvalidMetadata
 	}
 	if result.observation.Truncated.Value {
+		result.index = nil
 		return result, ports.BlobFailureTreeTruncated
 	}
 	if !treeSeen || !entries.count.Known() {
+		result.index = nil
 		if entries.entry.State == domain.ObservationInvalid || entries.entry.State == domain.ObservationNull {
 			result.observation.Entry = entries.entry
 		}
 		return result, ports.BlobFailureInvalidMetadata
 	}
 	if entries.entry.State == domain.ObservationInvalid || entries.entry.State == domain.ObservationNull {
+		result.index = nil
 		result.observation.Entry = entries.entry
 		return result, ports.BlobFailureInvalidMetadata
 	}
 	if entries.found {
+		if cacheLease != nil {
+			entries.matched.PathSegment = requestedSegment
+		}
 		result.observation.Entry = domain.KnownObservation(entries.matched)
 	} else {
 		result.observation.Entry = domain.MissingObservation[ports.FileTreeEntry]()
+	}
+	if cacheLease != nil {
+		result.index = entries.index
 	}
 	return result, ""
 }
@@ -261,7 +363,8 @@ func decodeTreeEntries(
 	ctx context.Context,
 	decoder *json.Decoder,
 	requestedSegment string,
-	lease *PayloadLease,
+	temporaryLease *PayloadLease,
+	cacheLease *PayloadLease,
 ) (result treeEntriesResult, failure ports.BlobFailureKind) {
 	result = treeEntriesResult{
 		count: domain.UnknownObservation[int64](),
@@ -269,7 +372,7 @@ func decodeTreeEntries(
 	}
 	var reservedIndexBytes int64
 	defer func() {
-		if lease != nil && reservedIndexBytes > 0 && lease.shrink(reservedIndexBytes) != nil {
+		if temporaryLease != nil && reservedIndexBytes > 0 && temporaryLease.shrink(reservedIndexBytes) != nil {
 			failure = ports.BlobFailureResourceLimit
 		}
 	}()
@@ -301,26 +404,37 @@ func decodeTreeEntries(
 		if count >= maximumTreeEntries {
 			return result, ports.BlobFailureResourceLimit
 		}
+		if temporaryLease != nil {
+			if err := temporaryLease.Grow(treeNameIndexEntryBytes); err != nil {
+				return result, ports.BlobFailureResourceLimit
+			}
+			reservedIndexBytes += treeNameIndexEntryBytes
+		}
 		entry, kind := decodeTreeEntry(ctx, decoder)
 		if kind != "" {
 			return result, kind
 		}
 		count++
-		if _, found := names[entry.PathSegment]; found {
+		_, found := names[entry.PathSegment]
+		if cacheLease != nil {
+			_, found = result.index[entry.PathSegment]
+		}
+		if found {
 			result.entry = domain.ConflictedObservation[ports.FileTreeEntry]()
 			result.conflict = true
 			return result, ports.BlobFailureConflictingObservation
 		}
-		if lease != nil {
-			if err := lease.Grow(treeNameIndexEntryBytes); err != nil {
-				return result, ports.BlobFailureResourceLimit
+		if cacheLease != nil {
+			if result.index == nil {
+				result.index = make(map[string]immutableTreeValue)
 			}
-			reservedIndexBytes += treeNameIndexEntryBytes
+			result.index[entry.PathSegment] = immutableTreeValue{mode: entry.Mode, object: entry.Type, objectSHA: entry.ObjectSHA}
+		} else {
+			if names == nil {
+				names = make(map[string]struct{})
+			}
+			names[entry.PathSegment] = struct{}{}
 		}
-		if names == nil {
-			names = make(map[string]struct{})
-		}
-		names[entry.PathSegment] = struct{}{}
 		if entry.PathSegment == requestedSegment {
 			result.found = true
 			result.matched = entry

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
+	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
 const (
@@ -1769,6 +1770,35 @@ func TestBeginNextAttemptRejectsInsufficientCapacityTimeAndInflightWork(t *testi
 			t.Fatalf("transition results: success=%d rejected=%d", successes.Load(), rejected.Load())
 		}
 	})
+}
+
+func TestInvocationBudgetKeepsReviewCommentAdmissionAcrossAttemptRestart(t *testing.T) {
+	first, err := NewInvocationBudget(time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	quota := first.ReviewCommentAdmission()
+	if quota == nil {
+		t.Fatal("invocation returned no review-comment admission")
+	}
+	for range 1_500 {
+		if quota.Admit() != ports.ReviewCommentAdmissionAdmitted {
+			t.Fatal("admission refused before the invocation limit")
+		}
+	}
+	if err := first.BeginNextAttempt(context.Background(), 0, 0); err != nil {
+		t.Fatalf("BeginNextAttempt() error = %v", err)
+	}
+	if first.ReviewCommentAdmission() != quota || first.ReviewCommentAdmission().Admitted() != 1_500 {
+		t.Fatal("attempt transition replaced or reset the invocation admission")
+	}
+	second, err := NewInvocationBudget(time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ReviewCommentAdmission() == quota || second.ReviewCommentAdmission().Admitted() != 0 {
+		t.Fatal("new invocation reused the prior review-comment admission")
+	}
 }
 
 func TestRetainedPayloadBudgetIsSharedAndReleaseIsIdempotent(t *testing.T) {

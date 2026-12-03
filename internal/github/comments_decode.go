@@ -104,24 +104,41 @@ func decodeReviewCommentPage(data []byte, remaining int64, visit func([]byte, *i
 }
 
 func decodeReviewCommentPageChecked(data []byte, remaining int64, check func() error, visit func([]byte, *int) error) (visited int64, decoded, crossedCap bool, err error) {
-	if err := checkReviewCommentWork(check); err != nil {
-		return 0, false, false, err
-	}
-	if remaining < 0 || visit == nil || len(data) == 0 || !utf8.Valid(data) {
+	if remaining < 0 {
 		return 0, false, false, errReviewCommentMalformed
 	}
+	localRemaining := remaining
+	returnedVisited, _, returnedDecoded, returnedCrossed, returnedErr := decodeReviewCommentPageAdmissionChecked(data,
+		func() bool {
+			if localRemaining <= 0 {
+				return false
+			}
+			localRemaining--
+			return true
+		}, check, visit)
+	return returnedVisited, returnedDecoded, returnedCrossed, returnedErr
+}
+
+func decodeReviewCommentPageAdmissionChecked(data []byte, admit func() bool, check func() error,
+	visit func([]byte, *int) error) (visited, admitted int64, decoded, refused bool, err error) {
 	if err := checkReviewCommentWork(check); err != nil {
-		return 0, false, false, err
+		return 0, 0, false, false, err
+	}
+	if admit == nil || visit == nil || len(data) == 0 || !utf8.Valid(data) {
+		return 0, 0, false, false, errReviewCommentMalformed
+	}
+	if err := checkReviewCommentWork(check); err != nil {
+		return 0, 0, false, false, err
 	}
 	if !json.Valid(data) {
-		return 0, false, false, errReviewCommentMalformed
+		return 0, 0, false, false, errReviewCommentMalformed
 	}
 	if err := checkReviewCommentWork(check); err != nil {
-		return 0, false, false, err
+		return 0, 0, false, false, err
 	}
 	position := skipJSONWhitespace(data, 0)
 	if position >= len(data) || data[position] != '[' {
-		return 0, false, false, errReviewCommentMalformed
+		return 0, 0, false, false, errReviewCommentMalformed
 	}
 	position++
 	tokens := 0
@@ -129,54 +146,62 @@ func decodeReviewCommentPageChecked(data []byte, remaining int64, check func() e
 	if position < len(data) && data[position] == ']' {
 		position++
 		if skipJSONWhitespace(data, position) != len(data) {
-			return 0, false, false, errReviewCommentMalformed
+			return 0, 0, false, false, errReviewCommentMalformed
 		}
 		if err := checkReviewCommentWork(check); err != nil {
-			return 0, false, false, err
+			return 0, 0, false, false, err
 		}
-		return 0, true, false, nil
+		return 0, 0, true, false, nil
 	}
 	for {
 		if err := checkReviewCommentWork(check); err != nil {
-			return visited, false, false, err
+			return visited, admitted, false, false, err
 		}
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
-			return visited, false, false, errReviewCommentMalformed
+			return visited, admitted, false, false, errReviewCommentMalformed
 		}
-		if visited >= remaining {
-			if data[position] == ']' {
-				position++
-				if skipJSONWhitespace(data, position) != len(data) {
-					return visited, false, false, errReviewCommentMalformed
-				}
-				return visited, true, false, nil
+		if data[position] == ']' {
+			position++
+			if skipJSONWhitespace(data, position) != len(data) {
+				return visited, admitted, false, false, errReviewCommentMalformed
 			}
-			// One additional array element is enough to establish that the
-			// collection cap was crossed; do not spend work decoding it.
-			return visited + 1, false, true, nil
+			if err := checkReviewCommentWork(check); err != nil {
+				return visited, admitted, false, false, err
+			}
+			return visited, admitted, true, false, nil
+		}
+		// The array element is a raw observation once its position in the
+		// already validated top-level array is established. Refuse it before
+		// scanning or normalizing the element when shared capacity is spent.
+		visited++
+		if !admit() {
+			return visited, admitted, false, true, nil
+		}
+		admitted++
+		if err := checkReviewCommentWork(check); err != nil {
+			return visited, admitted, false, false, err
 		}
 		start := position
 		scanErr := scanReviewJSONValue(data, &position, 2, &tokens, check)
 		if scanErr != nil {
 			if isReviewCommentInterruption(scanErr) {
-				return visited, false, false, scanErr
+				return visited, admitted, false, false, scanErr
 			}
-			return visited, false, false, errReviewCommentWorkLimit
+			return visited, admitted, false, false, errReviewCommentWorkLimit
 		}
-		visited++
 		if err := checkReviewCommentWork(check); err != nil {
-			return visited, false, false, err
+			return visited, admitted, false, false, err
 		}
 		if err := visit(data[start:position], &tokens); err != nil {
-			return visited, false, false, err
+			return visited, admitted, false, false, err
 		}
 		if err := checkReviewCommentWork(check); err != nil {
-			return visited, false, false, err
+			return visited, admitted, false, false, err
 		}
 		skipWhitespaceInto(data, &position)
 		if position >= len(data) {
-			return visited, false, false, errReviewCommentMalformed
+			return visited, admitted, false, false, errReviewCommentMalformed
 		}
 		switch data[position] {
 		case ',':
@@ -184,14 +209,14 @@ func decodeReviewCommentPageChecked(data []byte, remaining int64, check func() e
 		case ']':
 			position++
 			if skipJSONWhitespace(data, position) != len(data) {
-				return visited, false, false, errReviewCommentMalformed
+				return visited, admitted, false, false, errReviewCommentMalformed
 			}
 			if err := checkReviewCommentWork(check); err != nil {
-				return visited, false, false, err
+				return visited, admitted, false, false, err
 			}
-			return visited, true, false, nil
+			return visited, admitted, true, false, nil
 		default:
-			return visited, false, false, errReviewCommentMalformed
+			return visited, admitted, false, false, errReviewCommentMalformed
 		}
 	}
 }

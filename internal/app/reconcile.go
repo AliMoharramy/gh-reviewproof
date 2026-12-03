@@ -86,23 +86,36 @@ type Counts struct {
 	// Examined* count raw source rows before reconciliation. RawCommentObservations
 	// is the saturated cross-source sum; Retained* count view slots and
 	// Accessible* count slots whose observation getters returned a row.
-	ExaminedRESTCommentObservations                  int64
-	ExaminedGraphQLCommentObservations               int64
-	ExaminedGraphQLThreadObservations                int64
-	RawCommentObservations                           int64
-	RetainedRESTCommentObservations                  int64
-	RetainedGraphQLCommentObservations               int64
-	RetainedGraphQLThreadObservations                int64
-	SourceReportedRawRESTCommentObservations         int64
-	SourceReportedRetainedRESTCommentObservations    int64
-	SourceReportedRawGraphQLCommentObservations      int64
-	SourceReportedRetainedGraphQLCommentObservations int64
-	SourceReportedRawGraphQLThreadObservations       int64
-	SourceReportedRetainedGraphQLThreadObservations  int64
-	AccessibleRESTCommentObservations                int64
-	AccessibleGraphQLCommentObservations             int64
-	AccessibleGraphQLThreadObservations              int64
-	UnexplainedRetainedCountDiscrepancies            int64
+	SharedAdmissionTracked                             bool
+	ExaminedRESTCommentObservations                    int64
+	ExaminedGraphQLCommentObservations                 int64
+	ExaminedGraphQLThreadObservations                  int64
+	RawCommentObservations                             int64
+	RetainedRESTCommentObservations                    int64
+	RetainedGraphQLCommentObservations                 int64
+	RetainedGraphQLThreadObservations                  int64
+	SourceReportedRawRESTCommentObservations           int64
+	SourceReportedAdmittedRESTCommentObservations      int64
+	SourceReportedNormalizedRESTCommentObservations    int64
+	SourceReportedRESTCommentOverflowWitnesses         int64
+	SourceReportedRESTCommentAdmissionRefusals         int64
+	SourceReportedRetainedRESTCommentObservations      int64
+	SourceReportedRawGraphQLCommentObservations        int64
+	SourceReportedAdmittedGraphQLCommentObservations   int64
+	SourceReportedNormalizedGraphQLCommentObservations int64
+	SourceReportedGraphQLCommentOverflowWitnesses      int64
+	SourceReportedGraphQLCommentAdmissionRefusals      int64
+	SourceReportedRetainedGraphQLCommentObservations   int64
+	SourceReportedRawGraphQLThreadObservations         int64
+	SourceReportedRetainedGraphQLThreadObservations    int64
+	AccessibleRESTCommentObservations                  int64
+	AccessibleGraphQLCommentObservations               int64
+	AccessibleGraphQLThreadObservations                int64
+	UnexplainedRetainedCountDiscrepancies              int64
+	AdmittedCommentObservations                        int64
+	NormalizedCommentObservations                      int64
+	CommentOverflowWitnesses                           int64
+	CommentAdmissionRefusals                           int64
 	// DistinctValidatedIdentities counts unique typed identity values; repeated
 	// parent references are reported separately and never inflate this count.
 	DistinctValidatedIdentities int64
@@ -388,10 +401,15 @@ func Reconcile(ctx context.Context, identity ports.PRIdentity,
 		return result
 	}
 	sourceCountsTrusted := sourceCountsConsistent(&result, rest, threads, restUsable, threadsUsable)
-	if result.Counts.RawCommentObservations > MaximumExaminedCommentObservations {
-		// Shared admission is intentionally deferred to C16. C10 retains the
-		// already observed evidence and reports the combined raw count.
-		result.addIssue(IssueCombinedAdmissionDeferred, result.Counts.RawCommentObservations-MaximumExaminedCommentObservations)
+	combinedAdmissionCount := result.Counts.RawCommentObservations
+	if result.Counts.SharedAdmissionTracked {
+		combinedAdmissionCount = result.Counts.AdmittedCommentObservations
+	}
+	if combinedAdmissionCount > MaximumExaminedCommentObservations {
+		// New quota-aware sources report the monotonic admitted count separately
+		// from one unadmitted overflow witness. Legacy isolated C08/C09 views keep
+		// their accepted raw-count compatibility behavior.
+		result.addIssue(IssueCombinedAdmissionDeferred, combinedAdmissionCount-MaximumExaminedCommentObservations)
 	}
 
 	if restUsable && threadsUsable &&
@@ -711,12 +729,40 @@ func withinInputBounds(result *Result, rest ports.ReviewCommentsView, threads po
 		result.addIssue(IssueInputLimitExceeded, 1)
 		return true
 	}
+	checkCommentAdmission := func(raw, admitted, normalized, witnesses, refusals, retained, actual, maximum int64,
+		partial bool) bool {
+		if actual < 0 || raw < 0 || admitted < 0 || normalized < 0 || witnesses < 0 || refusals < 0 || retained < 0 ||
+			actual > maximum || admitted > maximum || normalized > admitted || retained > normalized ||
+			admitted > raw || raw-admitted != witnesses || refusals > witnesses || retained < actual {
+			result.addIssue(IssueSourceCountInconsistent, 1)
+			return actual <= maximum && admitted <= maximum
+		}
+		if witnesses > 1 || witnesses > 0 && !partial {
+			result.addIssue(IssueSourceCountInconsistent, 1)
+			result.addIssue(IssueInputLimitExceeded, 1)
+			return true
+		}
+		if raw > maximum && !(raw == maximum+1 && admitted == maximum && witnesses == 1 && partial) {
+			result.addIssue(IssueSourceCountInconsistent, 1)
+			result.addIssue(IssueInputLimitExceeded, 1)
+			return true
+		}
+		return true
+	}
 	if restUsable {
 		counts := rest.Counts()
 		actual := int64(rest.ObservationCount())
 		partial := rest.Coverage() == ports.CollectionCoveragePartial
-		if !checkRawSentinel(counts.RawCommentObservations, counts.RetainedObservations, actual,
-			MaximumRESTCommentObservations, partial) {
+		withinBounds := false
+		if counts.AdmissionTracked {
+			withinBounds = checkCommentAdmission(counts.RawCommentObservations, counts.AdmittedCommentObservations,
+				counts.NormalizedObservations, counts.OverflowWitnesses, counts.AdmissionRefusals,
+				counts.RetainedObservations, actual, MaximumRESTCommentObservations, partial)
+		} else {
+			withinBounds = checkRawSentinel(counts.RawCommentObservations, counts.RetainedObservations, actual,
+				MaximumRESTCommentObservations, partial)
+		}
+		if !withinBounds {
 			invalid = true
 		}
 	}
@@ -725,8 +771,17 @@ func withinInputBounds(result *Result, rest ports.ReviewCommentsView, threads po
 		comments := int64(threads.CommentCount())
 		threadCount := int64(threads.ThreadCount())
 		partial := threads.Coverage() == ports.CollectionCoveragePartial
-		if !checkRawSentinel(counts.RawCommentObservations, counts.RetainedCommentObservations, comments,
-			MaximumGraphQLCommentObservations, partial) {
+		commentPartial := partial || threads.OuterCoverage() == ports.EnumerationCoveragePartial
+		withinCommentBounds := false
+		if counts.AdmissionTracked {
+			withinCommentBounds = checkCommentAdmission(counts.RawCommentObservations, counts.AdmittedCommentObservations,
+				counts.NormalizedObservations, counts.OverflowWitnesses, counts.AdmissionRefusals,
+				counts.RetainedCommentObservations, comments, MaximumGraphQLCommentObservations, commentPartial)
+		} else {
+			withinCommentBounds = checkRawSentinel(counts.RawCommentObservations, counts.RetainedCommentObservations, comments,
+				MaximumGraphQLCommentObservations, commentPartial)
+		}
+		if !withinCommentBounds {
 			invalid = true
 		}
 		threadPartial := partial || threads.OuterCoverage() == ports.EnumerationCoveragePartial
@@ -757,7 +812,10 @@ func sourceCountsConsistent(result *Result, rest ports.ReviewCommentsView, threa
 			counts.KnownRoots, counts.KnownReplies, counts.UnknownRelationships) ||
 			counts.RawCommentObservations < 0 || counts.RetainedObservations < 0 ||
 			counts.RawCommentObservations < counts.RetainedObservations || counts.RawCommentObservations < actual ||
-			counts.RetainedObservations < actual {
+			counts.RetainedObservations < actual || counts.AdmissionTracked &&
+			!validCommentAdmissionCounts(counts.RawCommentObservations, counts.AdmittedCommentObservations,
+				counts.NormalizedObservations, counts.OverflowWitnesses, counts.AdmissionRefusals,
+				counts.RetainedObservations, MaximumRESTCommentObservations) {
 			consistent = false
 		}
 	}
@@ -774,7 +832,10 @@ func sourceCountsConsistent(result *Result, rest ports.ReviewCommentsView, threa
 				counts.IncompleteNestedConnections) ||
 			counts.RawCommentObservations < 0 || counts.RetainedCommentObservations < 0 ||
 			counts.RawCommentObservations < counts.RetainedCommentObservations || counts.RawCommentObservations < commentCount ||
-			counts.RetainedCommentObservations < commentCount || counts.RawThreadObservations < 0 ||
+			counts.RetainedCommentObservations < commentCount || counts.AdmissionTracked &&
+			!validCommentAdmissionCounts(counts.RawCommentObservations, counts.AdmittedCommentObservations,
+				counts.NormalizedObservations, counts.OverflowWitnesses, counts.AdmissionRefusals,
+				counts.RetainedCommentObservations, MaximumGraphQLCommentObservations) || counts.RawThreadObservations < 0 ||
 			counts.RetainedThreadObservations < 0 || counts.RawThreadObservations < counts.RetainedThreadObservations ||
 			counts.RawThreadObservations < threadCount || counts.RetainedThreadObservations < threadCount {
 			consistent = false
@@ -784,6 +845,12 @@ func sourceCountsConsistent(result *Result, rest ports.ReviewCommentsView, threa
 		result.addIssue(IssueSourceCountInconsistent, 1)
 	}
 	return consistent
+}
+
+func validCommentAdmissionCounts(raw, admitted, normalized, witnesses, refusals, retained, maximum int64) bool {
+	return raw >= 0 && admitted >= 0 && normalized >= 0 && witnesses >= 0 && refusals >= 0 && retained >= 0 &&
+		admitted <= maximum && normalized <= admitted && retained <= normalized && admitted <= raw &&
+		raw-admitted == witnesses && witnesses <= 1 && refusals <= witnesses
 }
 
 func validateAccessibleRetainedCounts(result *Result, rest ports.ReviewCommentsView, threads ports.ReviewThreadsView,
@@ -1058,9 +1125,17 @@ func validateThreadsView(result *Result, identity ports.PRIdentity, view ports.R
 
 func collectCounts(rest ports.ReviewCommentsView, threads ports.ReviewThreadsView) Counts {
 	var result Counts
+	hasSource := false
+	allSourcesTrackAdmission := true
 	if rest != nil {
+		hasSource = true
 		counts := rest.Counts()
+		allSourcesTrackAdmission = allSourcesTrackAdmission && counts.AdmissionTracked
 		result.SourceReportedRawRESTCommentObservations = counts.RawCommentObservations
+		result.SourceReportedAdmittedRESTCommentObservations = counts.AdmittedCommentObservations
+		result.SourceReportedNormalizedRESTCommentObservations = counts.NormalizedObservations
+		result.SourceReportedRESTCommentOverflowWitnesses = counts.OverflowWitnesses
+		result.SourceReportedRESTCommentAdmissionRefusals = counts.AdmissionRefusals
 		result.SourceReportedRetainedRESTCommentObservations = counts.RetainedObservations
 		result.ExaminedRESTCommentObservations = max(counts.RawCommentObservations, int64(max(0, rest.ObservationCount())))
 		result.RetainedRESTCommentObservations = int64(max(0, rest.ObservationCount()))
@@ -1069,8 +1144,14 @@ func collectCounts(rest ports.ReviewCommentsView, threads ports.ReviewThreadsVie
 		result.ObservedRESTRoots = nonnegative(counts.KnownRoots)
 	}
 	if threads != nil {
+		hasSource = true
 		counts := threads.Counts()
+		allSourcesTrackAdmission = allSourcesTrackAdmission && counts.AdmissionTracked
 		result.SourceReportedRawGraphQLCommentObservations = counts.RawCommentObservations
+		result.SourceReportedAdmittedGraphQLCommentObservations = counts.AdmittedCommentObservations
+		result.SourceReportedNormalizedGraphQLCommentObservations = counts.NormalizedObservations
+		result.SourceReportedGraphQLCommentOverflowWitnesses = counts.OverflowWitnesses
+		result.SourceReportedGraphQLCommentAdmissionRefusals = counts.AdmissionRefusals
 		result.SourceReportedRetainedGraphQLCommentObservations = counts.RetainedCommentObservations
 		result.SourceReportedRawGraphQLThreadObservations = counts.RawThreadObservations
 		result.SourceReportedRetainedGraphQLThreadObservations = counts.RetainedThreadObservations
@@ -1084,7 +1165,20 @@ func collectCounts(rest ports.ReviewCommentsView, threads ports.ReviewThreadsVie
 			saturatingAdd(nonnegative(counts.ConflictedThreads), nonnegative(counts.ConflictedComments)))
 		result.ObservedGraphQLLogicalThreads = max(counts.RawThreadObservations, int64(max(0, threads.ThreadCount())))
 	}
+	result.SharedAdmissionTracked = hasSource && allSourcesTrackAdmission
 	result.RawCommentObservations = saturatingAdd(result.ExaminedRESTCommentObservations, result.ExaminedGraphQLCommentObservations)
+	result.AdmittedCommentObservations = saturatingAdd(
+		nonnegative(result.SourceReportedAdmittedRESTCommentObservations),
+		nonnegative(result.SourceReportedAdmittedGraphQLCommentObservations))
+	result.NormalizedCommentObservations = saturatingAdd(
+		nonnegative(result.SourceReportedNormalizedRESTCommentObservations),
+		nonnegative(result.SourceReportedNormalizedGraphQLCommentObservations))
+	result.CommentOverflowWitnesses = saturatingAdd(
+		nonnegative(result.SourceReportedRESTCommentOverflowWitnesses),
+		nonnegative(result.SourceReportedGraphQLCommentOverflowWitnesses))
+	result.CommentAdmissionRefusals = saturatingAdd(
+		nonnegative(result.SourceReportedRESTCommentAdmissionRefusals),
+		nonnegative(result.SourceReportedGraphQLCommentAdmissionRefusals))
 	return result
 }
 

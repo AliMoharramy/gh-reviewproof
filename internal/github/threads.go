@@ -15,7 +15,7 @@ import (
 
 const (
 	reviewThreadAcquisitionLimit  int64 = 500
-	threadCommentAcquisitionLimit int64 = 2_000
+	threadCommentAcquisitionLimit int64 = int64(ports.MaximumReviewCommentObservations)
 	maxThreadIssues                     = 64
 	threadIndexEntryBytes         int64 = 160
 	threadCollectionScratch       int64 = 4096
@@ -269,17 +269,24 @@ func (issue ReviewThreadIssue) ThreadIndex() int          { return issue.threadI
 func (issue ReviewThreadIssue) Position() int             { return issue.position }
 func (issue ReviewThreadIssue) Count() uint64             { return issue.count }
 
-// ThreadAcquisitionCounts separate raw examined elements from retained unique
-// observations. Duplicate, invalid, unusable, and conflict counts can overlap
-// raw elements; retained counts describe live entries and become zero after
-// fatal cleanup or Release.
+// ThreadAcquisitionCounts separate raw comment observations from quota
+// admissions, normalized comments and retained unique observations. Raw comment
+// counts include admitted comments plus at most one overflow witness per
+// collection; a refused witness is not normalized or retained. Duplicate,
+// invalid, unusable and conflict counts can overlap raw elements. Retained
+// counts describe live entries and become zero after fatal cleanup or Release.
 type ThreadAcquisitionCounts struct {
+	AdmissionTracked            bool
 	OuterPagesRequested         int64
 	OuterPagesDecoded           int64
 	NestedPagesRequested        int64
 	NestedPagesDecoded          int64
 	RawThreadElements           int64
 	RawCommentElements          int64
+	AdmittedCommentElements     int64
+	NormalizedCommentElements   int64
+	OverflowWitnesses           int64
+	AdmissionRefusals           int64
 	RetainedThreads             int64
 	RetainedComments            int64
 	ExactDuplicateThreads       int64

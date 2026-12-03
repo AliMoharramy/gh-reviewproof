@@ -19,6 +19,14 @@ import (
 // nested pages, then advances the outer cursor. This bounds concurrent work
 // and retains earlier observations when one nested connection fails.
 func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity ports.PRIdentity) (*ReviewThreadsCollection, error) {
+	return source.CollectReviewThreadsWithAdmission(ctx, identity, ports.NewReviewCommentAdmission())
+}
+
+// CollectReviewThreadsWithAdmission uses the supplied invocation-wide quota
+// for all embedded and nested comment connections. It never creates a local
+// allowance or resets consumed admissions.
+func (source *IdentitySource) CollectReviewThreadsWithAdmission(ctx context.Context, identity ports.PRIdentity,
+	commentAdmission ports.ReviewCommentAdmission) (*ReviewThreadsCollection, error) {
 	if source == nil || source.client == nil || source.client.budget == nil || source.now == nil {
 		collection := fatalReviewThreadsCollection(nil, ThreadIssueInvalidIdentity, ErrorInvalidInput)
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
@@ -28,6 +36,10 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 		!identity.HeadSHA().Valid() || identity.ObservedAt().IsZero() || ctx == nil {
 		collection := fatalReviewThreadsCollection(budget.RetainedPayloads(), ThreadIssueInvalidIdentity, ErrorInvalidInput)
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueInvalidIdentity, class: ErrorInvalidInput, fatal: true}
+	}
+	if commentAdmission == nil {
+		collection := fatalReviewThreadsCollection(budget.RetainedPayloads(), ThreadIssueResourceLimit, ErrorResourceLimit)
+		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueResourceLimit, class: ErrorResourceLimit, fatal: true}
 	}
 	started := source.now().UTC()
 	if started.IsZero() {
@@ -39,6 +51,7 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 		return collection, &ReviewThreadsCollectionError{issue: ThreadIssueResourceLimit, class: ErrorResourceLimit}
 	}
 	state := collection.state
+	state.counts.AdmissionTracked = true
 	if createErr != nil {
 		finishReviewThreadsCollection(source.now, state)
 		return collection, reviewThreadsError(state)
@@ -58,6 +71,10 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 	pageNumber := 1
 	outerGap := false
 	outerTerminal := false
+	// The outer connection gets one page probe after exact quota exhaustion;
+	// empty nonterminal probes remain unknown and are never followed repeatedly.
+	outerExhaustionProbeUsed := false
+	commentAdmissionExhausted := false
 	stopAll := false
 	var page decodedOuterThreadPage
 	var envelope graphqlEnvelope
@@ -70,6 +87,9 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			addThreadWorkIssue(state, failure, ThreadIssueScopeOuter, pageNumber, -1)
 			outerGap = true
 			break
+		}
+		if commentAdmission.Remaining() == 0 {
+			outerExhaustionProbeUsed = true
 		}
 		state.counts.OuterPagesRequested = saturatingAddInt64(state.counts.OuterPagesRequested, 1)
 		response, requestErr := source.client.ReviewThreads(ctx, identity.Target(), cursor)
@@ -96,9 +116,17 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			break
 		}
 		page, envelope, decodeErr, unlocalizable = decodeOuterThreadResponse(response, pageNumber,
-			reviewThreadAcquisitionLimit-state.counts.RawThreadElements,
-			threadCommentAcquisitionLimit-state.counts.RawCommentElements,
+			reviewThreadAcquisitionLimit-state.counts.RawThreadElements, commentAdmission,
 			func() error { return threadWorkError(ctx, budget) })
+		state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, page.rawCommentCount)
+		state.counts.AdmittedCommentElements = saturatingAddInt64(state.counts.AdmittedCommentElements,
+			page.admittedCommentCount)
+		state.counts.NormalizedCommentElements = saturatingAddInt64(state.counts.NormalizedCommentElements,
+			page.normalizedCommentCount)
+		state.counts.OverflowWitnesses = saturatingAddInt64(state.counts.OverflowWitnesses,
+			page.commentOverflowWitnesses)
+		state.counts.AdmissionRefusals = saturatingAddInt64(state.counts.AdmissionRefusals,
+			page.commentAdmissionRefusals)
 		if accessClass := graphqlOperationAccessClass(envelope, "repository", "pullRequest"); accessClass != "" {
 			if decodeErr != nil {
 				kind, class := threadDecodeFailure(decodeErr)
@@ -153,7 +181,6 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 		}
 		if unlocalizable {
 			state.counts.RawThreadElements = saturatingAddInt64(state.counts.RawThreadElements, page.rawCount)
-			state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, page.rawCommentCount)
 			state.addIssue(ThreadIssueUnlocalizableGraphQLError, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
 				ErrorInvalidResponse, pageNumber, -1, 0, 1)
 			outerGap = true
@@ -175,7 +202,6 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			outerGap = true
 		} else {
 			state.counts.RawThreadElements = saturatingAddInt64(state.counts.RawThreadElements, page.rawCount)
-			state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, page.rawCommentCount)
 			if page.crossedLimit {
 				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
 					ErrorResourceLimit, pageNumber, -1, 0, 1)
@@ -184,6 +210,7 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			if page.commentLimitCrossed {
 				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 					ErrorResourceLimit, pageNumber, -1, 0, 1)
+				commentAdmissionExhausted = true
 			}
 			allowNestedRequests := !page.crossedLimit && !page.commentLimitCrossed && prIdentityTrusted
 			for _, node := range page.threads {
@@ -229,8 +256,12 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 				if !prIdentityTrusted {
 					allowNestedRequests = false
 				}
-				if !processThreadCommentConnection(ctx, source, state, &retention, &indexes, identity, &nestedCursors,
-					threadIndex, node.observation.nodeID.value, node.comments, pageNumber, allowNestedRequests) {
+				if commentAdmissionExhausted {
+					allowNestedRequests = false
+				}
+				if !processThreadCommentConnection(ctx, source, state, &retention, &indexes, identity, commentAdmission, &nestedCursors,
+					threadIndex, node.observation.nodeID.value, node.comments, pageNumber, allowNestedRequests,
+					&commentAdmissionExhausted) {
 					stopAll = true
 					outerGap = true
 					break
@@ -241,6 +272,10 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			outerGap = true
 		}
 		if stopAll || state.coverage == ThreadCollectionFatal {
+			break
+		}
+		if commentAdmissionExhausted {
+			outerGap = true
 			break
 		}
 		if page.crossedLimit {
@@ -257,11 +292,19 @@ func (source *IdentitySource) CollectReviewThreads(ctx context.Context, identity
 			outerTerminal = true
 			break
 		}
-		if state.counts.RawThreadElements >= reviewThreadAcquisitionLimit ||
-			state.counts.RawCommentElements >= threadCommentAcquisitionLimit {
+		if state.counts.RawThreadElements >= reviewThreadAcquisitionLimit {
 			state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
 				ErrorResourceLimit, pageNumber, -1, 0, 1)
 			break
+		}
+		if commentAdmission.Remaining() == 0 {
+			if outerExhaustionProbeUsed {
+				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeOuter,
+					ErrorResourceLimit, pageNumber, -1, 0, 1)
+				outerGap = true
+				break
+			}
+			outerExhaustionProbeUsed = true
 		}
 		cursorValue, cursorKnown := page.endCursor.Value()
 		if !cursorKnown || !validCursor(&cursorValue) {
@@ -369,10 +412,12 @@ func reviewThreadsHaveLimitation(state *reviewThreadsCollectionState) bool {
 }
 
 func processThreadCommentConnection(ctx context.Context, source *IdentitySource, state *reviewThreadsCollectionState,
-	retention *threadRetention, indexes *threadIndexes, identity ports.PRIdentity, cursors *threadCursorTracker,
+	retention *threadRetention, indexes *threadIndexes, identity ports.PRIdentity, admission ports.ReviewCommentAdmission,
+	cursors *threadCursorTracker,
 	threadIndex int, threadID string,
-	initial decodedThreadCommentConnection, pageNumber int, allowRequests bool) (continueCollection bool) {
-	if state == nil || source == nil || source.client == nil || retention == nil || indexes == nil || cursors == nil ||
+	initial decodedThreadCommentConnection, pageNumber int, allowRequests bool,
+	commentAdmissionExhausted *bool) (continueCollection bool) {
+	if state == nil || source == nil || source.client == nil || admission == nil || retention == nil || indexes == nil || cursors == nil ||
 		threadIndex < 0 || threadIndex >= len(state.threads) {
 		return false
 	}
@@ -381,6 +426,9 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 		return false
 	}
 	nestedPageNumber := 1
+	// Nested connections use the same one-page exhausted-cap probe policy as
+	// the outer connection, scoped to this thread's comment connection.
+	exhaustionProbeUsed := false
 	logical := &state.threadGroups[groupIndex]
 	var nested decodedNestedThreadPage
 	var envelope graphqlEnvelope
@@ -429,7 +477,10 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 		state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 			ErrorResourceLimit, pageNumber, threadIndex, 0, 1)
 		setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-		return false
+		if commentAdmissionExhausted != nil {
+			*commentAdmissionExhausted = true
+		}
+		return true
 	}
 	if logical.identityConflicted || logical.membershipPartial {
 		state.addIssue(ThreadIssueNestedIncomplete, ThreadIssueCoverageGap, ThreadIssueScopeNested,
@@ -462,12 +513,6 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 		setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 		return true
 	}
-	if state.counts.RawCommentElements >= threadCommentAcquisitionLimit {
-		state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
-			ErrorResourceLimit, pageNumber, threadIndex, 0, 1)
-		setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-		return false
-	}
 	cursor, known := initial.endCursor.Value()
 	if !known || !validCursor(&cursor) {
 		kind := ThreadIssueMissingCursor
@@ -490,6 +535,9 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			addThreadWorkIssue(state, failure, ThreadIssueScopeNested, nestedPageNumber, threadIndex)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return false
+		}
+		if admission.Remaining() == 0 {
+			exhaustionProbeUsed = true
 		}
 		state.counts.NestedPagesRequested = saturatingAddInt64(state.counts.NestedPagesRequested, 1)
 		response, requestErr := source.client.ThreadComments(ctx, threadID, &cursor)
@@ -517,9 +565,20 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return false
 		}
-		nested, envelope, decodeErr, unlocalizable = decodeNestedThreadResponse(response,
-			threadCommentAcquisitionLimit-state.counts.RawCommentElements,
+		nested, envelope, decodeErr, unlocalizable = decodeNestedThreadResponse(response, admission,
 			func() error { return threadWorkError(ctx, source.client.budget) })
+		state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, nested.comments.rawCount)
+		state.counts.AdmittedCommentElements = saturatingAddInt64(state.counts.AdmittedCommentElements,
+			nested.comments.admittedCount)
+		state.counts.NormalizedCommentElements = saturatingAddInt64(state.counts.NormalizedCommentElements,
+			nested.comments.normalizedCount)
+		state.counts.OverflowWitnesses = saturatingAddInt64(state.counts.OverflowWitnesses,
+			nested.comments.overflowWitnesses)
+		state.counts.AdmissionRefusals = saturatingAddInt64(state.counts.AdmissionRefusals,
+			nested.comments.admissionRefusals)
+		if (nested.comments.overflowWitnesses > 0 || nested.comments.admissionRefusals > 0) && commentAdmissionExhausted != nil {
+			*commentAdmissionExhausted = true
+		}
 		if accessClass := graphqlOperationAccessClass(envelope, "node"); accessClass != "" {
 			if decodeErr != nil {
 				kind, class := threadDecodeFailure(decodeErr)
@@ -567,14 +626,12 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			return true
 		}
 		if unlocalizable {
-			state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, nested.comments.rawCount)
 			state.addIssue(ThreadIssueUnlocalizableGraphQLError, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 				ErrorInvalidResponse, nestedPageNumber, threadIndex, 0, 1)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
 			return true
 		}
 		state.counts.NestedPagesDecoded = saturatingAddInt64(state.counts.NestedPagesDecoded, 1)
-		state.counts.RawCommentElements = saturatingAddInt64(state.counts.RawCommentElements, nested.comments.rawCount)
 		nodeID, nodeIDValid := nested.nodeID.Value()
 		if !nested.nodeUsable || !nodeIDValid || nodeID != threadID {
 			state.addIssue(ThreadIssueNestedIdentityMismatch, ThreadIssueCoverageGap, ThreadIssueScopeNested,
@@ -606,7 +663,10 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
 				ErrorResourceLimit, nestedPageNumber, threadIndex, 0, 1)
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-			return false
+			if commentAdmissionExhausted != nil {
+				*commentAdmissionExhausted = true
+			}
+			return true
 		}
 		if logical.identityConflicted || logical.membershipPartial {
 			state.addIssue(ThreadIssueNestedIncomplete, ThreadIssueCoverageGap, ThreadIssueScopeNested,
@@ -632,11 +692,14 @@ func processThreadCommentConnection(ctx context.Context, source *IdentitySource,
 			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationComplete)
 			return true
 		}
-		if state.counts.RawCommentElements >= threadCommentAcquisitionLimit {
-			state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
-				ErrorResourceLimit, nestedPageNumber, threadIndex, 0, 1)
-			setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
-			return false
+		if admission.Remaining() == 0 {
+			if exhaustionProbeUsed {
+				state.addIssue(ThreadIssueResourceLimit, ThreadIssueCoverageGap, ThreadIssueScopeNested,
+					ErrorResourceLimit, nestedPageNumber, threadIndex, 0, 1)
+				setThreadNestedCoverage(state, threadIndex, ThreadEnumerationPartial)
+				return true
+			}
+			exhaustionProbeUsed = true
 		}
 		nextCursor, cursorKnown := nested.comments.endCursor.Value()
 		if !cursorKnown || !validCursor(&nextCursor) {
@@ -821,7 +884,7 @@ func clearDecodedNestedPage(page *decodedNestedThreadPage) {
 	*page = decodedNestedThreadPage{}
 }
 
-func decodeOuterThreadResponse(response Response, pageNumber int, remainingThreads, remainingComments int64,
+func decodeOuterThreadResponse(response Response, pageNumber int, remainingThreads int64, admission ports.ReviewCommentAdmission,
 	check func() error) (page decodedOuterThreadPage, envelope graphqlEnvelope, decodeErr error, unlocalizable bool) {
 	if response.Payload == nil {
 		return page, envelope, errGraphQLMalformed, false
@@ -838,7 +901,7 @@ func decodeOuterThreadResponse(response Response, pageNumber int, remainingThrea
 	if envelope.errorsState == graphqlErrorsMalformed || envelope.dataState != ThreadFieldValid {
 		return page, envelope, nil, false
 	}
-	page, decodeErr = decodeOuterThreadPage(envelope, pageNumber, remainingThreads, remainingComments, check)
+	page, decodeErr = decodeOuterThreadPageWithAdmission(envelope, pageNumber, remainingThreads, admission, check)
 	if decodeErr != nil {
 		return page, envelope, decodeErr, false
 	}
@@ -848,7 +911,7 @@ func decodeOuterThreadResponse(response Response, pageNumber int, remainingThrea
 	return page, envelope, nil, false
 }
 
-func decodeNestedThreadResponse(response Response, remainingComments int64,
+func decodeNestedThreadResponse(response Response, admission ports.ReviewCommentAdmission,
 	check func() error) (page decodedNestedThreadPage, envelope graphqlEnvelope, decodeErr error, unlocalizable bool) {
 	if response.Payload == nil {
 		return page, envelope, errGraphQLMalformed, false
@@ -865,7 +928,7 @@ func decodeNestedThreadResponse(response Response, remainingComments int64,
 	if envelope.errorsState == graphqlErrorsMalformed || envelope.dataState != ThreadFieldValid {
 		return page, envelope, nil, false
 	}
-	page, decodeErr = decodeNestedThreadPage(envelope, remainingComments, check)
+	page, decodeErr = decodeNestedThreadPageWithAdmission(envelope, admission, check)
 	if decodeErr != nil {
 		return page, envelope, decodeErr, false
 	}

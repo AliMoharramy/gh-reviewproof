@@ -62,6 +62,7 @@ func blobTestSHA(t *testing.T, value string) domain.SHA {
 
 func blobTestAdapter(t *testing.T, budget *InvocationBudget, roundTrip transportRoundTripFunc) *BlobAdapter {
 	t.Helper()
+	t.Cleanup(budget.Release)
 	adapter, err := NewBlobAdapter(testClient(t, budget, roundTrip))
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +250,7 @@ func TestBlobAdapterReadsExactNestedFileAtImmutableCommit(t *testing.T) {
 		t.Fatal("file view did not retain its bounded evidence lease")
 	}
 	view.Release()
+	budget.Release()
 	if view.Retained() || budget.RetainedPayloads().Used() != 0 {
 		t.Fatalf("release left view/budget retained: %t/%d", view.Retained(), budget.RetainedPayloads().Used())
 	}
@@ -1128,6 +1130,7 @@ func TestBlobAdapterCompetingLeasePreventsDecodedAllocationAndIsReleased(t *test
 		t.Fatalf("competing lease exposed unverified content: state=%v verified=%v", view.ContentState(), view.VerifiedBlobSHA())
 	}
 	view.Release()
+	budget.Release()
 	if got := budget.RetainedPayloads().Used(); got != fillerSize {
 		filler.Release()
 		t.Fatalf("view release did not preserve only the competing lease: used=%d want=%d", got, fillerSize)
@@ -1153,6 +1156,7 @@ func TestBlobAdapterReleasesAllPayloadsAfterContentFailure(t *testing.T) {
 		t.Fatal("partial evidence should retain its view lease until Release")
 	}
 	view.Release()
+	budget.Release()
 	if got := budget.RetainedPayloads().Used(); got != 0 {
 		t.Fatalf("hash mismatch leaked response or view payload bytes: %d", got)
 	}
@@ -1360,7 +1364,14 @@ func TestC12RTreeDuplicateIndexUsesSharedPayloadBudget(t *testing.T) {
 		t.Fatalf("budget-limited duplicate index established absence or continued: state=%v terminal=%v requests=%d",
 			view.IdentityState(), view.TerminalEntry(), budget.RequestCount())
 	}
+	adapter.cache.mu.Lock()
+	retainedTrees := len(adapter.cache.trees)
+	adapter.cache.mu.Unlock()
+	if retainedTrees != 0 {
+		t.Fatalf("memory refusal retained a partial tree index: %d entries", retainedTrees)
+	}
 	view.Release()
+	budget.Release()
 	if got := budget.RetainedPayloads().Used(); got != filler.Size() {
 		t.Fatalf("failed tree parse retained parser/index bytes: used=%d filler=%d", got, filler.Size())
 	}
@@ -1646,6 +1657,7 @@ func TestBlobAdapterReleasesEveryResponseLeaseAfterAcquisitionFailure(t *testing
 			}
 			requireBlobFailure(t, err, test.want)
 			view.Release()
+			budget.Release()
 			if got := budget.RetainedPayloads().Used(); got != 0 {
 				t.Fatalf("failure path leaked response or view bytes: %d", got)
 			}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
+	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
 
 func TestCollectReviewThreadsPaginatesOuterAndNestedConnections(t *testing.T) {
@@ -3397,7 +3398,7 @@ func TestDecodeOuterThreadResponseReleasesPayloadAndBorrowedEnvelope(t *testing.
 	}
 	payload := &Payload{state: &payloadState{data: body, lease: lease}}
 	page, envelope, decodeErr, unlocalizable := decodeOuterThreadResponse(Response{Payload: payload}, 1,
-		reviewThreadAcquisitionLimit, threadCommentAcquisitionLimit, nil)
+		reviewThreadAcquisitionLimit, ports.NewReviewCommentAdmission(), nil)
 	if decodeErr != nil || unlocalizable || envelope.data != nil || len(payload.Bytes()) != 0 || budget.RetainedPayloads().Used() != 0 {
 		t.Fatalf("decodeErr=%v unlocalizable=%t envelopeData=%d payload=%d retained=%d", decodeErr,
 			unlocalizable, len(envelope.data), len(payload.Bytes()), budget.RetainedPayloads().Used())
