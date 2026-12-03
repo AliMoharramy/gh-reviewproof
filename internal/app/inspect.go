@@ -2017,7 +2017,12 @@ func (inspector *Inspector) verifyPatch(cache *inspectCache, resultLease ports.R
 		}
 		return domain.PatchResult{}, patch.VerifyFailureCanceled, false
 	}
-	estimate, ok := estimatePatchReplayBytes(group.selected.patchSize)
+	replayPatchSize := group.selected.patchSize
+	if endpointsEqual {
+		// Verify checks eligible endpoint bytes before parsing the selected patch.
+		replayPatchSize = 0
+	}
+	estimate, ok := estimatePatchReplayBytes(replayPatchSize)
 	if !ok {
 		return domain.PatchResult{}, patch.VerifyFailureResourceLimit, true
 	}

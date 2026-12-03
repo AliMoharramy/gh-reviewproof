@@ -186,25 +186,26 @@ func runDirectInspectR1(t *testing.T, identity ports.PRIdentity, anchor domain.R
 
 func TestInspectR1IdenticalByteVerificationMatrix(t *testing.T) {
 	tests := []struct {
-		name             string
-		sameCommit       bool
-		absentRow        bool
-		truncated        bool
-		unsupportedText  bool
-		empty            bool
-		missingPatch     bool
-		malformedPatch   bool
-		mismatchedPatch  bool
-		contradictoryRow bool
-		wantFailure      patch.VerificationFailure
-		wantVerification domain.PatchVerification
-		wantClass        domain.EvidenceClassification
-		wantCoverage     domain.CoverageState
-		wantStatus       AttemptOutcome
-		wantCompareCalls int32
-		wantBlobCalls    int32
-		wantReplayCalls  uint64
-		wantCopyCalls    int32
+		name               string
+		sameCommit         bool
+		absentRow          bool
+		truncated          bool
+		unsupportedText    bool
+		empty              bool
+		missingPatch       bool
+		malformedPatch     bool
+		mismatchedPatch    bool
+		contradictoryRow   bool
+		largeSelectedPatch bool
+		wantFailure        patch.VerificationFailure
+		wantVerification   domain.PatchVerification
+		wantClass          domain.EvidenceClassification
+		wantCoverage       domain.CoverageState
+		wantStatus         AttemptOutcome
+		wantCompareCalls   int32
+		wantBlobCalls      int32
+		wantReplayCalls    uint64
+		wantCopyCalls      int32
 	}{
 		{name: "same commit", sameCommit: true, wantVerification: domain.PatchIdenticalBytesVerified, wantClass: domain.EvidenceFileUnchanged,
 			wantCoverage: domain.CoverageComplete, wantStatus: AttemptComplete, wantBlobCalls: 1, wantReplayCalls: 1, wantCopyCalls: 1},
@@ -235,6 +236,10 @@ func TestInspectR1IdenticalByteVerificationMatrix(t *testing.T) {
 		{name: "contradictory modified row", contradictoryRow: true,
 			wantVerification: domain.PatchIdenticalBytesVerified, wantClass: domain.EvidenceUnknown, wantCoverage: domain.CoveragePartial, wantStatus: AttemptPartial,
 			wantCompareCalls: 1, wantBlobCalls: 2, wantReplayCalls: 1, wantCopyCalls: 2},
+		{name: "identical endpoints with oversized unused selected patch", contradictoryRow: true, largeSelectedPatch: true,
+			wantVerification: domain.PatchIdenticalBytesVerified, wantClass: domain.EvidenceUnknown,
+			wantCoverage: domain.CoveragePartial, wantStatus: AttemptPartial,
+			wantCompareCalls: 1, wantBlobCalls: 2, wantReplayCalls: 1, wantCopyCalls: 2},
 		{name: "verified empty file compatibility", sameCommit: true, empty: true,
 			wantVerification: domain.PatchIdenticalBytesVerified, wantClass: domain.EvidenceUnknown,
 			wantCoverage: domain.CoveragePartial, wantStatus: AttemptPartial,
@@ -262,13 +267,20 @@ func TestInspectR1IdenticalByteVerificationMatrix(t *testing.T) {
 			}
 			copyCalls := atomic.Int32{}
 			var compareCalls, blobCalls atomic.Int32
-			admission := &inspectAdmission{limit: 32 << 20}
+			admissionLimit := int64(32 << 20)
+			if test.largeSelectedPatch {
+				admissionLimit = 4 << 20
+			}
+			admission := &inspectAdmission{limit: admissionLimit}
 			compare := func(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
 				compareCalls.Add(1)
 				if test.absentRow {
 					return inspectR1EmptyComparison(identity, original, path, ports.ComparisonFileListNotTruncatedObserved), nil
 				}
 				view := inspectComparisonViewFor(identity, original, path, "@@ -1 +1 @@\n-old\n+new\n")
+				if test.largeSelectedPatch {
+					view.files[0].Patch = domain.KnownObservation(strings.Repeat("x", patch.MaxPatchBytes))
+				}
 				if test.truncated {
 					view.coverage = ports.ComparisonFileListPotentiallyTruncated
 				}
@@ -344,6 +356,30 @@ func TestInspectR1IdenticalByteVerificationMatrix(t *testing.T) {
 			}
 			if admission.Used() == 0 {
 				t.Fatal("attempt-owned evidence was not retained until Release")
+			}
+			if test.largeSelectedPatch {
+				conservativeWorkspace, ok := estimatePatchReplayBytes(patch.MaxPatchBytes)
+				if !ok || conservativeWorkspace <= admission.limit || admission.Peak() >= conservativeWorkspace {
+					t.Fatalf("identical endpoint path did not stay below unused patch replay workspace: workspace=%d peak=%d limit=%d",
+						conservativeWorkspace, admission.Peak(), admission.limit)
+				}
+				comparison := record.Comparison()
+				if !comparison.SelectedFile.Status.Known() ||
+					comparison.SelectedFile.Status.Value != domain.ComparisonFileChangeModified ||
+					comparison.SelectedMetadata.PatchState != patch.PatchSelected ||
+					comparison.SelectedMetadata.PatchSize != patch.MaxPatchBytes ||
+					!comparison.SelectedMetadata.Additions.Known() || comparison.SelectedMetadata.Additions.Value != 1 ||
+					!comparison.SelectedMetadata.Deletions.Known() || comparison.SelectedMetadata.Deletions.Value != 1 ||
+					!comparison.SelectedMetadata.Changes.Known() || comparison.SelectedMetadata.Changes.Value != 2 {
+					t.Fatalf("identical-byte verification altered contradictory comparison metadata: %#v", comparison)
+				}
+				if hasInspectDiagnostic(result.Diagnostics(), InspectIssueResourceAdmission) {
+					t.Fatal("bounded identical-byte path reported an unnecessary replay resource refusal")
+				}
+				result.Release()
+				if admission.Used() != 0 {
+					t.Fatalf("release left %d bytes admitted after identical-byte verification", admission.Used())
+				}
 			}
 		})
 	}
@@ -728,12 +764,14 @@ type inspectR1AdmissionGate struct {
 	calls    int
 	rejectAt int
 	releases int
+	requests []int64
 }
 
-func (gate *inspectR1AdmissionGate) Reserve(int64) (ports.ReconciliationLease, error) {
+func (gate *inspectR1AdmissionGate) Reserve(bytes int64) (ports.ReconciliationLease, error) {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	gate.calls++
+	gate.requests = append(gate.requests, bytes)
 	if gate.calls == gate.rejectAt {
 		return nil, ports.ErrReconciliationAdmission
 	}
@@ -786,11 +824,14 @@ func TestInspectR1AdmissionRefusalPrecedesVerifierAllocation(t *testing.T) {
 			verified, failure, limited := inspector.verifyPatch(cache, nil, context.Background(), group, old, head, false)
 			gate.mu.Lock()
 			calls, releases := gate.calls, gate.releases
+			requests := append([]int64(nil), gate.requests...)
 			gate.mu.Unlock()
-			if calls != rejectAt || releases != rejectAt-1 || inspector.replayCalls.Load() != 0 ||
+			workspace, workspaceOK := estimatePatchReplayBytes(group.selected.patchSize)
+			if calls != rejectAt || releases != rejectAt-1 || !workspaceOK || len(requests) == 0 || requests[0] != workspace ||
+				inspector.replayCalls.Load() != 0 ||
 				verified.HasVerifiedFacts() || failure != patch.VerifyFailureResourceLimit || !limited {
-				t.Fatalf("admission gate=%d calls=%d releases=%d replay=%d facts=%t failure=%q limited=%t",
-					rejectAt, calls, releases, inspector.replayCalls.Load(), verified.HasVerifiedFacts(), failure, limited)
+				t.Fatalf("admission gate=%d calls=%d requests=%v wantWorkspace=%d releases=%d replay=%d facts=%t failure=%q limited=%t",
+					rejectAt, calls, requests, workspace, releases, inspector.replayCalls.Load(), verified.HasVerifiedFacts(), failure, limited)
 			}
 		})
 	}
