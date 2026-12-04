@@ -124,9 +124,7 @@ func TestBuildMapsConfirmedRemovalOnlyFromVerifiedTreeAbsence(t *testing.T) {
 				containsReason(got.Records[0].Coverage.Reasons, ReasonFileRemoved) {
 				t.Fatalf("unverified absence was reported as removal: %#v", got.Records[0])
 			}
-			if _, err := Marshal(got); err != nil {
-				t.Fatalf("unverified absence report failed validation: %v", err)
-			}
+			assertBuildReportRoundTrip(t, got)
 		})
 	}
 }
@@ -430,6 +428,18 @@ func buildAndRoundTripStructuralReportWithFilter(t *testing.T, finalized *app.Fi
 		t.Fatalf("strict report round trip failed: %v", err)
 	}
 	return got, encoded
+}
+
+func assertBuildReportRoundTrip(t testing.TB, value Report) {
+	t.Helper()
+	encoded, err := Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, value) {
+		t.Fatalf("report failed strict round trip: %v", err)
+	}
 }
 
 func structuralTestIdentity(t *testing.T) (domain.SHA, domain.SHA, domain.RepoPath) {

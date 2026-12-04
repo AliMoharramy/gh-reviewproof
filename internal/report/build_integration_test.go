@@ -673,6 +673,7 @@ func TestBuildSeparatesGlobalAndRecordResourceDiagnostics(t *testing.T) {
 		got.Records[0].Evidence.Classification != ClassificationUnknown {
 		t.Fatalf("global/record resource scope collapsed: coverage=%#v records=%#v", got.Coverage, got.Records)
 	}
+	assertBuildReportRoundTrip(t, got)
 
 	filteredResult := buildTestFinalizedResultWithOptions(t,
 		[]buildTestRow{{commentID: "42", resolved: domain.KnownObservation(true), line: 2, evidence: resourceLimitedEvidence}}, options)
@@ -686,6 +687,7 @@ func TestBuildSeparatesGlobalAndRecordResourceDiagnostics(t *testing.T) {
 		!containsReason(filtered.Coverage.Reasons, ReasonLimitExceeded) {
 		t.Fatalf("global resource admission was lost with zero selected records: %#v", filtered.Coverage)
 	}
+	assertBuildReportRoundTrip(t, filtered)
 }
 
 func TestBuildMapsNestedFailureWithoutInvalidatingDefinitiveRangeEvidence(t *testing.T) {
