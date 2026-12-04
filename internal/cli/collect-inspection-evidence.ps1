@@ -281,7 +281,7 @@ function Test-SafeDiagnosticLine([string]$Line) {
 			'record_missing_rename_removal_reason','record_comparison_truncation_reason_invalid',
 			'record_head_consistency_reason_missing') -and [string]::IsNullOrEmpty($recordClass)) { return $false }
 		if ($id -in @('record_unknown_classification_without_reason','record_missing_unsupported_anchor_reason',
-			'record_comparison_truncation_reason_invalid','record_head_consistency_reason_missing') -and $recordClass -cne 'unknown') { return $false }
+			'record_head_consistency_reason_missing') -and $recordClass -cne 'unknown') { return $false }
 		if ($id -in @('record_rename_removal_coverage_inconsistent','record_missing_rename_removal_reason') -and
 			$recordClass -cnotin @('file_renamed','file_removed')) { return $false }
 		if ($id -eq 'record_comparison_truncation_reason_invalid' -and $recordReason -cne 'comparison_truncated') { return $false }
@@ -428,15 +428,20 @@ function Complete-EvidenceDirectory([string]$Directory, [object]$Manifest) {
 	} elseif ($stderrExists -and (Get-FileLength $stderrFinal) -le [long]$Manifest.maximum_stderr_bytes) {
 		$existingCandidate = New-SanitizedText ([System.IO.File]::ReadAllLines($stderrFinal, $script:utf8NoBom)) ([long]$Manifest.maximum_stderr_bytes)
 		$existingText = [System.IO.File]::ReadAllText($stderrFinal, $script:utf8NoBom)
+		$existingLength = Get-FileLength $stderrFinal
+		$existingHash = Get-FileSHA256 $stderrFinal
+		$alreadyFinalized = $Manifest.stderr_sanitized -and $Manifest.stderr_raw_removed -and
+			[long]$Manifest.stderr_bytes -eq $existingLength -and $Manifest.stderr_sha256 -ceq $existingHash
 		if ($existingText -ceq $existingCandidate.Text -and
-			((([string]$Manifest.stderr_sha256) -eq '') -or
-			$Manifest.stderr_sha256 -ceq (Get-FileSHA256 $stderrFinal))) {
+			((([string]$Manifest.stderr_sha256) -eq '') -or $Manifest.stderr_sha256 -ceq $existingHash)) {
 			$stderrSafe = $true
-			$Manifest.stderr_sanitized = $true
-			$Manifest.stderr_raw_removed = $true
-			$Manifest.stderr_bytes = Get-FileLength $stderrFinal
-			$Manifest.stderr_sha256 = Get-FileSHA256 $stderrFinal
-			$Manifest.sanitized_stderr_lines_omitted = $existingCandidate.Omitted
+			if (-not $alreadyFinalized) {
+				$Manifest.stderr_sanitized = $true
+				$Manifest.stderr_raw_removed = $true
+				$Manifest.stderr_bytes = $existingLength
+				$Manifest.stderr_sha256 = $existingHash
+				$Manifest.sanitized_stderr_lines_omitted = $existingCandidate.Omitted
+			}
 		}
 	} elseif (-not $stderrExists -and $Manifest.stderr_stream_complete -and [long]$Manifest.stderr_stream_bytes -eq 0) {
 		if (Write-EmptyFinal $stderrFinal) {
@@ -655,31 +660,50 @@ function Recover-Evidence([string]$Directory, [string]$SourcePath, [int]$WaitMil
 	}
 	$processMayStillBeRunning = $false
 	if ($manifest.process_status -eq 'running') {
-		try {
-			if ($null -eq $manifest.process_id -or $null -eq $manifest.process_started_at_utc) { throw 'process_identity_missing' }
-			$process = [System.Diagnostics.Process]::GetProcessById([int]$manifest.process_id)
-			$expectedStart = [DateTimeOffset]::Parse([string]$manifest.process_started_at_utc).UtcDateTime
-			if ($process.StartTime.ToUniversalTime().Ticks -ne $expectedStart.Ticks) {
-				$processMayStillBeRunning = $true
-				$manifest.collection_status = 'interrupted'
-			} else {
-				if (-not $process.HasExited) { [void]$process.WaitForExit($WaitMilliseconds) }
-				if ($process.HasExited) {
-					$process.Refresh()
-					$manifest.process_status = 'completed'
-					$manifest.process_exit_code = [int]$process.ExitCode
-					$manifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
-					if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
-				} else {
-					$processMayStillBeRunning = $true
-					if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
-				}
-			}
-		} catch {
+		if ($null -eq $manifest.process_id -or $null -eq $manifest.process_started_at_utc) {
 			$processMayStillBeRunning = $true
 			if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
-		} finally {
-			if ($null -ne $process) { $process.Dispose(); $process = $null }
+		} else {
+			try {
+				$process = [System.Diagnostics.Process]::GetProcessById([int]$manifest.process_id)
+			} catch [System.ArgumentException] {
+				$manifest.process_status = 'unknown'
+				$manifest.process_exit_code = $null
+				$manifest.process_completed_at_utc = $null
+				if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+			} catch {
+				$processMayStillBeRunning = $true
+				if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+			}
+			if ($null -ne $process) {
+				try {
+					$expectedStart = [DateTimeOffset]::Parse([string]$manifest.process_started_at_utc).UtcDateTime
+					if ($process.StartTime.ToUniversalTime().Ticks -ne $expectedStart.Ticks) {
+						$manifest.process_status = 'unknown'
+						$manifest.process_exit_code = $null
+						$manifest.process_completed_at_utc = $null
+						if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+					} else {
+						if (-not $process.HasExited) { [void]$process.WaitForExit($WaitMilliseconds) }
+						if ($process.HasExited) {
+							$process.Refresh()
+							$manifest.process_status = 'completed'
+							$manifest.process_exit_code = [int]$process.ExitCode
+							$manifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+							if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+						} else {
+							$processMayStillBeRunning = $true
+							if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+						}
+					}
+				} catch {
+					$processMayStillBeRunning = $true
+					if ($manifest.collection_status -ne 'output_limit') { $manifest.collection_status = 'interrupted' }
+				} finally {
+					$process.Dispose()
+					$process = $null
+				}
+			}
 		}
 	} elseif ($manifest.process_status -eq 'launching') {
 		$manifest.process_status = 'unknown'

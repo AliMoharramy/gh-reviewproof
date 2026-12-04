@@ -369,8 +369,55 @@ func main() {
 	if ($stdoutFinalizedCode -ne 0 -or $stdoutFinalizedRecovered.collection_status -ne 'complete' -or
 		[System.IO.File]::ReadAllText((Join-Path $stdoutFinalizedDirectory 'stdout.bin')) -ne 'committed stdout' -or
 		$stdoutFinalizedError -ne "inspection canceled`n" -or $stdoutFinalizedError.Contains('credential-canary') -or
-		[System.IO.File]::Exists((Join-Path $stdoutFinalizedDirectory 'stderr.raw.partial'))) {
+		[System.IO.File]::Exists((Join-Path $stdoutFinalizedDirectory 'stderr.raw.partial')) -or
+		$stdoutFinalizedRecovered.sanitized_stderr_lines_omitted -ne 1) {
 		throw 'offline_stdout_finalized_recovery_failed'
+	}
+	$stdoutFinalizedHash = [string]$stdoutFinalizedRecovered.stderr_sha256
+	$stdoutFinalizedBytes = [long]$stdoutFinalizedRecovered.stderr_bytes
+	$stdoutFinalizedOmitted = [int]$stdoutFinalizedRecovered.sanitized_stderr_lines_omitted
+	$stdoutFinalizedAgainCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $stdoutFinalizedDirectory -Recover
+	$stdoutFinalizedAgain = Get-Content -LiteralPath (Join-Path $stdoutFinalizedDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($stdoutFinalizedAgainCode -ne 0 -or $stdoutFinalizedAgain.collection_status -ne 'complete' -or
+		[System.IO.File]::ReadAllText((Join-Path $stdoutFinalizedDirectory 'stderr.txt')) -ne "inspection canceled`n" -or
+		$stdoutFinalizedAgain.stderr_bytes -ne $stdoutFinalizedBytes -or
+		$stdoutFinalizedAgain.stderr_sha256 -cne $stdoutFinalizedHash -or
+		$stdoutFinalizedAgain.sanitized_stderr_lines_omitted -ne $stdoutFinalizedOmitted -or
+		$stdoutFinalizedAgain.sanitized_stderr_lines_omitted -ne 1) {
+		throw 'offline_repeated_recovery_reset_stderr_omission_metadata'
+	}
+
+	Set-OfflineStage 'comparison_truncation_diagnostic_allowlist'
+	$comparisonDiagnosticDirectory = Join-Path $testRoot 'comparison-truncation-diagnostics'
+	[void][System.IO.Directory]::CreateDirectory($comparisonDiagnosticDirectory)
+	$comparisonDiagnosticManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$comparisonDiagnosticManifest.process_exit_code = 7
+	$comparisonDiagnosticManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$comparisonDiagnosticManifest.stdout_stream_complete = $true
+	$comparisonDiagnosticManifest.stderr_stream_complete = $true
+	$comparisonDiagnosticManifest.maximum_stderr_bytes = 4096
+	$comparisonValidLines = @(
+		'diagnostic stage=report_validation invariant=record_comparison_truncation_reason_invalid record=1 class=file_renamed reason=comparison_truncated',
+		'diagnostic stage=report_validation invariant=record_comparison_truncation_reason_invalid record=2 class=file_removed reason=comparison_truncated'
+	)
+	$comparisonHostileLines = @(
+		($comparisonValidLines[0] + ' trailing hostile-diagnostic-canary'),
+		'diagnostic stage=report_validation invariant=record_comparison_truncation_reason_invalid record=3 class=file_removed reason=unmatched_comment',
+		'diagnostic stage=report_validation invariant=record_comparison_truncation_reason_invalid record=4 class=file_removed reason=comparison_truncated extra=hostile-diagnostic-canary'
+	)
+	$comparisonRawText = [string]::Join("`n", @($comparisonValidLines + $comparisonHostileLines)) + "`n"
+	$comparisonDiagnosticManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($comparisonRawText)
+	Write-TestManifest $comparisonDiagnosticDirectory $comparisonDiagnosticManifest
+	[System.IO.File]::WriteAllText((Join-Path $comparisonDiagnosticDirectory 'stderr.raw.partial'), $comparisonRawText, [System.Text.UTF8Encoding]::new($false))
+	$comparisonDiagnosticCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $comparisonDiagnosticDirectory -Recover
+	$comparisonDiagnosticRecovered = Get-Content -LiteralPath (Join-Path $comparisonDiagnosticDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$comparisonSafeText = [System.IO.File]::ReadAllText((Join-Path $comparisonDiagnosticDirectory 'stderr.txt'))
+	$comparisonExpectedText = [string]::Join("`n", $comparisonValidLines) + "`n"
+	if ($comparisonDiagnosticCode -ne 0 -or $comparisonDiagnosticRecovered.collection_status -ne 'complete' -or
+		$comparisonSafeText -cne $comparisonExpectedText -or $comparisonSafeText.Contains('hostile-diagnostic-canary') -or
+		$comparisonDiagnosticRecovered.sanitized_stderr_lines_omitted -ne 3 -or
+		[System.IO.File]::Exists((Join-Path $comparisonDiagnosticDirectory 'stderr.raw.partial'))) {
+		throw 'offline_file_level_comparison_truncation_diagnostics_not_safely_allowlisted'
 	}
 
 	$sanitizedRecoveryDirectory = Join-Path $testRoot 'stderr-sanitized-recovery'
@@ -645,6 +692,86 @@ func main() {
 		$runningLimitRecovered.collection_status -ne 'output_limit' -or -not $runningLimitStillRunning -or
 		-not $runningLimitPartialPreserved) {
 		throw 'offline_active_output_limit_recovery_did_not_preserve_live_capture'
+	}
+
+	Set-OfflineStage 'missing_process_recovery'
+	$missingProcessId = 2147483647
+	$missingProcessConfirmedAbsent = $false
+$missingProcessProbe = $null
+	try { $missingProcessProbe = [System.Diagnostics.Process]::GetProcessById($missingProcessId) }
+	catch [System.ArgumentException] { $missingProcessConfirmedAbsent = $true }
+	finally { if ($null -ne $missingProcessProbe) { $missingProcessProbe.Dispose() } }
+	if (-not $missingProcessConfirmedAbsent) { throw 'offline_missing_process_fixture_pid_not_confirmed_absent' }
+	$missingProcessDirectory = Join-Path $testRoot 'missing-process-recovery'
+	[void][System.IO.Directory]::CreateDirectory($missingProcessDirectory)
+	$missingProcessManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'running' 'capturing'
+	$missingProcessManifest.process_id = $missingProcessId
+	$missingProcessManifest.process_started_at_utc = [DateTimeOffset]::UtcNow.AddMinutes(-1).ToString('o')
+	$missingProcessStdout = 'retained absent-process partial'
+	$missingProcessStderr = "inspection canceled`ncredential-canary`n"
+	$missingProcessStderrPath = Join-Path $missingProcessDirectory 'stderr.txt'
+	[System.IO.File]::WriteAllBytes((Join-Path $missingProcessDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes($missingProcessStdout))
+	[System.IO.File]::WriteAllText((Join-Path $missingProcessDirectory 'stderr.raw.partial'), $missingProcessStderr, [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $missingProcessDirectory $missingProcessManifest
+	$missingProcessCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $missingProcessDirectory -Recover
+	$missingProcessRecovered = Get-Content -LiteralPath (Join-Path $missingProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$missingProcessSafeStderr = if ([System.IO.File]::Exists($missingProcessStderrPath)) { [System.IO.File]::ReadAllText($missingProcessStderrPath) } else { '' }
+	if ($missingProcessCode -ne 1 -or $missingProcessRecovered.process_status -ne 'unknown' -or
+		$null -ne $missingProcessRecovered.process_exit_code -or $null -ne $missingProcessRecovered.process_completed_at_utc -or
+		$missingProcessRecovered.collection_status -ne 'interrupted' -or $missingProcessRecovered.stdout_stream_complete -or
+		$missingProcessRecovered.stderr_stream_complete -or
+		[System.IO.File]::ReadAllText((Join-Path $missingProcessDirectory 'stdout.bin')) -cne $missingProcessStdout -or
+		$missingProcessSafeStderr -cne "inspection canceled`n" -or $missingProcessSafeStderr.Contains('credential-canary') -or
+		$missingProcessRecovered.sanitized_stderr_lines_omitted -ne 1 -or
+		[System.IO.File]::Exists((Join-Path $missingProcessDirectory 'stderr.raw.partial'))) {
+		throw 'offline_missing_process_partial_evidence_not_recovered_safely'
+	}
+
+	Set-OfflineStage 'reused_process_id_recovery'
+	$reusedProcess = [System.Diagnostics.Process]::GetProcessById([int]$PID)
+	try { $reusedProcessStart = $reusedProcess.StartTime.ToUniversalTime() } finally { $reusedProcess.Dispose() }
+	$reusedProcessDirectory = Join-Path $testRoot 'reused-process-id-recovery'
+	[void][System.IO.Directory]::CreateDirectory($reusedProcessDirectory)
+	$reusedProcessManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'running' 'capturing'
+	$reusedProcessManifest.process_id = [int]$PID
+	$reusedProcessManifest.process_started_at_utc = $reusedProcessStart.AddMinutes(-1).ToString('o')
+	$reusedProcessStdout = 'retained reused-id partial'
+	$reusedProcessStderr = "inspection deadline exceeded`ncredential-canary`n"
+	$reusedProcessStderrPath = Join-Path $reusedProcessDirectory 'stderr.txt'
+	[System.IO.File]::WriteAllBytes((Join-Path $reusedProcessDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes($reusedProcessStdout))
+	[System.IO.File]::WriteAllText((Join-Path $reusedProcessDirectory 'stderr.raw.partial'), $reusedProcessStderr, [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $reusedProcessDirectory $reusedProcessManifest
+	$reusedProcessCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $reusedProcessDirectory -Recover
+	$reusedProcessRecovered = Get-Content -LiteralPath (Join-Path $reusedProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$reusedProcessSafeStderr = if ([System.IO.File]::Exists($reusedProcessStderrPath)) { [System.IO.File]::ReadAllText($reusedProcessStderrPath) } else { '' }
+	$reusedProcessStillExists = [System.Diagnostics.Process]::GetProcessById([int]$PID)
+	try { $reusedProcessWasNotTerminated = -not $reusedProcessStillExists.HasExited } finally { $reusedProcessStillExists.Dispose() }
+	if ($reusedProcessCode -ne 1 -or $reusedProcessRecovered.process_status -ne 'unknown' -or
+		$null -ne $reusedProcessRecovered.process_exit_code -or $reusedProcessRecovered.collection_status -ne 'interrupted' -or
+		-not $reusedProcessWasNotTerminated -or
+		[System.IO.File]::ReadAllText((Join-Path $reusedProcessDirectory 'stdout.bin')) -cne $reusedProcessStdout -or
+		$reusedProcessSafeStderr -cne "inspection deadline exceeded`n" -or
+		[System.IO.File]::Exists((Join-Path $reusedProcessDirectory 'stderr.raw.partial'))) {
+		throw 'offline_reused_process_id_was_not_treated_as_original_process_absence'
+	}
+
+	Set-OfflineStage 'inaccessible_process_identity_recovery'
+	$unidentifiedProcessDirectory = Join-Path $testRoot 'unidentified-process-recovery'
+	[void][System.IO.Directory]::CreateDirectory($unidentifiedProcessDirectory)
+	$unidentifiedProcessManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'running' 'capturing'
+	[System.IO.File]::WriteAllText((Join-Path $unidentifiedProcessDirectory 'stdout.partial'), 'identity unknown partial', [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::WriteAllText((Join-Path $unidentifiedProcessDirectory 'stderr.raw.partial'), "inspection canceled`n", [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $unidentifiedProcessDirectory $unidentifiedProcessManifest
+	$unidentifiedProcessCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $unidentifiedProcessDirectory -Recover
+	$unidentifiedProcessRecovered = Get-Content -LiteralPath (Join-Path $unidentifiedProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($unidentifiedProcessCode -ne 1 -or $unidentifiedProcessRecovered.process_status -ne 'running' -or
+		$unidentifiedProcessRecovered.collection_status -ne 'interrupted' -or
+		$null -ne $unidentifiedProcessRecovered.process_exit_code -or
+		-not [System.IO.File]::Exists((Join-Path $unidentifiedProcessDirectory 'stdout.partial')) -or
+		[System.IO.File]::Exists((Join-Path $unidentifiedProcessDirectory 'stdout.bin')) -or
+		-not [System.IO.File]::Exists((Join-Path $unidentifiedProcessDirectory 'stderr.raw.partial')) -or
+		[System.IO.File]::Exists((Join-Path $unidentifiedProcessDirectory 'stderr.txt'))) {
+		throw 'offline_unidentified_process_identity_was_not_kept_conservative'
 	}
 
 	Set-OfflineStage 'complete'
