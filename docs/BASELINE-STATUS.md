@@ -1,4 +1,6 @@
-# M0.1 — Baseline status
+# Baseline decisions — historical record
+
+> **Current status:** see [STATUS.md](STATUS.md). The M0.1/M0.4 and C05 entries below preserve their original decision-time context; pending or blocked statements are not current implementation status. C01–C19 and AT10A-F01 are merged; live acceptance remains pending a corrected-code rerun.
 
 Date: 2026-11-26. Owner approved role allocation, private development, MIT licensing and M0.1 for bounded C01 bootstrap on 2026-11-26. Original source gaps remain. This is not production approval or public release authorization.
 

@@ -1,8 +1,8 @@
 # ReviewProof — Product Requirements Document
 
-Version: 2.0 proposed replacement (M0.4) | Date: 2026-11-26 | Target: v0.1.0-alpha
+Version: 2.0 replacement (M0.4) | Date: 2026-11-26 | Target: v0.1.0-alpha
 
-**Status:** pending explicit Product Owner ratification. The original PRD and original definitions of FR/NFR/AT identifiers were not supplied. This is a replacement specification derived from TDD 1.1, threat model, report schema 0.1.0, historical validation, backlog and task queue at base 087a2e8571f44d25ec28fb8313bd30c43f79d538. C01 bootstrap is accepted and merged; that is not feature or release approval.
+**Status:** owner-ratified replacement requirements (M0.4; see [historical decision record](BASELINE-STATUS.md)). Current implementation and validation: [STATUS.md](STATUS.md). The original PRD and original definitions of FR/NFR/AT identifiers were not supplied. This is a replacement specification derived from TDD 1.1, threat model, report schema 0.1.0, historical validation, backlog and task queue at base 087a2e8571f44d25ec28fb8313bd30c43f79d538. C01–C19 and AT10A-F01 are merged; this does not establish full acceptance or release approval.
 
 ## 1. Problem, audience and product hypothesis
 GitHub review thread state (resolved/outdated) and code changes are different observations. An engineer, maintainer or coding-agent workflow needs traceable structural evidence about whether source code at an original review anchor changed between two immutable endpoints. The product hypothesis is that a deterministic local CLI makes this investigation more inspectable and less repetitive. Demand, comparative advantage, time savings and product-market fit are unverified.
@@ -16,7 +16,7 @@ User flow: validate CLI before network -> obtain existing credential without int
 
 Authentication: use existing trusted gh credentials via non-refreshing fixed command (ADR-020); no automatic login, refresh, persistence, telemetry or scope escalation. Unsupported gh fails closed; a stored token may be stale, so actual server authorization is not implied. Five-second authentication context under responsive-local-OS assumptions (ADR-021); no hard wall-clock guarantee for blocked system calls.
 
-Interface: gh reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved], --help, --version. Exact proposed grammar and C02 behavior: [C02 task](../planning/tasks/C02.md). Default terminal, filter off. Help/version work offline; malformed input exits 2 before auth/network. C02 valid input still exits 1 with inspect not implemented, until wired in later tasks. No PR safety verdict or automatic resolve.
+Interface: gh reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved], --help, --version. Exact proposed grammar and C02 behavior: [C02 task](../planning/tasks/C02.md). Default terminal, filter off. Help/version work offline; malformed input exits 2 before auth/network. At the historical C02 stage valid input returned the inspect stub (exit 1); C19 replaced that stub with the integrated inspection pipeline. No PR safety verdict or automatic resolve.
 
 ## 3. Evidence and outputs
 Separate mutable platform state (nullable resolved/outdated/author reply) from endpoint structural evidence (nullable file_changed, removed-line intervals, overlap, nearest distances, insertion boundaries, descriptive classification). Same bytes do not prove no intermediate changes; selected diff alignment does not prove causation. A verified patch is a replay of supported line facts, not semantic correctness. All records declare semantic_verification=unknown and requires_human_review=true. Unknown range evidence has reason; independent file-level facts may remain where justified. No unsupported definite conclusion.
@@ -26,11 +26,11 @@ Report contract: [schema 0.1.0](../schemas/report-v0.1.0.json) plus TDD cross-fi
 Exit contract: 0 complete; 3 valid partial with reasons; 1 fatal; 2 usage. Reports only for 0/3 except unavoidable partial bytes if stdout write fails (return 1, never claim a valid report). Diagnostics go to stderr. Output never authorizes merging.
 
 ## 4. Requirements, exclusions and acceptance
-Normative candidate catalogue: [25 FR + 10 NFR](REQUIREMENTS.md). Acceptance: [11 suites](ACCEPTANCE-TESTS.md), [traceability](../planning/traceability.csv) and [WBS](../planning/backlog.csv). P0 = required alpha behavior/quality; P1 = deferred, not part of alpha release. Original identifiers retained; meanings and mappings are replacement proposals, not historical acceptance evidence.
+Ratified requirement catalogue: [25 FR + 10 NFR](REQUIREMENTS.md). Acceptance: [11 suites](ACCEPTANCE-TESTS.md), [traceability](../planning/traceability.csv) and [WBS](../planning/backlog.csv). P0 = required alpha behavior/quality; P1 = deferred, not part of alpha release. Original identifiers retained; meanings and mappings are ratified replacements, not historical acceptance evidence.
 Out of scope: local Git, private repos, enterprise hosts, LEFT/file-level anchor analysis, verified rename mapping, cross-file/AST inference, historical reconstruction, fixes, auto-resolve/approve/merge, server, AI integration, telemetry. Confirmed file rename/removal may be reported as file-level observation, not verified range mapping. No arbitrary endpoint, no proxy by default.
 
 ## 5. Validation and release criteria
-Historical spike: 29 reported Python tests, 11 review roots/3 PRs, 6 file-version pairs and 2 local replays. Limited purposive sample, not standalone Go live proof or independent accuracy. C01 accepted against reviewed GitHub CI; no full alpha acceptance suite passed.
+Historical spike: 29 reported Python tests, 11 review roots/3 PRs, 6 file-version pairs and 2 local replays. Limited purposive sample, not standalone Go live proof or independent accuracy. C01–C19 and the first report-integrity hotfix have passed their reviewed implementation gates; no full alpha acceptance suite is declared passed. See [current validation status](STATUS.md).
 Release needs actual authenticated live CLI; >=30 controlled cases; >=20 additional public PRs and >=50 independently labeled supported roots; zero observed false definitive evidence in adjudicated acceptance cases; useful coverage and abstention measured separately; all applicable pre-release P0 cases pass; security blockers cleared; schema/invariants and install verification; owner approval. Benchmark and resource targets are specified in NFR-03/NFR-06 and AT-08; provisional performance deviations require review, not silent waiver. Unsupported/ambiguous cases reported, not excluded from disclosure. Product/user research and comparative tests remain separate exploratory work.
 
 ## 6. Milestones and success

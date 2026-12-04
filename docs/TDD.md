@@ -2,7 +2,7 @@
 
 **Version:** 1.1 (M0.1 amendment; bounded bootstrap approved) | **Date:** 2026-11-26 | **Release:** v0.1.0-alpha
 
-**Status:** M0.1 baseline approved for bounded C01 bootstrap; not production approval. Product source: [PRD](PRD.md) is the M0.4 proposed replacement; original PRD remains missing. This design package contains no released CLI. Evidence: prior Python spike (29 tests), live connector study (11 roots, six file/version pairs, two local replays). Neither the standalone authenticated CLI nor independent accuracy/competitor benchmarks have passed. Design decisions remain subject to feature-specific requirement reconciliation and gate verification; C01 approval is not production approval.
+**Status:** approved baseline and subsequent owner-ratified M0.4 replacement [PRD](PRD.md); original PRD remains missing. C01–C19 and AT10A-F01 are merged, with no released CLI and no accepted live walking-skeleton or independent accuracy benchmark yet. See [current status](STATUS.md) for implementation and verification evidence. Historical context: prior Python spike (29 tests), live connector study (11 roots, six file/version pairs, two local replays). Implementation acceptance does not imply production approval. The technical contracts below remain unchanged.
 
 ## 1. Architecture and dependency boundaries
 

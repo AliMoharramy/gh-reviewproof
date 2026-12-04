@@ -1,6 +1,6 @@
 # ReviewProof — Acceptance test specification (M0.4)
 
-**Proposed replacement**, not recovered original AT definitions. Applies after owner ratification. Each case must record requirement IDs, fixture or live source, exact revision, command, environment, expected/actual results and PASS/FAIL/NOT RUN/BLOCKED. A suite is accepted only when all applicable cases pass and evidence is reviewed; a subset passing is not suite completion. Deferred AT-11 is excluded from alpha. Offline tests use synthetic data, fake clock/ports and httptest or fake gh; never real tokens. Release gates are cumulative. AT-09e has a pre-release owner approval component and a separate post-release registration handoff; membership or registration is not a prerequisite for alpha release.
+**Owner-ratified replacement**, not recovered original AT definitions. See [historical decision record](BASELINE-STATUS.md) and [current status](STATUS.md). Each case must record requirement IDs, fixture or live source, exact revision, command, environment, expected/actual results and PASS/FAIL/NOT RUN/BLOCKED. A suite is accepted only when all applicable cases pass and evidence is reviewed; a subset passing is not suite completion. Deferred AT-11 is excluded from alpha. Offline tests use synthetic data, fake clock/ports and httptest or fake gh; never real tokens. Release gates are cumulative. AT-09e has a pre-release owner approval component and a separate post-release registration handoff; membership or registration is not a prerequisite for alpha release.
 
 ## AT-01 — CLI, authentication and entry boundary
 - 01a: --help / --version offline => 0, stdout only, development label; empty/unknown => 2, empty stdout.
@@ -77,5 +77,5 @@
 ## AT-11 — Deferred providers / private repositories
 Not alpha acceptance. Before implementation, approve new ADR, scope, threat model and dedicated parity/security suites for local Git or private data. Alpha must not claim either is supported; public-only rejection stays covered by AT-01/07. No tests marked passed for deferred features.
 
-## Evidence status at proposal
+## Historical evidence status at proposal
 C01 subset AT-01a and AT-09a reviewed at PR #2 and CI run 45870574378; Windows results reported, Linux logs independently reviewed. No suite in its entirety is declared passed. C01 output-failure test, robust formatting path handling and executable-level automated smoke are follow-ups, not retroactive blockers. All future cases remain planned; no new Go tests run by M0.4.
