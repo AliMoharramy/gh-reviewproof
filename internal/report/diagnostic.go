@@ -19,19 +19,31 @@ const (
 )
 
 const (
-	DiagnosticIDReportInputNotReportable           = "report_input_not_reportable"
-	DiagnosticIDReportMappingFailed                = "report_mapping_failed"
-	DiagnosticIDRecordMappingFailed                = "record_mapping_failed"
-	DiagnosticIDCollectionReasonMappingFailed      = "collection_reason_mapping_failed"
-	DiagnosticIDReportValidationFailed             = "report_validation_failed"
-	DiagnosticIDRecordDefinitiveReasonIncompatible = "record_definitive_reason_incompatible"
-	DiagnosticIDSerializationFailed                = "serialization_failed"
-	DiagnosticIDHumanRenderingFailed               = "human_rendering_failed"
-	DiagnosticIDOutputWriterFailed                 = "output_writer_failed"
+	DiagnosticIDReportInputNotReportable             = "report_input_not_reportable"
+	DiagnosticIDReportMappingFailed                  = "report_mapping_failed"
+	DiagnosticIDRecordMappingFailed                  = "record_mapping_failed"
+	DiagnosticIDCollectionReasonMappingFailed        = "collection_reason_mapping_failed"
+	DiagnosticIDReportValidationFailed               = "report_validation_failed"
+	DiagnosticIDRecordCoverageStateInvalid           = "record_coverage_state_invalid"
+	DiagnosticIDRecordCoverageReasonsInvalid         = "record_coverage_reasons_invalid"
+	DiagnosticIDRecordForbiddenVisibilityReason      = "record_forbidden_visibility_reason"
+	DiagnosticIDRecordIncompleteRepliesNoLimitation  = "record_incomplete_replies_without_limitation"
+	DiagnosticIDRecordIncompleteRangeNoReason        = "record_incomplete_range_without_reason"
+	DiagnosticIDRecordUnknownClassNoReason           = "record_unknown_classification_without_reason"
+	DiagnosticIDRecordUnsupportedAnchorReasonMissing = "record_missing_unsupported_anchor_reason"
+	DiagnosticIDRecordDefinitiveRangeIncomplete      = "record_definitive_without_complete_range_coverage"
+	DiagnosticIDRecordDefinitiveReasonIncompatible   = "record_definitive_reason_incompatible"
+	DiagnosticIDRecordRenameRemovalInconsistent      = "record_rename_removal_coverage_inconsistent"
+	DiagnosticIDRecordRenameRemovalReasonMissing     = "record_missing_rename_removal_reason"
+	DiagnosticIDRecordComparisonTruncationInvalid    = "record_comparison_truncation_reason_invalid"
+	DiagnosticIDRecordHeadConsistencyReasonMissing   = "record_head_consistency_reason_missing"
+	DiagnosticIDSerializationFailed                  = "serialization_failed"
+	DiagnosticIDHumanRenderingFailed                 = "human_rendering_failed"
+	DiagnosticIDOutputWriterFailed                   = "output_writer_failed"
 )
 
 // DiagnosticInfo carries only fixed identifiers and allowlisted report values.
-// RecordOrdinal is one-based and is clamped before it is formatted for stderr.
+// RecordOrdinal is one-based; out-of-range values are represented explicitly.
 type DiagnosticInfo struct {
 	Stage         DiagnosticStage
 	InvariantID   string
@@ -80,25 +92,68 @@ func FormatDiagnostic(info DiagnosticInfo) string {
 		info = DiagnosticInfo{Stage: DiagnosticStageReportMapping, InvariantID: DiagnosticIDReportMappingFailed}
 	}
 	line := fmt.Sprintf("diagnostic stage=%s invariant=%s", info.Stage, info.InvariantID)
-	if info.InvariantID == DiagnosticIDRecordDefinitiveReasonIncompatible {
-		ordinal := info.RecordOrdinal
-		if ordinal < 1 {
-			ordinal = 1
+	if recordValidationDiagnosticID(info.InvariantID) {
+		line += " record=" + formatDiagnosticOrdinal(info.RecordOrdinal)
+		if diagnosticClassField(info.InvariantID) && validDiagnosticClass(info.Class) {
+			line += " class=" + string(info.Class)
 		}
-		if ordinal > 999 {
-			ordinal = 999
+		if diagnosticReasonField(info.InvariantID) && validReason(info.Reason) {
+			line += " reason=" + string(info.Reason)
 		}
-		class := info.Class
-		if !validDiagnosticClass(class) {
-			class = ClassificationUnknown
-		}
-		reason := info.Reason
-		if !validReason(reason) {
-			reason = ReasonInvalidResponse
-		}
-		line += fmt.Sprintf(" record=%d class=%s reason=%s", ordinal, class, reason)
 	}
 	return line + "\n"
+}
+
+func formatDiagnosticOrdinal(ordinal int) string {
+	switch {
+	case ordinal < 1:
+		return "invalid"
+	case ordinal > 999:
+		return "overflow"
+	default:
+		return fmt.Sprintf("%d", ordinal)
+	}
+}
+
+func recordValidationDiagnosticID(id string) bool {
+	switch id {
+	case DiagnosticIDRecordCoverageStateInvalid,
+		DiagnosticIDRecordCoverageReasonsInvalid,
+		DiagnosticIDRecordForbiddenVisibilityReason,
+		DiagnosticIDRecordIncompleteRepliesNoLimitation,
+		DiagnosticIDRecordIncompleteRangeNoReason,
+		DiagnosticIDRecordUnknownClassNoReason,
+		DiagnosticIDRecordUnsupportedAnchorReasonMissing,
+		DiagnosticIDRecordDefinitiveRangeIncomplete,
+		DiagnosticIDRecordDefinitiveReasonIncompatible,
+		DiagnosticIDRecordRenameRemovalInconsistent,
+		DiagnosticIDRecordRenameRemovalReasonMissing,
+		DiagnosticIDRecordComparisonTruncationInvalid,
+		DiagnosticIDRecordHeadConsistencyReasonMissing:
+		return true
+	default:
+		return false
+	}
+}
+
+func diagnosticClassField(id string) bool {
+	return recordValidationDiagnosticID(id)
+}
+
+func diagnosticReasonField(id string) bool {
+	switch id {
+	case DiagnosticIDRecordCoverageReasonsInvalid,
+		DiagnosticIDRecordForbiddenVisibilityReason,
+		DiagnosticIDRecordUnsupportedAnchorReasonMissing,
+		DiagnosticIDRecordDefinitiveReasonIncompatible,
+		DiagnosticIDRecordRenameRemovalInconsistent,
+		DiagnosticIDRecordRenameRemovalReasonMissing,
+		DiagnosticIDRecordComparisonTruncationInvalid,
+		DiagnosticIDRecordHeadConsistencyReasonMissing:
+		return true
+	default:
+		return false
+	}
 }
 
 func allowedDiagnostic(info DiagnosticInfo) bool {
@@ -113,7 +168,7 @@ func allowedDiagnostic(info DiagnosticInfo) bool {
 		return info.InvariantID == DiagnosticIDCollectionReasonMappingFailed
 	case DiagnosticStageReportValidation:
 		return info.InvariantID == DiagnosticIDReportValidationFailed ||
-			info.InvariantID == DiagnosticIDRecordDefinitiveReasonIncompatible
+			recordValidationDiagnosticID(info.InvariantID)
 	case DiagnosticStageSerialization:
 		return info.InvariantID == DiagnosticIDSerializationFailed
 	case DiagnosticStageHumanRendering:
@@ -123,6 +178,17 @@ func allowedDiagnostic(info DiagnosticInfo) bool {
 	default:
 		return false
 	}
+}
+
+func recordValidationError(record Record, invariantID string, ordinal int, reason Reason, cause error) error {
+	info := DiagnosticInfo{Stage: DiagnosticStageReportValidation, InvariantID: invariantID, RecordOrdinal: ordinal}
+	if validDiagnosticClass(record.Evidence.Classification) {
+		info.Class = record.Evidence.Classification
+	}
+	if validReason(reason) {
+		info.Reason = reason
+	}
+	return NewDiagnosticError(info, cause)
 }
 
 func validDiagnosticClass(value Classification) bool {

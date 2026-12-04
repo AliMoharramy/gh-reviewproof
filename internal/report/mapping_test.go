@@ -24,20 +24,19 @@ func TestBuildInputFailureExposesAllowlistedDiagnosticAndPreservesSentinel(t *te
 	}
 }
 
-func TestFormatDiagnosticBoundsOrdinalAndFiltersClassAndReason(t *testing.T) {
+func TestFormatDiagnosticPreservesOrdinalBoundsAndFiltersClassAndReason(t *testing.T) {
 	info := DiagnosticInfo{
 		Stage: DiagnosticStageReportValidation, InvariantID: DiagnosticIDRecordDefinitiveReasonIncompatible,
 		RecordOrdinal: 1000000, Class: Classification("class-canary"), Reason: Reason("reason-canary"),
 	}
 	got := FormatDiagnostic(info)
-	want := "diagnostic stage=report_validation invariant=record_definitive_reason_incompatible " +
-		"record=999 class=unknown reason=invalid_response\n"
+	want := "diagnostic stage=report_validation invariant=record_definitive_reason_incompatible record=overflow\n"
 	if got != want || strings.Contains(got, "canary") {
-		t.Fatalf("diagnostic did not bound or filter fields: got=%q want=%q", got, want)
+		t.Fatalf("diagnostic did not mark overflow or filter fields: got=%q want=%q", got, want)
 	}
 	info.RecordOrdinal = -5
-	if got := FormatDiagnostic(info); !strings.Contains(got, "record=1 ") {
-		t.Fatalf("diagnostic ordinal was not clamped to one: %q", got)
+	if got := FormatDiagnostic(info); !strings.Contains(got, "record=invalid\n") {
+		t.Fatalf("diagnostic did not mark invalid ordinal: %q", got)
 	}
 }
 

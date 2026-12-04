@@ -9,17 +9,23 @@ $source = (Resolve-Path -LiteralPath $SourceRoot).Path
 $collector = Join-Path $PSScriptRoot 'collect-inspection-evidence.ps1'
 $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP)
 $testRoot = Join-Path $tempRoot ('reviewproof-evidence-offline-' + [Guid]::NewGuid().ToString('N'))
+$testGoCache = Join-Path $source '.tmp-go-build-r3'
+$testGoPath = Join-Path $source ('.tmp-go-path-r3-' + [Guid]::NewGuid().ToString('N'))
+$previousGoCache = $env:GOCACHE
+$previousGoPath = $env:GOPATH
+$previousGoProxy = $env:GOPROXY
 [string]$stage = 'setup'
 $script:lastCollectorStage = 'none'
 $script:lastCollectorExit = -1
 [void][System.IO.Directory]::CreateDirectory($testRoot)
 
 function Invoke-Collector([string[]]$Arguments, [string]$Directory, [long]$MaximumStdout = 8388608,
-	[switch]$Recover, [string]$Executable = $script:binary) {
+	[switch]$Recover, [string]$Executable = $script:binary, [long]$MaximumStderr = 32768, [int]$RecoveryWait = 5000) {
 	$runnerStdout = Join-Path $testRoot ([Guid]::NewGuid().ToString('N') + '.runner-out')
 	$runnerStderr = Join-Path $testRoot ([Guid]::NewGuid().ToString('N') + '.runner-err')
 	$childArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $collector,
-		'-ExecutablePath', $Executable, '-SourceRoot', $source, '-MaximumStdoutBytes', [string]$MaximumStdout)
+		'-ExecutablePath', $Executable, '-SourceRoot', $source, '-MaximumStdoutBytes', [string]$MaximumStdout,
+		'-MaximumStderrBytes', [string]$MaximumStderr, '-RecoveryWaitMilliseconds', [string]$RecoveryWait)
 	if ($Recover) {
 		$childArguments += @('-RecoverEvidenceDirectory', $Directory)
 	} else {
@@ -44,11 +50,57 @@ function Invoke-Collector([string[]]$Arguments, [string]$Directory, [long]$Maxim
 	return $code
 }
 
+function Set-OfflineStage([string]$Name) {
+	$script:stage = $Name
+	[Console]::Out.WriteLine('offline evidence check: ' + $Name)
+	[Console]::Out.Flush()
+}
+
+function New-V2Manifest([string]$SourceSHA, [string]$ExecutableHash, [string]$ProcessStatus = 'unknown',
+	[string]$CollectionStatus = 'interrupted') {
+	return [ordered]@{
+		evidence_version = 2; source_sha = $SourceSHA; executable_sha256 = $ExecutableHash; executable_file_version = 'synthetic'
+		process_status = $ProcessStatus; process_id = $null; process_started_at_utc = $null
+		process_completed_at_utc = $null; process_exit_code = $null; collection_status = $CollectionStatus
+		collection_started_at_utc = [DateTimeOffset]::UtcNow.ToString('o'); collection_completed_at_utc = $null
+		maximum_stdout_bytes = 32; maximum_stderr_bytes = 64
+		stdout_partial_file = 'stdout.partial'; stdout_file = 'stdout.bin'
+		stderr_raw_partial_file = 'stderr.raw.partial'; stderr_file = 'stderr.txt'
+		stdout_bytes = 0; stderr_bytes = 0; sanitized_stderr_lines_omitted = 0
+		stdout_stream_complete = $false; stderr_stream_complete = $false; stdout_stream_bytes = 0; stderr_stream_bytes = 0
+		stdout_limit_exceeded = ($CollectionStatus -eq 'output_limit'); stderr_limit_exceeded = $false
+		output_limit_terminated = ($CollectionStatus -eq 'output_limit'); stdout_finalized = $false
+		stderr_sanitized = $false; stderr_raw_removed = $false; stdout_sha256 = $null; stderr_sha256 = $null
+		finalization_stage = 'pending'
+	}
+}
+
+function New-V1Manifest([string]$SourceSHA, [string]$ExecutableHash, [string]$ProcessStatus,
+	[string]$CollectionStatus, [long]$StdoutLimit = 32, [long]$StderrLimit = 64) {
+	return [ordered]@{
+		evidence_version = 1; source_sha = $SourceSHA; executable_sha256 = $ExecutableHash; executable_file_version = 'legacy'
+		process_status = $ProcessStatus; process_id = $null; process_started_at_utc = $null
+		process_completed_at_utc = if ($ProcessStatus -eq 'completed') { [DateTimeOffset]::UtcNow.ToString('o') } else { $null }
+		process_exit_code = if ($ProcessStatus -eq 'completed') { 0 } else { $null }
+		collection_status = $CollectionStatus; collection_started_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+		collection_completed_at_utc = if ($CollectionStatus -eq 'complete') { [DateTimeOffset]::UtcNow.ToString('o') } else { $null }
+		maximum_stdout_bytes = $StdoutLimit; maximum_stderr_bytes = $StderrLimit
+		stdout_partial_file = 'stdout.partial'; stdout_file = 'stdout.bin'
+		stderr_raw_partial_file = 'stderr.raw.partial'; stderr_file = 'stderr.txt'
+		stdout_bytes = 0; stderr_bytes = 0; sanitized_stderr_lines_omitted = 0
+	}
+}
+
+function Write-TestManifest([string]$Directory, [object]$Manifest, [string]$Name = 'manifest.json') {
+	$json = ConvertTo-Json -InputObject $Manifest -Depth 6
+	[System.IO.File]::WriteAllText((Join-Path $Directory $Name), $json, [System.Text.UTF8Encoding]::new($false))
+}
+
 try {
-	$stage = 'build'
+	Set-OfflineStage 'build'
 	$script:binary = Join-Path $testRoot 'gh-reviewproof.exe'
-	$env:GOCACHE = Join-Path $source '.tmp-go-build'
-	$env:GOPATH = Join-Path $source '.tmp-go-path'
+	$env:GOCACHE = $testGoCache
+	$env:GOPATH = $testGoPath
 	$env:GOPROXY = 'off'
 	Push-Location $source
 	try {
@@ -59,24 +111,30 @@ try {
 	}
 
 	$versionDirectory = Join-Path $testRoot 'version-capture'
-	$stage = 'version_capture'
+	Set-OfflineStage 'version_capture'
 	$versionCode = Invoke-Collector -Arguments ([string[]]@('--version')) -Directory $versionDirectory
 	$versionManifest = Get-Content -LiteralPath (Join-Path $versionDirectory 'manifest.json') -Raw | ConvertFrom-Json
 	$versionOutput = [System.IO.File]::ReadAllText((Join-Path $versionDirectory 'stdout.bin'))
 	$versionErrors = [System.IO.File]::ReadAllText((Join-Path $versionDirectory 'stderr.txt'))
 	if ($versionCode -ne 0 -or $versionManifest.process_status -ne 'completed' -or
 		$versionManifest.collection_status -ne 'complete' -or $versionManifest.process_exit_code -ne 0 -or
+		$versionManifest.evidence_version -ne 2 -or -not $versionManifest.stdout_stream_complete -or
+		-not $versionManifest.stderr_stream_complete -or -not $versionManifest.stdout_finalized -or
+		-not $versionManifest.stderr_sanitized -or -not $versionManifest.stderr_raw_removed -or
 		-not $versionManifest.source_sha -or $versionManifest.executable_sha256 -notmatch '^[0-9a-f]{64}$' -or
 		$versionOutput -notmatch '^gh-reviewproof .+ \(development\)\r?\n$' -or $versionErrors -ne '') {
 		throw ('offline_version_capture_failed_' + $script:lastCollectorStage)
 	}
+	if (-not [System.IO.File]::Exists((Join-Path $versionDirectory 'manifest.json.prev'))) { throw 'offline_atomic_manifest_backup_missing' }
 	$manifestText = Get-Content -LiteralPath (Join-Path $versionDirectory 'manifest.json') -Raw
 	if ($manifestText.Contains($source) -or $manifestText.Contains($script:binary)) { throw 'manifest_contains_local_path' }
 
 	$processFailureDirectory = Join-Path $testRoot 'process-failure-capture'
-	$stage = 'process_failure'
+	Set-OfflineStage 'process_failure'
 	$syntheticSource = Join-Path $testRoot 'synthetic-exit.go'
 	$syntheticBinary = Join-Path $testRoot 'synthetic-exit.exe'
+	$overflowSource = Join-Path $testRoot 'synthetic-overflow.go'
+	$overflowBinary = Join-Path $testRoot 'synthetic-overflow.exe'
 	$syntheticProgram = @'
 package main
 
@@ -87,6 +145,22 @@ import (
 
 func main() {
 	fmt.Fprintln(os.Stdout, "synthetic stdout")
+	fmt.Fprintln(os.Stderr, "GitHub authentication is unavailable during repository lookup (HTTP 401, 0 retries)")
+	fmt.Fprintln(os.Stderr, "GitHub denied permission for the request during pull request lookup (HTTP 403, 0 retries)")
+	fmt.Fprintln(os.Stderr, "the requested GitHub resource was not found or is hidden during file content lookup")
+	fmt.Fprintln(os.Stderr, "GitHub rate limit prevented the request during commit comparison (HTTP 429, 1 retries)")
+	fmt.Fprintln(os.Stderr, "a transient GitHub transport failure prevented the request during Git commit lookup (HTTP 503, 2 retries)")
+	fmt.Fprintln(os.Stderr, "a GitHub request failed a transport security check during Git blob lookup")
+	fmt.Fprintln(os.Stderr, "inspection canceled")
+	fmt.Fprintln(os.Stderr, "inspection deadline exceeded")
+	fmt.Fprintln(os.Stderr, "GitHub authentication failed")
+	fmt.Fprintln(os.Stderr, "public visibility could not be confirmed; no report produced")
+	fmt.Fprintln(os.Stderr, "diagnostic stage=report_validation invariant=record_head_consistency_reason_missing record=overflow class=unknown reason=head_recheck_failed")
+	fmt.Fprintln(os.Stderr, "diagnostic stage=report_validation invariant=record_head_consistency_reason_missing")
+	fmt.Fprintln(os.Stderr, "diagnostic stage=report_validation invariant=record_head_consistency_reason_missing record=overflow class=unknown reason=head_recheck_failed trailing-diagnostic-canary")
+	fmt.Fprintln(os.Stderr, "GitHub denied permission for the request during pull request lookup (HTTP 600, 0 retries) invalid-status-canary")
+	fmt.Fprintln(os.Stderr, "GitHub denied permission for the request during pull request lookup (HTTP 403, 1234 retries) invalid-retry-canary")
+	fmt.Fprintln(os.Stderr, "GitHub authentication is unavailable during repository lookup (HTTP 401) trailing-secret-canary")
 	fmt.Fprintln(os.Stderr, "credential-canary")
 	os.Exit(7)
 }
@@ -96,6 +170,30 @@ func main() {
 	try {
 		& go build -o $syntheticBinary $syntheticSource
 		if ($LASTEXITCODE -ne 0) { throw 'offline_synthetic_binary_build_failed' }
+	} finally {
+		Pop-Location
+	}
+	$overflowProgram = @'
+package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	for i := 0; i < 128; i++ {
+		_, err := os.Stdout.Write([]byte("X"))
+		if err != nil { return }
+	}
+	time.Sleep(2 * time.Second)
+}
+'@
+	[System.IO.File]::WriteAllText($overflowSource, $overflowProgram, [System.Text.UTF8Encoding]::new($false))
+	Push-Location $testRoot
+	try {
+		& go build -o $overflowBinary $overflowSource
+		if ($LASTEXITCODE -ne 0) { throw 'offline_overflow_binary_build_failed' }
 	} finally {
 		Pop-Location
 	}
@@ -113,7 +211,20 @@ func main() {
 	$syntheticHash = (Get-FileHash -LiteralPath $syntheticBinary -Algorithm SHA256).Hash.ToLowerInvariant()
 	if ($processFailureCode -ne 0 -or $processFailureManifest.process_status -ne 'completed' -or
 		$processFailureManifest.process_exit_code -ne 7 -or $processFailureManifest.collection_status -ne 'complete' -or
-		$processFailureManifest.sanitized_stderr_lines_omitted -ne 1 -or $processFailureStderr -ne '' -or
+		$processFailureManifest.sanitized_stderr_lines_omitted -ne 6 -or
+		$processFailureStderr -notmatch 'GitHub authentication is unavailable during repository lookup \(HTTP 401, 0 retries\)' -or
+		$processFailureStderr -notmatch 'GitHub denied permission for the request during pull request lookup \(HTTP 403, 0 retries\)' -or
+		$processFailureStderr -notmatch 'the requested GitHub resource was not found or is hidden during file content lookup' -or
+		$processFailureStderr -notmatch 'GitHub rate limit prevented the request during commit comparison \(HTTP 429, 1 retries\)' -or
+		$processFailureStderr -notmatch 'a transient GitHub transport failure prevented the request during Git commit lookup \(HTTP 503, 2 retries\)' -or
+		$processFailureStderr -notmatch 'a GitHub request failed a transport security check during Git blob lookup' -or
+		$processFailureStderr -notmatch 'inspection canceled' -or $processFailureStderr -notmatch 'inspection deadline exceeded' -or
+		$processFailureStderr -notmatch 'GitHub authentication failed' -or
+		$processFailureStderr -notmatch 'public visibility could not be confirmed; no report produced' -or
+		$processFailureStderr -notmatch 'record=overflow class=unknown reason=head_recheck_failed' -or
+		$processFailureStderr.Contains('credential-canary') -or $processFailureStderr.Contains('trailing-secret-canary') -or
+		$processFailureStderr.Contains('trailing-diagnostic-canary') -or $processFailureStderr.Contains('invalid-status-canary') -or
+		$processFailureStderr.Contains('invalid-retry-canary') -or
 		[System.IO.File]::ReadAllText((Join-Path $processFailureDirectory 'stdout.bin')) -ne "synthetic stdout`n") {
 		throw ('offline_process_failure_classification_failed_' + $syntheticExit + '_' + $processFailureCode + '_' +
 			$processFailureManifest.process_status + '_' + $processFailureManifest.process_exit_code + '_' +
@@ -122,16 +233,22 @@ func main() {
 	}
 
 	$boundedDirectory = Join-Path $testRoot 'bounded-capture'
-	$stage = 'bounded_capture'
-	$boundedCode = Invoke-Collector -Arguments ([string[]]@('--help')) -Directory $boundedDirectory -MaximumStdout 1
+	Set-OfflineStage 'output_limit_termination'
+	$boundedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $boundedDirectory -MaximumStdout 1 -Executable $overflowBinary
 	$boundedManifest = Get-Content -LiteralPath (Join-Path $boundedDirectory 'manifest.json') -Raw | ConvertFrom-Json
 	$boundedOutput = [System.IO.FileInfo]::new((Join-Path $boundedDirectory 'stdout.bin'))
 	if ($boundedManifest.collection_status -ne 'output_limit' -or $boundedOutput.Length -ne 1 -or $boundedCode -ne 2) {
 		throw 'offline_output_bound_failed'
 	}
+	if (-not $boundedManifest.stdout_limit_exceeded -or
+		$boundedManifest.process_status -cne 'terminated_by_output_limit' -or
+		-not [System.IO.File]::Exists((Join-Path $boundedDirectory 'stderr.txt')) -or
+		[System.IO.File]::Exists((Join-Path $boundedDirectory 'stderr.raw.partial'))) {
+		throw 'offline_output_limit_termination_not_observed'
+	}
 
 	$recoveryDirectory = Join-Path $testRoot 'interrupted-capture'
-	$stage = 'recovery'
+	Set-OfflineStage 'interrupted_capture_recovery'
 	[void][System.IO.Directory]::CreateDirectory($recoveryDirectory)
 	$recoveryManifest = [ordered]@{
 		evidence_version = 1; source_sha = $versionManifest.source_sha
@@ -155,9 +272,382 @@ func main() {
 		$recovered.collection_status -ne 'interrupted' -or $recovered.process_exit_code -ne $null -or
 		$recoveredError -ne '' -or $recovered.sanitized_stderr_lines_omitted -ne 1 -or
 		[System.IO.File]::Exists((Join-Path $recoveryDirectory 'stderr.raw.partial'))) {
-		throw 'offline_interruption_recovery_failed'
+		throw ('offline_interruption_recovery_failed_exit_' + $recoveryCode + '_process_' + $recovered.process_status +
+			'_collection_' + $recovered.collection_status + '_exitcode_null_' + ($null -eq $recovered.process_exit_code) +
+			'_stderr_empty_' + ($recoveredError -eq '') + '_omitted_' + $recovered.sanitized_stderr_lines_omitted +
+			'_raw_exists_' + [System.IO.File]::Exists((Join-Path $recoveryDirectory 'stderr.raw.partial')))
 	}
 
+	$limitRecoveryDirectory = Join-Path $testRoot 'output-limit-recovery'
+	[void][System.IO.Directory]::CreateDirectory($limitRecoveryDirectory)
+	$limitRecoveryManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'terminated_by_output_limit' 'output_limit'
+	$limitRecoveryManifest.process_exit_code = 1
+	$limitRecoveryManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$limitRecoveryManifest.stdout_stream_bytes = 16
+	Write-TestManifest $limitRecoveryDirectory $limitRecoveryManifest
+	[System.IO.File]::WriteAllBytes((Join-Path $limitRecoveryDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes("limited output`n"))
+	[System.IO.File]::WriteAllText((Join-Path $limitRecoveryDirectory 'stderr.raw.partial'), "inspection deadline exceeded`ncredential-canary`n", [System.Text.UTF8Encoding]::new($false))
+	$limitRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $limitRecoveryDirectory -Recover
+	$limitRecovered = Get-Content -LiteralPath (Join-Path $limitRecoveryDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$limitRecoveredError = [System.IO.File]::ReadAllText((Join-Path $limitRecoveryDirectory 'stderr.txt'))
+	if ($limitRecoveryCode -ne 2 -or $limitRecovered.collection_status -ne 'output_limit' -or
+		-not $limitRecovered.stdout_limit_exceeded -or -not $limitRecovered.output_limit_terminated -or
+		[System.IO.File]::ReadAllText((Join-Path $limitRecoveryDirectory 'stdout.bin')) -ne "limited output`n" -or
+		$limitRecoveredError -ne "inspection deadline exceeded`n" -or $limitRecoveredError.Contains('credential-canary') -or
+		[System.IO.File]::Exists((Join-Path $limitRecoveryDirectory 'stderr.raw.partial'))) {
+		throw 'offline_output_limit_recovery_failed'
+	}
+
+	$interruptedStreamsDirectory = Join-Path $testRoot 'completed-with-interrupted-streams'
+	[void][System.IO.Directory]::CreateDirectory($interruptedStreamsDirectory)
+	$interruptedStreamsManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$interruptedStreamsManifest.process_exit_code = 7
+	$interruptedStreamsManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$interruptedStdout = [System.Text.Encoding]::UTF8.GetBytes('short stdout')
+	$interruptedStderr = "inspection canceled`ncredential-canary`n"
+	$interruptedStreamsManifest.stdout_stream_bytes = $interruptedStdout.Length
+	$interruptedStreamsManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($interruptedStderr)
+	[System.IO.File]::WriteAllBytes((Join-Path $interruptedStreamsDirectory 'stdout.partial'), $interruptedStdout)
+	[System.IO.File]::WriteAllText((Join-Path $interruptedStreamsDirectory 'stderr.raw.partial'), $interruptedStderr, [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $interruptedStreamsDirectory $interruptedStreamsManifest
+	$interruptedStreamsCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $interruptedStreamsDirectory -Recover
+	$interruptedStreamsRecovered = Get-Content -LiteralPath (Join-Path $interruptedStreamsDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$interruptedStreamsError = [System.IO.File]::ReadAllText((Join-Path $interruptedStreamsDirectory 'stderr.txt'))
+	if ($interruptedStreamsCode -ne 1 -or $interruptedStreamsRecovered.process_status -ne 'completed' -or
+		$interruptedStreamsRecovered.process_exit_code -ne 7 -or $interruptedStreamsRecovered.collection_status -ne 'interrupted' -or
+		$interruptedStreamsRecovered.stdout_stream_complete -or $interruptedStreamsRecovered.stderr_stream_complete -or
+		[System.IO.File]::ReadAllText((Join-Path $interruptedStreamsDirectory 'stdout.bin')) -ne 'short stdout' -or
+		$interruptedStreamsError -ne "inspection canceled`n" -or $interruptedStreamsError.Contains('credential-canary')) {
+		throw 'offline_completed_process_with_interrupted_streams_was_not_kept_incomplete'
+	}
+
+	$mismatchedStreamsDirectory = Join-Path $testRoot 'completed-with-mismatched-stream-lengths'
+	[void][System.IO.Directory]::CreateDirectory($mismatchedStreamsDirectory)
+	$mismatchedStreamsManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$mismatchedStreamsManifest.process_exit_code = 7
+	$mismatchedStreamsManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$mismatchedStreamsManifest.stdout_stream_complete = $true
+	$mismatchedStreamsManifest.stderr_stream_complete = $true
+	$mismatchedStdout = [System.Text.Encoding]::UTF8.GetBytes('captured stdout')
+	$mismatchedStderr = "inspection deadline exceeded`n"
+	$mismatchedStreamsManifest.stdout_stream_bytes = $mismatchedStdout.Length + 1
+	$mismatchedStreamsManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($mismatchedStderr) + 1
+	[System.IO.File]::WriteAllBytes((Join-Path $mismatchedStreamsDirectory 'stdout.partial'), $mismatchedStdout)
+	[System.IO.File]::WriteAllText((Join-Path $mismatchedStreamsDirectory 'stderr.raw.partial'), $mismatchedStderr, [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $mismatchedStreamsDirectory $mismatchedStreamsManifest
+	$mismatchedStreamsCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $mismatchedStreamsDirectory -Recover
+	$mismatchedStreamsRecovered = Get-Content -LiteralPath (Join-Path $mismatchedStreamsDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$mismatchedStreamsError = [System.IO.File]::ReadAllText((Join-Path $mismatchedStreamsDirectory 'stderr.txt'))
+	if ($mismatchedStreamsCode -ne 1 -or $mismatchedStreamsRecovered.collection_status -ne 'interrupted' -or
+		$mismatchedStreamsRecovered.stdout_stream_complete -or $mismatchedStreamsRecovered.stderr_stream_complete -or
+		[System.IO.File]::ReadAllText((Join-Path $mismatchedStreamsDirectory 'stdout.bin')) -ne 'captured stdout' -or
+		$mismatchedStreamsError -ne $mismatchedStderr -or
+		[System.IO.File]::Exists((Join-Path $mismatchedStreamsDirectory 'stderr.raw.partial'))) {
+		throw 'offline_mismatched_stream_lengths_were_classified_complete'
+	}
+
+	$stdoutFinalizedDirectory = Join-Path $testRoot 'stdout-finalized-recovery'
+	[void][System.IO.Directory]::CreateDirectory($stdoutFinalizedDirectory)
+	$stdoutFinalizedManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$stdoutFinalizedManifest.process_exit_code = 7
+	$stdoutFinalizedManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$stdoutFinalizedBytes = [System.Text.Encoding]::UTF8.GetBytes('committed stdout')
+	[System.IO.File]::WriteAllBytes((Join-Path $stdoutFinalizedDirectory 'stdout.bin'), $stdoutFinalizedBytes)
+	$stdoutFinalizedManifest.stdout_stream_complete = $true
+	$stdoutFinalizedManifest.stdout_stream_bytes = $stdoutFinalizedBytes.Length
+	$stdoutFinalizedManifest.stdout_bytes = $stdoutFinalizedBytes.Length
+	$stdoutFinalizedManifest.stdout_sha256 = (Get-FileHash -LiteralPath (Join-Path $stdoutFinalizedDirectory 'stdout.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+	$stdoutFinalizedManifest.stdout_finalized = $false
+	$stdoutFinalizedManifest.stderr_stream_complete = $true
+	$stdoutFinalizedRawStderr = "inspection canceled`ncredential-canary`n"
+	$stdoutFinalizedManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($stdoutFinalizedRawStderr)
+	Write-TestManifest $stdoutFinalizedDirectory $stdoutFinalizedManifest
+	[System.IO.File]::WriteAllText((Join-Path $stdoutFinalizedDirectory 'stderr.raw.partial'), $stdoutFinalizedRawStderr, [System.Text.UTF8Encoding]::new($false))
+	$stdoutFinalizedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $stdoutFinalizedDirectory -Recover
+	$stdoutFinalizedRecovered = Get-Content -LiteralPath (Join-Path $stdoutFinalizedDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$stdoutFinalizedError = [System.IO.File]::ReadAllText((Join-Path $stdoutFinalizedDirectory 'stderr.txt'))
+	if ($stdoutFinalizedCode -ne 0 -or $stdoutFinalizedRecovered.collection_status -ne 'complete' -or
+		[System.IO.File]::ReadAllText((Join-Path $stdoutFinalizedDirectory 'stdout.bin')) -ne 'committed stdout' -or
+		$stdoutFinalizedError -ne "inspection canceled`n" -or $stdoutFinalizedError.Contains('credential-canary') -or
+		[System.IO.File]::Exists((Join-Path $stdoutFinalizedDirectory 'stderr.raw.partial'))) {
+		throw 'offline_stdout_finalized_recovery_failed'
+	}
+
+	$sanitizedRecoveryDirectory = Join-Path $testRoot 'stderr-sanitized-recovery'
+	[void][System.IO.Directory]::CreateDirectory($sanitizedRecoveryDirectory)
+	$sanitizedManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$sanitizedManifest.process_exit_code = 7
+	$sanitizedManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$sanitizedManifest.stderr_stream_bytes = 20
+	$sanitizedFinalText = "inspection canceled`n"
+	[System.IO.File]::WriteAllText((Join-Path $sanitizedRecoveryDirectory 'stderr.txt'), $sanitizedFinalText, [System.Text.UTF8Encoding]::new($false))
+	$sanitizedManifest.stderr_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($sanitizedFinalText)
+	$sanitizedManifest.stderr_sanitized = $true
+	$sanitizedManifest.stderr_raw_removed = $false
+	$sanitizedManifest.finalization_stage = 'stderr_sanitized'
+	Write-TestManifest $sanitizedRecoveryDirectory $sanitizedManifest
+	$sanitizedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $sanitizedRecoveryDirectory -Recover
+	$sanitizedRecovered = Get-Content -LiteralPath (Join-Path $sanitizedRecoveryDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($sanitizedCode -ne 1 -or $sanitizedRecovered.collection_status -ne 'interrupted' -or
+		[System.IO.File]::ReadAllText((Join-Path $sanitizedRecoveryDirectory 'stderr.txt')) -ne $sanitizedFinalText -or
+		-not $sanitizedRecovered.stderr_sanitized -or -not $sanitizedRecovered.stderr_raw_removed) {
+		throw 'offline_sanitized_stderr_recovery_failed'
+	}
+	$sanitizedHash = (Get-FileHash -LiteralPath (Join-Path $sanitizedRecoveryDirectory 'stderr.txt') -Algorithm SHA256).Hash
+	$sanitizedAgainCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $sanitizedRecoveryDirectory -Recover
+	$sanitizedAgainHash = (Get-FileHash -LiteralPath (Join-Path $sanitizedRecoveryDirectory 'stderr.txt') -Algorithm SHA256).Hash
+	if ($sanitizedAgainCode -ne 1 -or $sanitizedHash -cne $sanitizedAgainHash) { throw 'offline_recovery_not_idempotent' }
+
+	$legacyCompleteDirectory = Join-Path $testRoot 'legacy-complete-recovery'
+	[void][System.IO.Directory]::CreateDirectory($legacyCompleteDirectory)
+	$legacyCompleteManifest = New-V1Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'complete'
+	$legacyStdout = [System.Text.Encoding]::UTF8.GetBytes('legacy stdout')
+	$legacyStderr = "inspection canceled`n"
+	[System.IO.File]::WriteAllBytes((Join-Path $legacyCompleteDirectory 'stdout.bin'), $legacyStdout)
+	[System.IO.File]::WriteAllText((Join-Path $legacyCompleteDirectory 'stderr.txt'), $legacyStderr, [System.Text.UTF8Encoding]::new($false))
+	$legacyCompleteManifest.stdout_bytes = $legacyStdout.Length
+	$legacyCompleteManifest.stderr_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($legacyStderr)
+	Write-TestManifest $legacyCompleteDirectory $legacyCompleteManifest
+	$legacyCompleteJson = Get-Content -LiteralPath (Join-Path $legacyCompleteDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$legacyCompleteJson.evidence_version = 1
+	foreach ($name in @('stdout_stream_complete','stderr_stream_complete','stdout_stream_bytes','stderr_stream_bytes',
+		'stdout_limit_exceeded','stderr_limit_exceeded','output_limit_terminated','stdout_finalized','stderr_sanitized',
+		'stderr_raw_removed','stdout_sha256','stderr_sha256','finalization_stage')) {
+		$legacyCompleteJson.PSObject.Properties.Remove($name)
+	}
+	Write-TestManifest $legacyCompleteDirectory $legacyCompleteJson
+	$legacyCompleteCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $legacyCompleteDirectory -Recover
+	$legacyCompleteRecovered = Get-Content -LiteralPath (Join-Path $legacyCompleteDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($legacyCompleteCode -ne 0 -or $legacyCompleteRecovered.evidence_version -ne 2 -or
+		$legacyCompleteRecovered.collection_status -ne 'complete' -or
+		[System.IO.File]::ReadAllBytes((Join-Path $legacyCompleteDirectory 'stdout.bin')).Length -ne $legacyStdout.Length -or
+		[System.IO.File]::ReadAllText((Join-Path $legacyCompleteDirectory 'stderr.txt')) -ne $legacyStderr) {
+		throw 'offline_legacy_complete_not_preserved'
+	}
+
+	$legacyLimitDirectory = Join-Path $testRoot 'legacy-output-limit-recovery'
+	[void][System.IO.Directory]::CreateDirectory($legacyLimitDirectory)
+	$legacyLimitManifest = New-V1Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'terminated_by_output_limit' 'output_limit'
+	$legacyLimitManifest.process_exit_code = 1
+	$legacyLimitManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$legacyLimitManifest.stdout_bytes = 12
+	Write-TestManifest $legacyLimitDirectory $legacyLimitManifest
+	[System.IO.File]::WriteAllBytes((Join-Path $legacyLimitDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes("legacy cap`n"))
+	[System.IO.File]::WriteAllText((Join-Path $legacyLimitDirectory 'stderr.raw.partial'), "inspection canceled`n", [System.Text.UTF8Encoding]::new($false))
+	$legacyLimitCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $legacyLimitDirectory -Recover
+	$legacyLimitRecovered = Get-Content -LiteralPath (Join-Path $legacyLimitDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($legacyLimitCode -ne 2 -or $legacyLimitRecovered.evidence_version -ne 2 -or
+		$legacyLimitRecovered.collection_status -ne 'output_limit' -or
+		[System.IO.File]::ReadAllText((Join-Path $legacyLimitDirectory 'stdout.bin')) -ne "legacy cap`n" -or
+		-not [System.IO.File]::Exists((Join-Path $legacyLimitDirectory 'stderr.txt'))) {
+		throw 'offline_legacy_output_limit_not_preserved'
+	}
+
+	$backupRecoveryDirectory = Join-Path $testRoot 'backup-manifest-recovery'
+	[void][System.IO.Directory]::CreateDirectory($backupRecoveryDirectory)
+	$backupManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256
+	Write-TestManifest $backupRecoveryDirectory $backupManifest 'manifest.json.prev'
+	[System.IO.File]::WriteAllText((Join-Path $backupRecoveryDirectory 'manifest.json'), '{partial', [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::WriteAllBytes((Join-Path $backupRecoveryDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes('backup stdout'))
+	[System.IO.File]::WriteAllText((Join-Path $backupRecoveryDirectory 'stderr.raw.partial'), "inspection canceled`ncredential-canary`n", [System.Text.UTF8Encoding]::new($false))
+	$backupRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $backupRecoveryDirectory -Recover
+	$backupRecovered = Get-Content -LiteralPath (Join-Path $backupRecoveryDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$backupPrevious = Get-Content -LiteralPath (Join-Path $backupRecoveryDirectory 'manifest.json.prev') -Raw | ConvertFrom-Json
+	$backupError = [System.IO.File]::ReadAllText((Join-Path $backupRecoveryDirectory 'stderr.txt'))
+	if ($backupRecoveryCode -ne 1 -or $backupRecovered.process_status -ne 'unknown' -or
+		$backupRecovered.collection_status -ne 'interrupted' -or
+		$backupPrevious.evidence_version -ne 2 -or $backupPrevious.process_status -ne 'unknown' -or
+		$backupPrevious.collection_status -ne 'interrupted' -or $backupPrevious.stdout_file -cne 'stdout.bin' -or
+		[System.IO.File]::ReadAllText((Join-Path $backupRecoveryDirectory 'stdout.bin')) -ne 'backup stdout' -or
+		$backupError -ne "inspection canceled`n" -or $backupError.Contains('credential-canary') -or
+		[System.IO.File]::Exists((Join-Path $backupRecoveryDirectory 'stderr.raw.partial'))) {
+		throw 'offline_valid_backup_manifest_recovery_failed'
+	}
+
+	$malformedRecoveryDirectory = Join-Path $testRoot 'malformed-manifest-recovery'
+	[void][System.IO.Directory]::CreateDirectory($malformedRecoveryDirectory)
+	[System.IO.File]::WriteAllText((Join-Path $malformedRecoveryDirectory 'manifest.json'), '{partial', [System.Text.UTF8Encoding]::new($false))
+	[System.IO.File]::WriteAllBytes((Join-Path $malformedRecoveryDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes('orphan stdout'))
+	[System.IO.File]::WriteAllText((Join-Path $malformedRecoveryDirectory 'stderr.raw.partial'), "credential-canary`n", [System.Text.UTF8Encoding]::new($false))
+	$malformedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $malformedRecoveryDirectory -Recover
+	$malformedRecovered = Get-Content -LiteralPath (Join-Path $malformedRecoveryDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($malformedCode -ne 1 -or $malformedRecovered.evidence_version -ne 2 -or
+		$malformedRecovered.process_status -ne 'unknown' -or $malformedRecovered.collection_status -ne 'interrupted' -or
+		[System.IO.File]::ReadAllText((Join-Path $malformedRecoveryDirectory 'stdout.bin')) -ne 'orphan stdout' -or
+		[System.IO.File]::ReadAllText((Join-Path $malformedRecoveryDirectory 'stderr.txt')) -ne '' -or
+		[System.IO.File]::Exists((Join-Path $malformedRecoveryDirectory 'stderr.raw.partial'))) {
+		throw 'offline_malformed_manifest_conservative_recovery_failed'
+	}
+
+	$tempOnlyDirectory = Join-Path $testRoot 'temporary-manifest-only-recovery'
+	[void][System.IO.Directory]::CreateDirectory($tempOnlyDirectory)
+	$tempOnlyManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'complete'
+	$tempOnlyManifest.process_exit_code = 0
+	$tempOnlyManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
+	$tempOnlyStdout = [System.Text.Encoding]::UTF8.GetBytes('uncommitted stdout')
+	$tempOnlyStderr = "inspection canceled`n"
+	[System.IO.File]::WriteAllBytes((Join-Path $tempOnlyDirectory 'stdout.bin'), $tempOnlyStdout)
+	[System.IO.File]::WriteAllText((Join-Path $tempOnlyDirectory 'stderr.txt'), $tempOnlyStderr, [System.Text.UTF8Encoding]::new($false))
+	$tempOnlyManifest.stdout_stream_complete = $true
+	$tempOnlyManifest.stderr_stream_complete = $true
+	$tempOnlyManifest.stdout_stream_bytes = $tempOnlyStdout.Length
+	$tempOnlyManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($tempOnlyStderr)
+	$tempOnlyManifest.stdout_bytes = $tempOnlyStdout.Length
+	$tempOnlyManifest.stderr_bytes = $tempOnlyManifest.stderr_stream_bytes
+	$tempOnlyManifest.stdout_finalized = $true
+	$tempOnlyManifest.stderr_sanitized = $true
+	$tempOnlyManifest.stderr_raw_removed = $true
+	$tempOnlyManifest.stdout_sha256 = (Get-FileHash -LiteralPath (Join-Path $tempOnlyDirectory 'stdout.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+	$tempOnlyManifest.stderr_sha256 = (Get-FileHash -LiteralPath (Join-Path $tempOnlyDirectory 'stderr.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+	$tempOnlyManifest.finalization_stage = 'complete'
+	Write-TestManifest $tempOnlyDirectory $tempOnlyManifest 'manifest.json.tmp'
+	$tempOnlyCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $tempOnlyDirectory -Recover
+	$tempOnlyRecovered = Get-Content -LiteralPath (Join-Path $tempOnlyDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($tempOnlyCode -ne 1 -or $tempOnlyRecovered.collection_status -ne 'interrupted' -or
+		$tempOnlyRecovered.stdout_stream_complete -or $tempOnlyRecovered.stderr_stream_complete -or
+		[System.IO.File]::ReadAllText((Join-Path $tempOnlyDirectory 'stdout.bin')) -ne 'uncommitted stdout' -or
+		[System.IO.File]::ReadAllText((Join-Path $tempOnlyDirectory 'stderr.txt')) -ne $tempOnlyStderr) {
+		throw 'offline_uncommitted_temp_was_trusted_as_complete'
+	}
+
+	$unsafeDirectory = Join-Path $testRoot 'unsafe-filename-recovery'
+	[void][System.IO.Directory]::CreateDirectory($unsafeDirectory)
+	$sentinelPath = Join-Path $testRoot 'outside-sentinel.txt'
+	[System.IO.File]::WriteAllText($sentinelPath, 'unchanged sentinel', [System.Text.UTF8Encoding]::new($false))
+	$unsafeManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256
+	$unsafeManifest.stdout_file = '..\outside-sentinel.txt'
+	Write-TestManifest $unsafeDirectory $unsafeManifest
+	[System.IO.File]::WriteAllBytes((Join-Path $unsafeDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes('unsafe path payload'))
+	$unsafeCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $unsafeDirectory -Recover
+	if ($unsafeCode -ne 1 -or [System.IO.File]::ReadAllText($sentinelPath) -ne 'unchanged sentinel' -or
+		[System.IO.File]::ReadAllText((Join-Path $unsafeDirectory 'stdout.bin')) -ne 'unsafe path payload') {
+		throw 'offline_manifest_filename_traversal_not_rejected'
+	}
+
+	$lockedDirectory = Join-Path $testRoot 'concurrent-recovery-lock'
+	[void][System.IO.Directory]::CreateDirectory($lockedDirectory)
+	$lockedManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256
+	Write-TestManifest $lockedDirectory $lockedManifest
+	$lockedManifestPath = Join-Path $lockedDirectory 'manifest.json'
+	$lockedBeforeHash = (Get-FileHash -LiteralPath $lockedManifestPath -Algorithm SHA256).Hash
+	[System.IO.File]::WriteAllBytes((Join-Path $lockedDirectory 'stdout.partial'), [System.Text.Encoding]::UTF8.GetBytes('must remain partial'))
+	$testLock = [System.IO.File]::Open((Join-Path $lockedDirectory '.evidence.lock'), [System.IO.FileMode]::OpenOrCreate,
+		[System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+	try { $lockedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lockedDirectory -Recover }
+	finally { $testLock.Dispose() }
+	$lockedAfterHash = (Get-FileHash -LiteralPath $lockedManifestPath -Algorithm SHA256).Hash
+	if ($lockedCode -ne 1 -or $lockedBeforeHash -cne $lockedAfterHash -or
+		-not [System.IO.File]::Exists((Join-Path $lockedDirectory 'stdout.partial')) -or
+		[System.IO.File]::Exists((Join-Path $lockedDirectory 'stdout.bin'))) {
+		throw 'offline_recovery_lock_did_not_prevent_concurrent_mutation'
+	}
+
+	$sourceLock = Join-Path $source '.evidence.lock'
+	$sourceLockExisted = [System.IO.File]::Exists($sourceLock)
+	$insideCheckoutCode = Invoke-Collector -Arguments ([string[]]@('--version')) -Directory $source
+	if ($insideCheckoutCode -ne 1 -or (-not $sourceLockExisted -and [System.IO.File]::Exists($sourceLock))) {
+		throw 'offline_evidence_was_not_rejected_inside_checkout'
+	}
+
+	Set-OfflineStage 'active_process_recovery'
+	$sleeperSource = Join-Path $testRoot 'synthetic-sleeper.go'
+	$sleeperBinary = Join-Path $testRoot 'synthetic-sleeper.exe'
+	$sleeperProgram = @'
+package main
+
+import (
+	"fmt"
+	"os"
+	"time"
+)
+
+func main() {
+	file, err := os.OpenFile(os.Getenv("REVIEWPROOF_OFFLINE_OUTPUT_FILE"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil { os.Exit(2) }
+	defer file.Close()
+	for i := 0; i < 80; i++ {
+		_, _ = fmt.Fprintln(file, "active untrusted partial")
+		_ = file.Sync()
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+'@
+	[System.IO.File]::WriteAllText($sleeperSource, $sleeperProgram, [System.Text.UTF8Encoding]::new($false))
+	Set-OfflineStage 'active_process_build'
+	Push-Location $testRoot
+	try {
+		& go build -o $sleeperBinary $sleeperSource
+		if ($LASTEXITCODE -ne 0) { throw 'offline_sleeper_binary_build_failed' }
+	} finally {
+		Pop-Location
+	}
+	$runningDirectory = Join-Path $testRoot 'bounded-running-process-recovery'
+	[void][System.IO.Directory]::CreateDirectory($runningDirectory)
+	Set-OfflineStage 'active_process_start'
+	$activePartial = Join-Path $runningDirectory 'stdout.partial'
+	$sleeperStart = [System.Diagnostics.ProcessStartInfo]::new($sleeperBinary)
+	$sleeperStart.WorkingDirectory = $source
+	$sleeperStart.UseShellExecute = $false
+	$sleeperStart.CreateNoWindow = $true
+	$sleeperStart.EnvironmentVariables['REVIEWPROOF_OFFLINE_OUTPUT_FILE'] = $activePartial
+	$sleeperProcess = [System.Diagnostics.Process]::Start($sleeperStart)
+	if ($null -eq $sleeperProcess) { throw 'offline_active_process_start_failed' }
+	Set-OfflineStage 'active_process_started'
+	$trackedProcess = [System.Diagnostics.Process]::GetProcessById($sleeperProcess.Id)
+	try { $startedAt = $trackedProcess.StartTime.ToUniversalTime().ToString('o') } finally { $trackedProcess.Dispose() }
+	Set-OfflineStage 'active_process_identity'
+	$runningManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'running' 'capturing'
+	$runningManifest.process_id = $sleeperProcess.Id
+	$runningManifest.process_started_at_utc = $startedAt
+	Write-TestManifest $runningDirectory $runningManifest
+	Set-OfflineStage 'active_process_manifest'
+	$activePartialReady = $false
+	for ($attempt = 0; $attempt -lt 20; $attempt++) {
+		if ([System.IO.File]::Exists($activePartial) -and (Get-Item -LiteralPath $activePartial).Length -gt 0) {
+			$activePartialReady = $true
+			break
+		}
+		Start-Sleep -Milliseconds 25
+	}
+	if (-not $activePartialReady) { Stop-Process -Id $sleeperProcess.Id -Force; throw 'offline_active_stream_not_started' }
+	$recoveryTimer = [System.Diagnostics.Stopwatch]::StartNew()
+	Set-OfflineStage 'active_process_recover'
+	try {
+		$runningRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $runningDirectory -Recover -RecoveryWait 150
+		$recoveryTimer.Stop()
+		Set-OfflineStage 'active_process_recovered'
+		$runningRecovered = Get-Content -LiteralPath (Join-Path $runningDirectory 'manifest.json') -Raw | ConvertFrom-Json
+		$stillRunning = -not $sleeperProcess.HasExited
+		$partialPreserved = [System.IO.File]::Exists($activePartial) -and
+			-not [System.IO.File]::Exists((Join-Path $runningDirectory 'stdout.bin'))
+		$runningLimitManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'running' 'output_limit'
+		$runningLimitManifest.process_id = $sleeperProcess.Id
+		$runningLimitManifest.process_started_at_utc = $startedAt
+		$runningLimitManifest.stdout_limit_exceeded = $true
+		$runningLimitManifest.output_limit_terminated = $true
+		Write-TestManifest $runningDirectory $runningLimitManifest
+		$runningLimitCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $runningDirectory -Recover -RecoveryWait 150
+		$runningLimitRecovered = Get-Content -LiteralPath (Join-Path $runningDirectory 'manifest.json') -Raw | ConvertFrom-Json
+		$runningLimitStillRunning = -not $sleeperProcess.HasExited
+		$runningLimitPartialPreserved = [System.IO.File]::Exists($activePartial) -and
+			-not [System.IO.File]::Exists((Join-Path $runningDirectory 'stdout.bin'))
+	} finally {
+		Set-OfflineStage 'active_process_stop'
+		if (-not $sleeperProcess.HasExited) { Stop-Process -Id $sleeperProcess.Id -Force }
+		$sleeperProcess.Dispose()
+	}
+	if ($runningRecoveryCode -ne 1 -or $runningRecovered.process_status -ne 'running' -or
+		$runningRecovered.collection_status -ne 'interrupted' -or -not $stillRunning -or -not $partialPreserved -or
+		$recoveryTimer.ElapsedMilliseconds -gt 5000) {
+		throw 'offline_running_process_recovery_was_not_bounded'
+	}
+	if ($runningLimitCode -ne 2 -or $runningLimitRecovered.process_status -ne 'running' -or
+		$runningLimitRecovered.collection_status -ne 'output_limit' -or -not $runningLimitStillRunning -or
+		-not $runningLimitPartialPreserved) {
+		throw 'offline_active_output_limit_recovery_did_not_preserve_live_capture'
+	}
+
+	Set-OfflineStage 'complete'
 	[Console]::Out.WriteLine('offline evidence collection checks passed')
 } catch {
 	$failure = [string]$_.Exception.Message
@@ -165,7 +655,7 @@ func main() {
 		$value = Get-Variable -Name $name -Scope Script -ValueOnly -ErrorAction SilentlyContinue
 		if ($value) { $failure = $failure.Replace([string]$value, '<local>') }
 	}
-	if ($failure.Length -gt 180) { $failure = $failure.Substring(0, 180) }
+		if ($failure.Length -gt 180) { $failure = $failure.Substring(0, 180) }
 	$safeDetail = $failure -replace '[\r\n\t]+', ' '
 	$errorId = [string]$_.FullyQualifiedErrorId
 	if ($failure -notmatch '^(offline_[a-z0-9_]+|manifest_contains_local_path|evidence_directory_already_exists|source_sha_unavailable)$') {
@@ -175,6 +665,30 @@ func main() {
 	[Console]::Error.WriteLine('offline evidence collection checks failed at ' + $stage + ': ' + $failure + ' (' + $safeDetail + ')')
 	exit 1
 } finally {
+	$sourcePrefix = $source.TrimEnd('\') + '\'
+	foreach ($cachePath in @($testGoCache, $testGoPath)) {
+		$resolvedCachePath = [System.IO.Path]::GetFullPath($cachePath)
+		if (-not $resolvedCachePath.StartsWith($sourcePrefix, [StringComparison]::OrdinalIgnoreCase) -or
+			-not [System.IO.Path]::GetFileName($resolvedCachePath).StartsWith('.tmp-go-', [StringComparison]::Ordinal)) {
+			[Console]::Error.WriteLine('offline test cache cleanup was skipped because its temporary path was outside the expected root')
+			exit 1
+		}
+	}
+	$env:GOCACHE = [System.IO.Path]::GetFullPath($testGoCache)
+	$env:GOPATH = [System.IO.Path]::GetFullPath($testGoPath)
+	$env:GOPROXY = 'off'
+	& go clean -cache
+	if ($LASTEXITCODE -ne 0) {
+		[Console]::Error.WriteLine('offline Go build cache cleanup failed')
+		exit 1
+	}
+	foreach ($cachePath in @($testGoCache, $testGoPath)) {
+		$resolvedCachePath = [System.IO.Path]::GetFullPath($cachePath)
+		if ([System.IO.Directory]::Exists($resolvedCachePath)) { Remove-Item -LiteralPath $resolvedCachePath -Recurse -Force }
+	}
+	if ($null -eq $previousGoCache) { Remove-Item Env:GOCACHE -ErrorAction SilentlyContinue } else { $env:GOCACHE = $previousGoCache }
+	if ($null -eq $previousGoPath) { Remove-Item Env:GOPATH -ErrorAction SilentlyContinue } else { $env:GOPATH = $previousGoPath }
+	if ($null -eq $previousGoProxy) { Remove-Item Env:GOPROXY -ErrorAction SilentlyContinue } else { $env:GOPROXY = $previousGoProxy }
 	$resolvedTestRoot = [System.IO.Path]::GetFullPath($testRoot)
 	$tempPrefix = $tempRoot.TrimEnd('\') + '\'
 	if (-not $resolvedTestRoot.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) {
