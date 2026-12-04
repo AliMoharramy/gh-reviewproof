@@ -66,6 +66,8 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 	if !ok {
 		return result, ErrBuildInvariant
 	}
+	truncatedWithoutSelectedRow := comparisonMissingSelectedEvidence(comparison, review, evidence,
+		patchFailure, originalFile, headFile)
 	rangeCoverage, ok := mapCoverage(evidence.RangeCoverage())
 	if !ok {
 		return result, ErrBuildInvariant
@@ -115,14 +117,21 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		}
 	}
 	for _, reason := range evidence.Reasons() {
+		if truncatedWithoutSelectedRow && reason == domain.ReasonInvalidResponse {
+			continue
+		}
 		mapped, ok := mapDomainReason(reason)
 		if !ok {
 			return result, ErrBuildInvariant
 		}
 		reasons.add(mapped)
 	}
-	for _, reason := range patchFailureReasons(patchFailure) {
-		reasons.add(reason)
+	if truncatedWithoutSelectedRow {
+		reasons.add(ReasonComparisonTruncated)
+	} else {
+		for _, reason := range patchFailureReasons(patchFailure) {
+			reasons.add(reason)
+		}
 	}
 	if resourceLimited {
 		reasons.add(ReasonLimitExceeded)
@@ -214,6 +223,30 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		return builtRecord{}, ErrBuildInvariant
 	}
 	return result, nil
+}
+
+func comparisonMissingSelectedEvidence(comparison app.ComparisonSummary, review app.LogicalReviewRecord,
+	evidence domain.Evidence, patchFailure patch.VerificationFailure,
+	original, head app.FileEvidenceSummary) bool {
+	if comparison.FileListCoverage != domain.ComparisonFileListPotentiallyTruncated ||
+		comparison.Relationship.Kind != domain.CommitRelationAncestor || comparison.AcquisitionError != "" ||
+		!comparison.RequestedOriginal.Valid() || !comparison.RequestedHead.Valid() ||
+		comparison.SelectedFile.OriginalPath.Known() || comparison.SelectedFile.DestinationPath.Known() ||
+		comparison.SelectedFile.Status.Known() || patchFailure != patch.VerifyFailureMetadataUnavailable ||
+		evidence.Classification() != domain.EvidenceUnknown || !evidence.FileChanged().Known() || !evidence.FileChanged().Value ||
+		original.Observation.Identity != domain.EndpointIdentityRegularFile ||
+		head.Observation.Identity != domain.EndpointIdentityRegularFile ||
+		!original.Observation.Commit.Known() || original.Observation.Commit.Value != comparison.RequestedOriginal ||
+		!head.Observation.Commit.Known() || head.Observation.Commit.Value != comparison.RequestedHead ||
+		!original.Observation.Path.Known() || !head.Observation.Path.Known() ||
+		original.Observation.Path.Value != head.Observation.Path.Value || !review.Anchor.Path.Known() ||
+		original.Observation.Path.Value != review.Anchor.Path.Value ||
+		!original.Observation.Blob.Known() || !head.Observation.Blob.Known() ||
+		original.Observation.Blob.Value == head.Observation.Blob.Value {
+		return false
+	}
+	anchorReasons := evidence.Reasons()
+	return len(anchorReasons) == 1 && anchorReasons[0] == domain.ReasonInvalidResponse
 }
 
 func mapAnchor(anchor domain.ReconciledAnchor) (Anchor, *reasonSet, error) {
@@ -754,7 +787,10 @@ func blobFailureReasons(kind ports.BlobFailureKind) []Reason {
 		ports.BlobFailureUnsupportedTextEncoding, ports.BlobFailureLFSAmbiguity:
 		return []Reason{ReasonBinaryOrUnsupportedEncoding}
 	case ports.BlobFailurePathAbsent:
-		return []Reason{ReasonFileRemoved}
+		// A provider failure kind alone does not prove that an exact path is
+		// absent from a complete immutable tree. Correlate supplies
+		// ReasonFileRemoved only after it verifies that evidence.
+		return nil
 	case ports.BlobFailureInvalidInput, ports.BlobFailureInvalidContext, ports.BlobFailureCommitIdentityInvalid,
 		ports.BlobFailureTreeIdentityInvalid, ports.BlobFailureInvalidMetadata, ports.BlobFailureMissingContent,
 		ports.BlobFailureSizeMismatch, ports.BlobFailureBlobHashMismatch, ports.BlobFailureUnsafeDestination,

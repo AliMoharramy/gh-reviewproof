@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -312,6 +313,93 @@ func TestBuildMapsComparisonTruncationAtSelectedEvidenceScope(t *testing.T) {
 	}
 }
 
+func TestBuildMapsTruncatedComparisonWithMissingSelectedAnchorEvidence(t *testing.T) {
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA, err := domain.ParseSHA("0123456789abcdef0123456789abcdef01234567")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchorPath, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedPath, err := domain.NewRepoPath("docs/other.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name          string
+		old, head     []byte
+		wantChanged   Nullable[bool]
+		wantClass     Classification
+		wantStatus    ReportStatus
+		wantTruncated bool
+	}{
+		{name: "different endpoints without selected patch", old: []byte("before\nold\nafter\n"),
+			head: []byte("before\nnew\nafter\n"), wantChanged: Some(true), wantClass: ClassificationUnknown,
+			wantStatus: ReportPartial, wantTruncated: true},
+		{name: "identical endpoints independently verify unchanged", old: []byte("same\n"), head: []byte("same\n"),
+			wantChanged: Some(false), wantClass: ClassificationFileUnchanged, wantStatus: ReportComplete, wantTruncated: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			unrelatedBlob := testGitBlobSHA([]byte("unrelated head\n"))
+			missingDiffHunk := domain.MissingObservation[string]()
+			fixture := &buildTestStructuralFixture{
+				original: original, headSHA: headSHA, path: unrelatedPath,
+				old: []byte("unrelated old\n"), head: []byte("unrelated head\n"),
+				fileListCoverage:  ports.ComparisonFileListPotentiallyTruncated,
+				comparisonRowsSet: true,
+				comparisonRows: []ports.ComparisonFileObservation{{
+					Filename:         domain.KnownObservation(unrelatedPath),
+					PreviousFilename: domain.MissingObservation[domain.RepoPath](),
+					Status:           domain.KnownObservation(ports.ComparisonFileStatusModified),
+					Additions:        domain.KnownObservation[int64](1), Deletions: domain.KnownObservation[int64](1),
+					Changes: domain.KnownObservation[int64](2),
+					Patch:   domain.MissingObservation[string](), BlobSHA: domain.KnownObservation(unrelatedBlob),
+				}},
+				fileVersionsSet: true,
+				fileVersions: []buildTestFileVersionFixture{
+					newBuildTestRegularVersionFixture(original, anchorPath, test.old),
+					newBuildTestRegularVersionFixture(headSHA, anchorPath, test.head),
+				},
+			}
+			finalized := buildTestFinalizedResult(t, []buildTestRow{{
+				commentID: "42", resolved: domain.KnownObservation(false), line: 1,
+				anchorPath: &anchorPath, diffHunk: &missingDiffHunk, evidence: fixture,
+			}})
+			defer finalized.Release()
+			if !finalized.Reportable() || finalized.Outcome() == app.AttemptFatal {
+				t.Fatalf("valid independent endpoint fixtures produced outcome %v, diagnostics %#v",
+					finalized.Outcome(), finalized.Diagnostics())
+			}
+			got, err := Build(finalized, "0.1.0-test", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Records) != 1 || got.Records[0].Evidence.Classification != test.wantClass ||
+				got.Records[0].Evidence.FileChanged != test.wantChanged ||
+				got.Coverage.ReportStatus != test.wantStatus ||
+				containsWarning(got.Coverage.Warnings, WarningComparisonTruncated) != test.wantTruncated {
+				t.Fatalf("truncated missing-target mapping = coverage=%#v record=%#v", got.Coverage, got.Records)
+			}
+			if test.wantChanged.Known && test.wantChanged.Value &&
+				!containsReason(got.Records[0].Coverage.Reasons, ReasonComparisonTruncated) {
+				t.Fatalf("differing endpoints without selected patch lost its record limitation: %#v", got.Records[0].Coverage)
+			}
+			encoded, err := Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if decoded, err := Decode(encoded); err != nil || !reflect.DeepEqual(decoded, got) {
+				t.Fatalf("truncated missing-target strict round trip failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestBuildMapsCoordinatorClassificationTable(t *testing.T) {
 	path, err := domain.NewRepoPath("src/main.go")
 	if err != nil {
@@ -555,12 +643,26 @@ func TestBuildSeparatesGlobalAndRecordResourceDiagnostics(t *testing.T) {
 		ThreadID: domain.KnownObservation("THREAD_42"),
 	}
 	options := buildTestFinalOptions{
-		graphQLIssues:       []ports.CollectionIssue{resourceIssue},
-		admissionLimit:      1280,
-		rejectAdmissionSize: 105,
+		graphQLIssues:        []ports.CollectionIssue{resourceIssue},
+		admissionLimit:       1 << 20,
+		rejectAdmissionSizes: []int64{105, 5504},
 	}
-	finalized := buildTestFinalizedResultWithOptions(t,
-		[]buildTestRow{{commentID: "42", resolved: domain.KnownObservation(false), line: 7}}, options)
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resourceLimitedEvidence := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	execution := buildTestExecutionWithOptions(t,
+		[]buildTestRow{{commentID: "42", resolved: domain.KnownObservation(false), line: 2, evidence: resourceLimitedEvidence}}, options)
+	finalized := execution.finalized
 	defer finalized.Release()
 	got, err := Build(finalized, "0.1.0-test", false)
 	if err != nil {
@@ -573,7 +675,7 @@ func TestBuildSeparatesGlobalAndRecordResourceDiagnostics(t *testing.T) {
 	}
 
 	filteredResult := buildTestFinalizedResultWithOptions(t,
-		[]buildTestRow{{commentID: "42", resolved: domain.KnownObservation(true), line: 7}}, options)
+		[]buildTestRow{{commentID: "42", resolved: domain.KnownObservation(true), line: 2, evidence: resourceLimitedEvidence}}, options)
 	defer filteredResult.Release()
 	filtered, err := Build(filteredResult, "0.1.0-test", true)
 	if err != nil {
@@ -1118,6 +1220,10 @@ type buildTestRow struct {
 	commentID       string
 	resolved        domain.Observation[bool]
 	line            int64
+	anchorPath      *domain.RepoPath
+	diffHunk        *domain.Observation[string]
+	anchorOverride  *ports.ReviewCommentAnchor
+	threadAnchor    *buildTestThreadAnchorFixture
 	hasAuthorReply  bool
 	nestedCoverage  ports.EnumerationCoverage
 	evidence        *buildTestStructuralFixture
@@ -1127,6 +1233,15 @@ type buildTestRow struct {
 	omitGraphThread bool
 	omitGraphNode   bool
 	omitGraphDBID   bool
+}
+
+type buildTestThreadAnchorFixture struct {
+	path              domain.Observation[domain.RepoPath]
+	subjectType       domain.Observation[string]
+	diffSide          domain.Observation[string]
+	startDiffSide     domain.Observation[string]
+	originalLine      domain.Observation[int64]
+	originalStartLine domain.Observation[int64]
 }
 
 type buildTestSourcePresence uint8
@@ -1139,16 +1254,58 @@ const (
 )
 
 type buildTestStructuralFixture struct {
-	original         domain.SHA
-	path             domain.RepoPath
-	old              []byte
-	head             []byte
-	patch            string
-	additions        int64
-	deletions        int64
-	changes          int64
-	status           ports.ComparisonFileStatus
-	fileListCoverage ports.ComparisonFileListCoverage
+	original          domain.SHA
+	headSHA           domain.SHA
+	path              domain.RepoPath
+	old               []byte
+	head              []byte
+	patch             string
+	additions         int64
+	deletions         int64
+	changes           int64
+	status            ports.ComparisonFileStatus
+	fileListCoverage  ports.ComparisonFileListCoverage
+	comparisonRows    []ports.ComparisonFileObservation
+	comparisonRowsSet bool
+	comparison        *buildTestComparisonMetadata
+	comparisonFailure ports.ComparisonFailureKind
+	fileVersions      []buildTestFileVersionFixture
+	fileVersionsSet   bool
+}
+
+type buildTestComparisonMetadata struct {
+	returnedBase domain.Observation[domain.SHA]
+	mergeBase    domain.Observation[domain.SHA]
+	status       domain.Observation[ports.ComparisonProviderStatus]
+	ahead        domain.Observation[int64]
+	behind       domain.Observation[int64]
+	relationship ports.VerifiedRelationship
+	filePresence domain.Observation[ports.ComparisonFileListPresence]
+}
+
+type buildTestFileVersionFixture struct {
+	commit         domain.SHA
+	path           domain.RepoPath
+	content        []byte
+	identityState  ports.FileIdentityState
+	contentState   ports.FileContentState
+	failure        ports.BlobFailureKind
+	withoutVersion bool
+	limitations    []ports.BlobFailureKind
+	observations   buildTestFileVersionObservations
+}
+
+type buildTestFileVersionObservations struct {
+	returnedCommit  domain.Observation[domain.SHA]
+	rootTree        domain.Observation[domain.SHA]
+	terminal        domain.Observation[ports.FileTreeEntry]
+	expectedBlob    domain.Observation[domain.SHA]
+	returnedBlob    domain.Observation[domain.SHA]
+	verifiedBlob    domain.Observation[domain.SHA]
+	reportedSize    domain.Observation[int64]
+	decodedSize     domain.Observation[int64]
+	lineCount       domain.Observation[int64]
+	trailingNewline domain.Observation[bool]
 }
 
 func buildTestFinalizedResult(t testing.TB, rows []buildTestRow) *app.FinalizedResult {
@@ -1156,20 +1313,41 @@ func buildTestFinalizedResult(t testing.TB, rows []buildTestRow) *app.FinalizedR
 }
 
 type buildTestFinalOptions struct {
-	finalHead           domain.SHA
-	finalHeadError      bool
-	partialCollections  bool
-	restError           error
-	graphQLError        error
-	restIssues          []ports.CollectionIssue
-	graphQLIssues       []ports.CollectionIssue
-	missingAuthor       bool
-	captureOffset       time.Duration
-	admissionLimit      int64
-	rejectAdmissionSize int64
+	finalHead               domain.SHA
+	finalHeadError          bool
+	partialCollections      bool
+	restError               error
+	graphQLError            error
+	restIssues              []ports.CollectionIssue
+	graphQLIssues           []ports.CollectionIssue
+	missingAuthor           bool
+	captureOffset           time.Duration
+	admissionLimit          int64
+	rejectAdmissionSize     int64
+	rejectAdmissionSizes    []int64
+	allowNonreportable      bool
+	attemptHeads            []domain.SHA
+	finalHeads              []domain.SHA
+	finalHeadFailures       []ports.AcquisitionFailureKind
+	finalVisibilityFailures []ports.AcquisitionFailureKind
+	initialFailures         []ports.AcquisitionFailureKind
+	allowRestart            bool
+	attemptResolved         []domain.Observation[bool]
+	extraEvidence           []*buildTestStructuralFixture
 }
 
 func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, options buildTestFinalOptions) *app.FinalizedResult {
+	return buildTestExecutionWithOptions(t, rows, options).finalized
+}
+
+type buildTestExecution struct {
+	finalized   *app.FinalizedResult
+	budget      *buildTestInvocation
+	admission   *buildTestAdmission
+	finalSource *buildTestFinalSource
+}
+
+func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options buildTestFinalOptions) *buildTestExecution {
 	t.Helper()
 	base := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC).Add(options.captureOffset)
 	target, err := domain.NewTarget("owner", "repo", 17)
@@ -1179,6 +1357,18 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 	head, err := domain.ParseSHA("0123456789abcdef0123456789abcdef01234567")
 	if err != nil {
 		t.Fatal(err)
+	}
+	attemptHeads := append([]domain.SHA(nil), options.attemptHeads...)
+	if len(attemptHeads) == 0 {
+		attemptHeads = []domain.SHA{head}
+	}
+	if len(attemptHeads) > 2 {
+		t.Fatal("test fixture cannot exceed the coordinator's two-attempt contract")
+	}
+	for _, attemptHead := range attemptHeads {
+		if !attemptHead.Valid() {
+			t.Fatal("test fixture contains an invalid attempt head")
+		}
 	}
 	publicRepository, err := ports.NewPublicRepositoryIdentity(target)
 	if err != nil {
@@ -1192,14 +1382,19 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 	if options.missingAuthor {
 		prAuthor = ports.UnknownAuthorLogin()
 	}
-	initialPR, err := ports.NewPRObservation(target, ports.PRStateOpen, prAuthor, head, base)
-	if err != nil {
-		t.Fatal(err)
+	identities := make([]ports.PRIdentity, len(attemptHeads))
+	for index, attemptHead := range attemptHeads {
+		initialPR, err := ports.NewPRObservation(target, ports.PRStateOpen, prAuthor, attemptHead,
+			base.Add(time.Duration(index)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		identities[index], err = ports.NewPRIdentity(publicRepository, initialPR)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	identity, err := ports.NewPRIdentity(publicRepository, initialPR)
-	if err != nil {
-		t.Fatal(err)
-	}
+	identity := identities[0]
 	reviewer, err := ports.NewAuthorLogin("private-author-canary")
 	if err != nil {
 		t.Fatal(err)
@@ -1215,6 +1410,10 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 	completeNested, incompleteNested := int64(0), int64(0)
 	graphRootCount := int64(0)
 	for index, row := range rows {
+		anchorPath := path
+		if row.anchorPath != nil {
+			anchorPath = *row.anchorPath
+		}
 		rootNodeID := "COMMENT_NODE_" + row.commentID
 		threadID := "THREAD_" + row.commentID
 		line := row.line
@@ -1227,6 +1426,10 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 		if row.evidence != nil {
 			originalCommit = domain.KnownObservation(row.evidence.original)
 			diffHunk = row.evidence.patch
+		}
+		diffHunkObservation := domain.KnownObservation(diffHunk)
+		if row.diffHunk != nil {
+			diffHunkObservation = *row.diffHunk
 		}
 		restID := domain.KnownObservation(row.commentID)
 		if row.omitRESTID {
@@ -1245,25 +1448,36 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 			Anchor: ports.ReviewCommentAnchor{Fields: domain.AnchorObservation{
 				OriginalCommit:    originalCommit,
 				CommentCommit:     domain.KnownObservation(head),
-				Path:              domain.KnownObservation(path),
+				Path:              domain.KnownObservation(anchorPath),
 				Side:              domain.KnownObservation(domain.SideRight),
 				StartSide:         domain.KnownObservation(domain.SideRight),
 				Subject:           domain.KnownObservation(domain.SubjectLine),
 				OriginalLine:      domain.KnownObservation(line),
 				OriginalStartLine: domain.KnownObservation(line),
 				Range:             domain.KnownObservation(anchorRange),
-			}, DiffHunk: domain.KnownObservation(diffHunk)},
+			}, DiffHunk: diffHunkObservation},
+		}
+		if row.anchorOverride != nil {
+			restRow.Anchor = *row.anchorOverride
 		}
 		threadRow := ports.ReviewThreadObservation{
 			NodeID:            domain.KnownObservation(threadID),
 			Resolved:          row.resolved,
 			Outdated:          domain.KnownObservation(false),
-			Path:              domain.KnownObservation(path),
+			Path:              domain.KnownObservation(anchorPath),
 			SubjectType:       domain.KnownObservation("LINE"),
 			DiffSide:          domain.KnownObservation("RIGHT"),
 			StartDiffSide:     domain.KnownObservation("RIGHT"),
 			OriginalLine:      domain.KnownObservation(line),
 			OriginalStartLine: domain.KnownObservation(line),
+		}
+		if row.threadAnchor != nil {
+			threadRow.Path = row.threadAnchor.path
+			threadRow.SubjectType = row.threadAnchor.subjectType
+			threadRow.DiffSide = row.threadAnchor.diffSide
+			threadRow.StartDiffSide = row.threadAnchor.startDiffSide
+			threadRow.OriginalLine = row.threadAnchor.originalLine
+			threadRow.OriginalStartLine = row.threadAnchor.originalStartLine
 		}
 		graphRoot := ports.ReviewThreadCommentObservation{
 			ThreadID:      domain.KnownObservation(threadID),
@@ -1356,36 +1570,70 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 	threads.counts.CompleteNestedConnections = completeNested
 	threads.counts.IncompleteNestedConnections = incompleteNested
 	budget := &buildTestInvocation{
-		deadline: time.Now().Add(5 * time.Minute),
-		comments: ports.NewReviewCommentAdmission(),
-		threads:  ports.NewReviewThreadAdmission(),
+		deadline: time.Date(2099, 12, 31, 23, 59, 59, 0, time.UTC), allowRestart: options.allowRestart,
+		attemptResolved: append([]domain.Observation[bool](nil), options.attemptResolved...),
+		comments:        ports.NewReviewCommentAdmission(), threads: ports.NewReviewThreadAdmission(),
 	}
-	var evidenceFixture *buildTestStructuralFixture
+	admission := &buildTestAdmission{
+		ledger:      &buildTestAdmissionLedger{limit: options.admissionLimit},
+		rejectSize:  options.rejectAdmissionSize,
+		rejectSizes: append([]int64(nil), options.rejectAdmissionSizes...),
+	}
+	var evidenceFixtures []*buildTestStructuralFixture
+	seenEvidence := make(map[*buildTestStructuralFixture]bool)
+	fixtures := append([]*buildTestStructuralFixture(nil), options.extraEvidence...)
 	for _, row := range rows {
 		if row.evidence != nil {
-			evidenceFixture = row.evidence
-			break
+			fixtures = append(fixtures, row.evidence)
+		}
+	}
+	for _, fixture := range fixtures {
+		if fixture != nil && !seenEvidence[fixture] {
+			fixtureCopy := *fixture
+			if !fixtureCopy.headSHA.Valid() {
+				fixtureCopy.headSHA = identity.HeadSHA()
+			}
+			seenEvidence[fixture] = true
+			evidenceFixtures = append(evidenceFixtures, &fixtureCopy)
 		}
 	}
 	clock := &buildTestClock{now: base}
-	finalAuthor := prAuthor
-	finalHead := head
-	if options.finalHead.Valid() {
-		finalHead = options.finalHead
+	finalHeads := append([]domain.SHA(nil), options.finalHeads...)
+	if len(finalHeads) == 0 {
+		firstFinalHead := head
+		if options.finalHead.Valid() {
+			firstFinalHead = options.finalHead
+		}
+		finalHeads = []domain.SHA{firstFinalHead}
+		if len(attemptHeads) > 1 {
+			finalHeads = append(finalHeads, attemptHeads[1:]...)
+		}
 	}
-	finalPR, err := ports.NewPRObservation(target, ports.PRStateOpen, finalAuthor, finalHead, base.Add(30*time.Second))
-	if err != nil {
-		t.Fatal(err)
+	if len(finalHeads) > 2 {
+		t.Fatal("test fixture cannot exceed two final-head reads")
 	}
-	finalSource := buildTestFinalSource{repository: publicRepository, observation: finalPR, budget: budget, headError: options.finalHeadError}
+	finalPRs := make([]ports.PRObservation, len(finalHeads))
+	for index, finalHead := range finalHeads {
+		if !finalHead.Valid() {
+			t.Fatal("test fixture contains an invalid final head")
+		}
+		finalPRs[index], err = ports.NewPRObservation(target, ports.PRStateOpen, prAuthor, finalHead,
+			base.Add(30*time.Second+time.Duration(index)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	finalSource := &buildTestFinalSource{t: t, target: target, repository: publicRepository, observations: finalPRs, budget: budget,
+		headFailures: options.finalHeadFailures, visibilityFailures: options.finalVisibilityFailures,
+		legacyHeadError: options.finalHeadError}
 	dependencies := app.ConsistencyDependencies{
 		Inspect: app.InspectDependencies{
-			PRSource:       buildTestPRSource{identity: identity, budget: budget},
-			ReviewComments: buildTestCommentsSource{view: comments, budget: budget, failure: options.restError},
-			ReviewThreads:  buildTestThreadsSource{view: threads, budget: budget, failure: options.graphQLError},
-			Comparisons:    buildTestComparisonSource{budget: budget, identity: identity, fixture: evidenceFixture},
-			Blobs:          buildTestBlobSource{budget: budget, identity: identity, fixture: evidenceFixture},
-			Admission:      buildTestAdmission{limit: options.admissionLimit, rejectSize: options.rejectAdmissionSize},
+			PRSource:       buildTestPRSource{t: t, identities: identities, failures: options.initialFailures, budget: budget},
+			ReviewComments: buildTestCommentsSource{t: t, target: target, view: comments, budget: budget, failure: options.restError},
+			ReviewThreads:  buildTestThreadsSource{t: t, target: target, view: threads, budget: budget, failure: options.graphQLError},
+			Comparisons:    buildTestComparisonSource{t: t, budget: budget, repository: publicRepository, fixtures: evidenceFixtures},
+			Blobs:          buildTestBlobSource{t: t, budget: budget, repository: publicRepository, fixtures: evidenceFixtures},
+			Admission:      admission,
 			Invocation:     budget, Clock: clock,
 		},
 		FinalSource: finalSource,
@@ -1395,44 +1643,88 @@ func buildTestFinalizedResultWithOptions(t testing.TB, rows []buildTestRow, opti
 		t.Fatal(err)
 	}
 	result := coordinator.Inspect(context.Background(), target)
-	if !result.Reportable() {
+	if !result.Reportable() && !options.allowNonreportable {
 		t.Fatalf("synthetic coordinator result is not reportable: outcome=%v finalization=%v diagnostics=%#v",
 			result.Outcome(), result.Finalization(), result.Diagnostics())
 	}
-	return result
+	return &buildTestExecution{finalized: result, budget: budget, admission: admission, finalSource: finalSource}
 }
 
 type buildTestPRSource struct {
-	identity ports.PRIdentity
-	budget   *buildTestInvocation
+	t          testing.TB
+	identities []ports.PRIdentity
+	failures   []ports.AcquisitionFailureKind
+	budget     *buildTestInvocation
 }
 
-func (source buildTestPRSource) GetPR(context.Context, domain.Target) (ports.PRIdentity, error) {
+func (source buildTestPRSource) GetPR(_ context.Context, target domain.Target) (ports.PRIdentity, error) {
 	source.budget.request()
 	source.budget.request()
-	return source.identity, nil
+	index := source.budget.AttemptIndex()
+	if index >= len(source.identities) {
+		source.t.Errorf("PR identity requested for an unconfigured attempt")
+		return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+	}
+	if index < len(source.failures) && source.failures[index] != "" {
+		return ports.PRIdentity{}, ports.NewAcquisitionError(source.failures[index])
+	}
+	identity := source.identities[index]
+	if !target.Valid() || !identity.Target().SameRepository(target) || identity.Target().PRNumber() != target.PRNumber() {
+		source.t.Errorf("PR fixture received unexpected target identity")
+		return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+	}
+	return identity, nil
 }
 
 type buildTestFinalSource struct {
-	repository  ports.PublicRepositoryIdentity
-	observation ports.PRObservation
-	budget      *buildTestInvocation
-	headError   bool
+	t                  testing.TB
+	target             domain.Target
+	repository         ports.PublicRepositoryIdentity
+	observations       []ports.PRObservation
+	budget             *buildTestInvocation
+	headFailures       []ports.AcquisitionFailureKind
+	visibilityFailures []ports.AcquisitionFailureKind
+	legacyHeadError    bool
+	headCalls          atomic.Int32
+	visibilityCalls    atomic.Int32
 }
 
-func (source buildTestFinalSource) GetFinalPR(context.Context, domain.Target) (ports.PRObservation, error) {
+func (source *buildTestFinalSource) GetFinalPR(_ context.Context, target domain.Target) (ports.PRObservation, error) {
 	source.budget.request()
-	if source.headError {
+	if !target.Valid() || !source.target.Valid() || !target.SameRepository(source.target) ||
+		target.PRNumber() != source.target.PRNumber() {
+		source.t.Errorf("final PR fixture received unexpected target identity")
+		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+	}
+	index := int(source.headCalls.Add(1) - 1)
+	if index < len(source.headFailures) && source.headFailures[index] != "" {
+		return ports.PRObservation{}, ports.NewAcquisitionError(source.headFailures[index])
+	}
+	if source.legacyHeadError && index == 0 {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureTransientTransport)
 	}
-	return source.observation, nil
+	if index >= len(source.observations) {
+		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidResponse)
+	}
+	return source.observations[index], nil
 }
-func (source buildTestFinalSource) GetFinalRepository(context.Context, domain.Target) (ports.PublicRepositoryIdentity, error) {
+func (source *buildTestFinalSource) GetFinalRepository(_ context.Context, target domain.Target) (ports.PublicRepositoryIdentity, error) {
 	source.budget.request()
+	if !target.Valid() || !source.target.Valid() || !target.SameRepository(source.target) ||
+		target.PRNumber() != source.target.PRNumber() {
+		source.t.Errorf("final repository fixture received unexpected target identity")
+		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(ports.FailurePullRequestIdentity)
+	}
+	index := int(source.visibilityCalls.Add(1) - 1)
+	if index < len(source.visibilityFailures) && source.visibilityFailures[index] != "" {
+		return ports.PublicRepositoryIdentity{}, ports.NewAcquisitionError(source.visibilityFailures[index])
+	}
 	return source.repository, nil
 }
 
 type buildTestCommentsSource struct {
+	t       testing.TB
+	target  domain.Target
 	view    *buildTestCommentsView
 	budget  *buildTestInvocation
 	failure error
@@ -1441,21 +1733,28 @@ type buildTestCommentsSource struct {
 func (source buildTestCommentsSource) ListReviewComments(ctx context.Context, identity ports.PRIdentity) (ports.ReviewCommentsView, error) {
 	return source.ListReviewCommentsWithAdmission(ctx, identity, source.budget.ReviewCommentAdmission())
 }
-func (source buildTestCommentsSource) ListReviewCommentsWithAdmission(_ context.Context, _ ports.PRIdentity,
+func (source buildTestCommentsSource) ListReviewCommentsWithAdmission(_ context.Context, identity ports.PRIdentity,
 	admission ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
 	source.budget.request()
+	if !buildTestIdentityMatchesTarget(identity, source.target) {
+		source.t.Errorf("REST comments fixture received unexpected PR identity")
+		return nil, ports.NewReviewCollectionError(ports.CollectionFailureInvalidIdentity, "", true)
+	}
 	if source.failure != nil {
 		return nil, source.failure
 	}
 	for range source.view.items {
 		if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
-			return source.view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+			return source.view.cloneForAttempt(identity, source.budget),
+				ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
 	}
-	return source.view, nil
+	return source.view.cloneForAttempt(identity, source.budget), nil
 }
 
 type buildTestThreadsSource struct {
+	t       testing.TB
+	target  domain.Target
 	view    *buildTestThreadsView
 	budget  *buildTestInvocation
 	failure error
@@ -1468,39 +1767,63 @@ func (source buildTestThreadsSource) ListReviewThreadsWithAdmission(ctx context.
 	comments ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
 	return source.ListReviewThreadsWithAdmissions(ctx, identity, source.budget.ReviewThreadAdmission(), comments)
 }
-func (source buildTestThreadsSource) ListReviewThreadsWithAdmissions(_ context.Context, _ ports.PRIdentity,
+func (source buildTestThreadsSource) ListReviewThreadsWithAdmissions(_ context.Context, identity ports.PRIdentity,
 	threads ports.ReviewThreadAdmission, comments ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
 	source.budget.request()
+	if !buildTestIdentityMatchesTarget(identity, source.target) {
+		source.t.Errorf("GraphQL threads fixture received unexpected PR identity")
+		return nil, ports.NewReviewCollectionError(ports.CollectionFailureInvalidIdentity, "", true)
+	}
 	if source.failure != nil {
 		return nil, source.failure
 	}
 	for range source.view.threadRows {
 		if threads.Admit() != ports.ReviewThreadAdmissionAdmitted {
-			return source.view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+			return source.view.cloneForAttempt(identity, source.budget),
+				ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
 	}
 	for range source.view.comments {
 		if comments.Admit() != ports.ReviewCommentAdmissionAdmitted {
-			return source.view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+			return source.view.cloneForAttempt(identity, source.budget), ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
 	}
-	return source.view, nil
+	return source.view.cloneForAttempt(identity, source.budget), nil
 }
 
 type buildTestComparisonSource struct {
-	budget   *buildTestInvocation
-	identity ports.PRIdentity
-	fixture  *buildTestStructuralFixture
+	t          testing.TB
+	budget     *buildTestInvocation
+	repository ports.PublicRepositoryIdentity
+	fixtures   []*buildTestStructuralFixture
 }
 
 func (source buildTestComparisonSource) Compare(_ context.Context, repository ports.PublicRepositoryIdentity,
 	original, head domain.SHA) (ports.ComparisonView, error) {
 	source.budget.request()
-	if source.fixture == nil || original != source.fixture.original || head != source.identity.HeadSHA() {
-		return nil, nil
+	if !sameBuildTestRepository(source.repository, repository) {
+		source.t.Errorf("comparison fixture received unexpected repository identity")
+		return nil, ports.NewComparisonError(ports.ComparisonFailureInvalidIdentity)
 	}
-	return &buildTestComparisonView{repository: repository, original: original, head: head,
-		fixture: source.fixture, retained: true}, nil
+	for _, fixture := range source.fixtures {
+		if fixture.original != original || fixture.headSHA != head {
+			continue
+		}
+		if fixture.comparisonFailure != "" {
+			return nil, ports.NewComparisonError(fixture.comparisonFailure)
+		}
+		metadata := fixture.comparisonMetadata()
+		view := &buildTestComparisonView{
+			repository: repository, original: original, head: head,
+			metadata: metadata, coverage: fixture.comparisonCoverage(), rows: fixture.comparisonRowsForTest(),
+			onRelease: &source.budget.comparisonReleases,
+		}
+		view.retained.Store(true)
+		source.budget.comparisonViews.Add(1)
+		return view, nil
+	}
+	source.t.Errorf("no comparison fixture for requested immutable pair")
+	return nil, ports.NewComparisonError(ports.ComparisonFailureInvalidResponse)
 }
 
 type buildTestComparisonView struct {
@@ -1508,120 +1831,112 @@ type buildTestComparisonView struct {
 	repository ports.PublicRepositoryIdentity
 	original   domain.SHA
 	head       domain.SHA
-	fixture    *buildTestStructuralFixture
-	retained   bool
+	metadata   buildTestComparisonMetadata
+	coverage   ports.ComparisonFileListCoverage
+	rows       []ports.ComparisonFileObservation
+	retained   atomic.Bool
+	onRelease  *atomic.Int64
 }
 
-func (view *buildTestComparisonView) Retained() bool { return view.retained }
+func (view *buildTestComparisonView) Retained() bool { return view.retained.Load() }
 func (view *buildTestComparisonView) Repository() ports.PublicRepositoryIdentity {
 	return view.repository
 }
 func (view *buildTestComparisonView) RequestedOriginal() domain.SHA { return view.original }
 func (view *buildTestComparisonView) RequestedHead() domain.SHA     { return view.head }
 func (view *buildTestComparisonView) ReturnedBase() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(view.original)
+	return view.metadata.returnedBase
 }
 func (view *buildTestComparisonView) MergeBase() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(view.original)
+	return view.metadata.mergeBase
 }
 func (view *buildTestComparisonView) ProviderStatus() domain.Observation[ports.ComparisonProviderStatus] {
-	if view.original == view.head {
-		return domain.KnownObservation(ports.ComparisonStatusIdentical)
-	}
-	return domain.KnownObservation(ports.ComparisonStatusAhead)
+	return view.metadata.status
 }
-func (view *buildTestComparisonView) AheadBy() domain.Observation[int64] {
-	if view.original == view.head {
-		return domain.KnownObservation[int64](0)
-	}
-	return domain.KnownObservation[int64](1)
-}
+func (view *buildTestComparisonView) AheadBy() domain.Observation[int64] { return view.metadata.ahead }
 func (view *buildTestComparisonView) BehindBy() domain.Observation[int64] {
-	return domain.KnownObservation[int64](0)
+	return view.metadata.behind
 }
 func (view *buildTestComparisonView) Relationship() ports.VerifiedRelationship {
-	if view.original == view.head {
-		return ports.VerifiedRelationshipIdentical
-	}
-	return ports.VerifiedRelationshipAncestor
+	return view.metadata.relationship
 }
 func (view *buildTestComparisonView) FileListObservation() domain.Observation[ports.ComparisonFileListPresence] {
-	return domain.KnownObservation(ports.ComparisonFilesPresent)
+	return view.metadata.filePresence
 }
 func (view *buildTestComparisonView) FileListCoverage() ports.ComparisonFileListCoverage {
-	if view.fixture.fileListCoverage == ports.ComparisonFileListCoverageUnknown {
-		return ports.ComparisonFileListNotTruncatedObserved
-	}
-	return view.fixture.fileListCoverage
+	return view.coverage
 }
 func (view *buildTestComparisonView) Counts() ports.ComparisonFileCounts {
-	return ports.ComparisonFileCounts{Examined: 1, Retained: 1}
+	count := int64(len(view.rows))
+	return ports.ComparisonFileCounts{Examined: count, Retained: count}
 }
 func (view *buildTestComparisonView) Issues() []ports.ComparisonIssue { return nil }
-func (view *buildTestComparisonView) FileCount() int                  { return 1 }
+func (view *buildTestComparisonView) FileCount() int                  { return len(view.rows) }
 func (view *buildTestComparisonView) FileAt(index int) (ports.ComparisonFileObservation, bool) {
-	if !view.retained || index != 0 {
+	if !view.Retained() || index < 0 || index >= len(view.rows) {
 		return ports.ComparisonFileObservation{}, false
 	}
-	headBlob := testGitBlobSHA(view.fixture.head)
-	status := view.fixture.status
-	if status == ports.ComparisonFileStatusUnknown {
-		status = ports.ComparisonFileStatusModified
-	}
-	return ports.ComparisonFileObservation{
-		Filename:         domain.KnownObservation(view.fixture.path),
-		PreviousFilename: domain.MissingObservation[domain.RepoPath](),
-		Status:           domain.KnownObservation(status),
-		Additions:        domain.KnownObservation(view.fixture.additions),
-		Deletions:        domain.KnownObservation(view.fixture.deletions),
-		Changes:          domain.KnownObservation(view.fixture.changes),
-		Patch:            domain.KnownObservation(view.fixture.patch),
-		BlobSHA:          domain.KnownObservation(headBlob),
-	}, true
+	return view.rows[index], true
 }
-func (view *buildTestComparisonView) Release() { view.retained = false }
+func (view *buildTestComparisonView) Release() {
+	if view != nil && view.retained.Swap(false) && view.onRelease != nil {
+		view.onRelease.Add(1)
+	}
+}
 
 type buildTestBlobSource struct {
-	budget   *buildTestInvocation
-	identity ports.PRIdentity
-	fixture  *buildTestStructuralFixture
+	t          testing.TB
+	budget     *buildTestInvocation
+	repository ports.PublicRepositoryIdentity
+	fixtures   []*buildTestStructuralFixture
 }
 
 func (source buildTestBlobSource) ReadFile(_ context.Context, repository ports.PublicRepositoryIdentity,
 	commit domain.SHA, path domain.RepoPath) (ports.FileVersion, error) {
 	source.budget.request()
-	if source.fixture == nil || path != source.fixture.path {
-		return nil, nil
+	if !sameBuildTestRepository(source.repository, repository) {
+		source.t.Errorf("blob fixture received unexpected repository identity")
+		return nil, ports.NewBlobError(ports.BlobFailureInvalidInput)
 	}
-	var content []byte
-	switch commit {
-	case source.fixture.original:
-		content = source.fixture.old
-	case source.identity.HeadSHA():
-		content = source.fixture.head
-	default:
-		return nil, nil
+	for _, fixture := range source.fixtures {
+		for _, versionFixture := range fixture.fileVersionsForTest() {
+			if versionFixture.commit != commit || versionFixture.path != path {
+				continue
+			}
+			if versionFixture.withoutVersion {
+				failure := versionFixture.failure
+				if failure == "" {
+					failure = ports.BlobFailureSource
+				}
+				return nil, ports.NewBlobError(failure)
+			}
+			version := newBuildTestFileVersion(repository, versionFixture, &source.budget.fileVersionReleases)
+			source.budget.fileVersions.Add(1)
+			if versionFixture.failure != "" {
+				return version, ports.NewBlobError(versionFixture.failure)
+			}
+			return version, nil
+		}
 	}
-	return newBuildTestFileVersion(repository, commit, path, content), nil
+	source.t.Errorf("no immutable file-version fixture for requested commit and path")
+	return nil, ports.NewBlobError(ports.BlobFailureInvalidMetadata)
 }
 
 type buildTestFileVersion struct {
 	ports.FileVersion
 	repository ports.PublicRepositoryIdentity
-	commit     domain.SHA
-	path       domain.RepoPath
-	content    []byte
-	blob       domain.SHA
-	tree       domain.SHA
-	retained   bool
+	fixture    buildTestFileVersionFixture
+	retained   atomic.Bool
+	onRelease  *atomic.Int64
 }
 
-func newBuildTestFileVersion(repository ports.PublicRepositoryIdentity, commit domain.SHA,
-	path domain.RepoPath, content []byte) *buildTestFileVersion {
-	tree, _ := domain.ParseSHA("cccccccccccccccccccccccccccccccccccccccc")
-	copyContent := append([]byte(nil), content...)
-	return &buildTestFileVersion{repository: repository, commit: commit, path: path,
-		content: copyContent, blob: testGitBlobSHA(copyContent), tree: tree, retained: true}
+func newBuildTestFileVersion(repository ports.PublicRepositoryIdentity,
+	fixture buildTestFileVersionFixture, onRelease *atomic.Int64) *buildTestFileVersion {
+	fixture.content = append([]byte(nil), fixture.content...)
+	fixture.limitations = append([]ports.BlobFailureKind(nil), fixture.limitations...)
+	version := &buildTestFileVersion{repository: repository, fixture: fixture, onRelease: onRelease}
+	version.retained.Store(true)
+	return version
 }
 
 func testGitBlobSHA(content []byte) domain.SHA {
@@ -1632,77 +1947,170 @@ func testGitBlobSHA(content []byte) domain.SHA {
 	return value
 }
 
-func (version *buildTestFileVersion) Retained() bool { return version.retained }
+func (version *buildTestFileVersion) Retained() bool { return version.retained.Load() }
 func (version *buildTestFileVersion) Repository() ports.PublicRepositoryIdentity {
 	return version.repository
 }
-func (version *buildTestFileVersion) RequestedCommit() domain.SHA    { return version.commit }
-func (version *buildTestFileVersion) RequestedPath() domain.RepoPath { return version.path }
+func (version *buildTestFileVersion) RequestedCommit() domain.SHA    { return version.fixture.commit }
+func (version *buildTestFileVersion) RequestedPath() domain.RepoPath { return version.fixture.path }
 func (version *buildTestFileVersion) IdentityState() ports.FileIdentityState {
-	return ports.FileIdentityRegularFile
+	return version.fixture.identityState
 }
 func (version *buildTestFileVersion) ReturnedCommitSHA() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(version.commit)
+	return version.fixture.observations.returnedCommit
 }
 func (version *buildTestFileVersion) RootTreeSHA() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(version.tree)
+	return version.fixture.observations.rootTree
 }
 func (version *buildTestFileVersion) TraversalCount() int { return 0 }
 func (version *buildTestFileVersion) TraversalAt(int) (ports.FileTreeTraversalObservation, bool) {
 	return ports.FileTreeTraversalObservation{}, false
 }
 func (version *buildTestFileVersion) TerminalEntry() domain.Observation[ports.FileTreeEntry] {
-	path := version.path.String()
-	if slash := strings.LastIndexByte(path, '/'); slash >= 0 {
-		path = path[slash+1:]
-	}
-	return domain.KnownObservation(ports.FileTreeEntry{PathSegment: path, Mode: ports.GitFileModeRegular,
-		Type: ports.GitObjectTypeBlob, ObjectSHA: version.blob})
+	return version.fixture.observations.terminal
 }
 func (version *buildTestFileVersion) ExpectedBlobSHA() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(version.blob)
+	return version.fixture.observations.expectedBlob
 }
 func (version *buildTestFileVersion) ReturnedBlobSHA() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(version.blob)
+	return version.fixture.observations.returnedBlob
 }
 func (version *buildTestFileVersion) VerifiedBlobSHA() domain.Observation[domain.SHA] {
-	return domain.KnownObservation(version.blob)
+	return version.fixture.observations.verifiedBlob
 }
 func (version *buildTestFileVersion) ReportedSize() domain.Observation[int64] {
-	return domain.KnownObservation(int64(len(version.content)))
+	return version.fixture.observations.reportedSize
 }
 func (version *buildTestFileVersion) DecodedSize() domain.Observation[int64] {
-	return domain.KnownObservation(int64(len(version.content)))
+	return version.fixture.observations.decodedSize
 }
 func (version *buildTestFileVersion) ContentState() ports.FileContentState {
-	return ports.FileContentVerifiedSupportedText
+	return version.fixture.contentState
 }
 func (version *buildTestFileVersion) LineCount() domain.Observation[int64] {
-	count := int64(strings.Count(string(version.content), "\n"))
-	if len(version.content) > 0 && version.content[len(version.content)-1] != '\n' {
-		count++
-	}
-	return domain.KnownObservation(count)
+	return version.fixture.observations.lineCount
 }
 func (version *buildTestFileVersion) TrailingNewline() domain.Observation[bool] {
-	return domain.KnownObservation(len(version.content) > 0 && version.content[len(version.content)-1] == '\n')
+	return version.fixture.observations.trailingNewline
 }
-func (version *buildTestFileVersion) Limitations() []ports.BlobFailureKind { return nil }
+func (version *buildTestFileVersion) Limitations() []ports.BlobFailureKind {
+	return append([]ports.BlobFailureKind(nil), version.fixture.limitations...)
+}
 func (version *buildTestFileVersion) Provenance() ports.BlobProvenance {
 	return ports.BlobProvenance{Provider: ports.BlobProviderGitHub, CommitSource: ports.BlobEndpointGitCommit,
 		TreeSource: ports.BlobEndpointGitTree, ContentSource: ports.BlobEndpointGitBlob}
 }
 func (version *buildTestFileVersion) ContentCopy() ([]byte, bool) {
-	if !version.retained {
+	if !version.Retained() {
 		return nil, false
 	}
-	return append([]byte(nil), version.content...), true
+	return append([]byte(nil), version.fixture.content...), true
 }
-func (version *buildTestFileVersion) Release() { version.retained = false }
+func (version *buildTestFileVersion) Release() {
+	if version != nil && version.retained.Swap(false) && version.onRelease != nil {
+		version.onRelease.Add(1)
+	}
+}
+
+func buildTestIdentityMatchesTarget(identity ports.PRIdentity, target domain.Target) bool {
+	return identity.Valid() && identity.Visibility() == ports.VisibilityPublic && target.Valid() &&
+		identity.Target().SameRepository(target) && identity.Target().PRNumber() == target.PRNumber()
+}
+
+func sameBuildTestRepository(left, right ports.PublicRepositoryIdentity) bool {
+	return left.Valid() && right.Valid() && left.Visibility() == right.Visibility() &&
+		left.Target().SameRepository(right.Target()) && left.Target().PRNumber() == right.Target().PRNumber()
+}
+
+func (fixture *buildTestStructuralFixture) comparisonRowsForTest() []ports.ComparisonFileObservation {
+	if fixture.comparisonRowsSet {
+		return append([]ports.ComparisonFileObservation(nil), fixture.comparisonRows...)
+	}
+	status := fixture.status
+	if status == ports.ComparisonFileStatusUnknown {
+		status = ports.ComparisonFileStatusModified
+	}
+	headBlob := testGitBlobSHA(fixture.head)
+	return []ports.ComparisonFileObservation{{
+		Filename:         domain.KnownObservation(fixture.path),
+		PreviousFilename: domain.MissingObservation[domain.RepoPath](),
+		Status:           domain.KnownObservation(status),
+		Additions:        domain.KnownObservation(fixture.additions),
+		Deletions:        domain.KnownObservation(fixture.deletions),
+		Changes:          domain.KnownObservation(fixture.changes),
+		Patch:            domain.KnownObservation(fixture.patch),
+		BlobSHA:          domain.KnownObservation(headBlob),
+	}}
+}
+
+func (fixture *buildTestStructuralFixture) comparisonMetadata() buildTestComparisonMetadata {
+	if fixture.comparison != nil {
+		return *fixture.comparison
+	}
+	if fixture.original == fixture.headSHA {
+		return buildTestComparisonMetadata{
+			returnedBase: domain.KnownObservation(fixture.original), mergeBase: domain.KnownObservation(fixture.original),
+			status: domain.KnownObservation(ports.ComparisonStatusIdentical), ahead: domain.KnownObservation[int64](0),
+			behind: domain.KnownObservation[int64](0), relationship: ports.VerifiedRelationshipIdentical,
+			filePresence: domain.KnownObservation(ports.ComparisonFilesPresent),
+		}
+	}
+	return buildTestComparisonMetadata{
+		returnedBase: domain.KnownObservation(fixture.original), mergeBase: domain.KnownObservation(fixture.original),
+		status: domain.KnownObservation(ports.ComparisonStatusAhead), ahead: domain.KnownObservation[int64](1),
+		behind: domain.KnownObservation[int64](0), relationship: ports.VerifiedRelationshipAncestor,
+		filePresence: domain.KnownObservation(ports.ComparisonFilesPresent),
+	}
+}
+
+func (fixture *buildTestStructuralFixture) comparisonCoverage() ports.ComparisonFileListCoverage {
+	if fixture.fileListCoverage == ports.ComparisonFileListCoverageUnknown {
+		return ports.ComparisonFileListNotTruncatedObserved
+	}
+	return fixture.fileListCoverage
+}
+
+func (fixture *buildTestStructuralFixture) fileVersionsForTest() []buildTestFileVersionFixture {
+	if fixture.fileVersionsSet {
+		return fixture.fileVersions
+	}
+	return []buildTestFileVersionFixture{
+		newBuildTestRegularVersionFixture(fixture.original, fixture.path, fixture.old),
+		newBuildTestRegularVersionFixture(fixture.headSHA, fixture.path, fixture.head),
+	}
+}
+
+func newBuildTestRegularVersionFixture(commit domain.SHA, path domain.RepoPath, content []byte) buildTestFileVersionFixture {
+	copyContent := append([]byte(nil), content...)
+	blob := testGitBlobSHA(copyContent)
+	tree, _ := domain.ParseSHA("cccccccccccccccccccccccccccccccccccccccc")
+	segment := path.String()
+	if slash := strings.LastIndexByte(segment, '/'); slash >= 0 {
+		segment = segment[slash+1:]
+	}
+	lines := int64(strings.Count(string(copyContent), "\n"))
+	if len(copyContent) > 0 && copyContent[len(copyContent)-1] != '\n' {
+		lines++
+	}
+	return buildTestFileVersionFixture{
+		commit: commit, path: path, content: copyContent,
+		identityState: ports.FileIdentityRegularFile, contentState: ports.FileContentVerifiedSupportedText,
+		observations: buildTestFileVersionObservations{
+			returnedCommit: domain.KnownObservation(commit), rootTree: domain.KnownObservation(tree),
+			terminal: domain.KnownObservation(ports.FileTreeEntry{PathSegment: segment, Mode: ports.GitFileModeRegular,
+				Type: ports.GitObjectTypeBlob, ObjectSHA: blob}),
+			expectedBlob: domain.KnownObservation(blob), returnedBlob: domain.KnownObservation(blob),
+			verifiedBlob: domain.KnownObservation(blob), reportedSize: domain.KnownObservation(int64(len(copyContent))),
+			decodedSize: domain.KnownObservation(int64(len(copyContent))), lineCount: domain.KnownObservation(lines),
+			trailingNewline: domain.KnownObservation(len(copyContent) > 0 && copyContent[len(copyContent)-1] == '\n'),
+		},
+	}
+}
 
 type buildTestCommentsView struct {
 	ports.ReviewCommentsView
 	retained   bool
+	onRelease  *atomic.Int64
 	provenance ports.ReviewCollectionProvenance
 	coverage   ports.CollectionCoverage
 	counts     ports.ReviewCommentCounts
@@ -1726,11 +2134,39 @@ func (view *buildTestCommentsView) ObservationAt(index int) (ports.ReviewComment
 	}
 	return view.items[index], true
 }
-func (view *buildTestCommentsView) Release() { view.retained = false }
+func (view *buildTestCommentsView) Release() {
+	if view == nil || !view.retained {
+		return
+	}
+	view.retained = false
+	if view.onRelease != nil {
+		view.onRelease.Add(1)
+	}
+}
+
+func (view *buildTestCommentsView) cloneForAttempt(identity ports.PRIdentity, budget *buildTestInvocation) *buildTestCommentsView {
+	clone := *view
+	clone.retained = true
+	clone.onRelease = &budget.commentReleases
+	clone.items = append([]ports.ReviewCommentObservation(nil), view.items...)
+	clone.issues = append([]ports.CollectionIssue(nil), view.issues...)
+	clone.provenance.Identity = identity
+	clone.provenance.PinnedHead = domain.KnownObservation(identity.HeadSHA())
+	clone.provenance.PinnedObservedAt = identity.ObservedAt()
+	shift := time.Duration(budget.AttemptIndex()) * time.Minute
+	clone.provenance.CaptureStartedAt = clone.provenance.CaptureStartedAt.Add(shift)
+	clone.provenance.CaptureFinishedAt = clone.provenance.CaptureFinishedAt.Add(shift)
+	for index := range clone.items {
+		clone.items[index].Anchor.Fields.CommentCommit = domain.KnownObservation(identity.HeadSHA())
+	}
+	budget.commentViews.Add(1)
+	return &clone
+}
 
 type buildTestThreadsView struct {
 	ports.ReviewThreadsView
 	retained      bool
+	onRelease     *atomic.Int64
 	provenance    ports.ReviewCollectionProvenance
 	coverage      ports.CollectionCoverage
 	outerCoverage ports.EnumerationCoverage
@@ -1781,13 +2217,70 @@ func (view *buildTestThreadsView) PRObservationAt(index int) (ports.PullRequestT
 	}
 	return view.pr[index], true
 }
-func (view *buildTestThreadsView) Release() { view.retained = false }
+func (view *buildTestThreadsView) Release() {
+	if view == nil || !view.retained {
+		return
+	}
+	view.retained = false
+	if view.onRelease != nil {
+		view.onRelease.Add(1)
+	}
+}
+
+func (view *buildTestThreadsView) cloneForAttempt(identity ports.PRIdentity, budget *buildTestInvocation) *buildTestThreadsView {
+	clone := *view
+	clone.retained = true
+	clone.onRelease = &budget.threadReleases
+	clone.threadRows = append([]ports.ReviewThreadObservation(nil), view.threadRows...)
+	clone.comments = append([]ports.ReviewThreadCommentObservation(nil), view.comments...)
+	clone.nested = append([]ports.EnumerationCoverage(nil), view.nested...)
+	clone.pr = append([]ports.PullRequestThreadObservation(nil), view.pr...)
+	clone.issues = append([]ports.CollectionIssue(nil), view.issues...)
+	clone.provenance.Identity = identity
+	clone.provenance.PinnedHead = domain.KnownObservation(identity.HeadSHA())
+	clone.provenance.PinnedObservedAt = identity.ObservedAt()
+	shift := time.Duration(budget.AttemptIndex()) * time.Minute
+	clone.provenance.CaptureStartedAt = clone.provenance.CaptureStartedAt.Add(shift)
+	clone.provenance.CaptureFinishedAt = clone.provenance.CaptureFinishedAt.Add(shift)
+	for index := range clone.pr {
+		clone.pr[index].HeadSHA = domain.KnownObservation(identity.HeadSHA())
+	}
+	if resolution, ok := attemptResolution(budget); ok {
+		for index := range clone.threadRows {
+			clone.threadRows[index].Resolved = resolution
+		}
+	}
+	budget.threadViews.Add(1)
+	return &clone
+}
+
+func attemptResolution(budget *buildTestInvocation) (domain.Observation[bool], bool) {
+	if budget == nil {
+		return domain.Observation[bool]{}, false
+	}
+	index := budget.AttemptIndex()
+	if index < 0 || index >= len(budget.attemptResolved) {
+		return domain.Observation[bool]{}, false
+	}
+	return budget.attemptResolved[index], true
+}
 
 type buildTestInvocation struct {
-	deadline time.Time
-	requests atomic.Int64
-	comments ports.ReviewCommentAdmission
-	threads  ports.ReviewThreadAdmission
+	deadline            time.Time
+	requests            atomic.Int64
+	attempt             atomic.Int32
+	allowRestart        bool
+	attemptResolved     []domain.Observation[bool]
+	commentViews        atomic.Int64
+	threadViews         atomic.Int64
+	commentReleases     atomic.Int64
+	threadReleases      atomic.Int64
+	fileVersions        atomic.Int64
+	fileVersionReleases atomic.Int64
+	comparisonViews     atomic.Int64
+	comparisonReleases  atomic.Int64
+	comments            ports.ReviewCommentAdmission
+	threads             ports.ReviewThreadAdmission
 }
 
 func (budget *buildTestInvocation) Deadline() time.Time { return budget.deadline }
@@ -1798,13 +2291,21 @@ func (budget *buildTestInvocation) ReviewCommentAdmission() ports.ReviewCommentA
 func (budget *buildTestInvocation) ReviewThreadAdmission() ports.ReviewThreadAdmission {
 	return budget.threads
 }
-func (budget *buildTestInvocation) RestartFits(context.Context, int, time.Duration) bool {
-	return false
+func (budget *buildTestInvocation) RestartFits(ctx context.Context, requests int, duration time.Duration) bool {
+	return budget != nil && budget.allowRestart && budget.AttemptIndex() == 0 && ctx != nil && ctx.Err() == nil &&
+		requests >= 0 && duration >= 0
 }
-func (budget *buildTestInvocation) BeginNextAttempt(context.Context, int, time.Duration) error {
-	return errors.New("test restart is disabled")
+func (budget *buildTestInvocation) BeginNextAttempt(ctx context.Context, requests int, duration time.Duration) error {
+	if !budget.RestartFits(ctx, requests, duration) {
+		return errors.New("test restart is not admitted")
+	}
+	if !budget.attempt.CompareAndSwap(0, 1) {
+		return errors.New("test coordinator attempted more than one restart")
+	}
+	return nil
 }
-func (budget *buildTestInvocation) request() { budget.requests.Add(1) }
+func (budget *buildTestInvocation) request()          { budget.requests.Add(1) }
+func (budget *buildTestInvocation) AttemptIndex() int { return int(budget.attempt.Load()) }
 
 type buildTestClock struct {
 	now   time.Time
@@ -1816,29 +2317,119 @@ func (clock *buildTestClock) Now() time.Time {
 }
 
 type buildTestAdmission struct {
-	limit      int64
-	rejectSize int64
+	mutex       sync.Mutex
+	ledger      *buildTestAdmissionLedger
+	rejectSize  int64
+	rejectSizes []int64
 }
 
-func (admission buildTestAdmission) Reserve(bytes int64) (ports.ReconciliationLease, error) {
-	if bytes < 0 || admission.rejectSize > 0 && bytes == admission.rejectSize {
+type buildTestAdmissionLedger struct {
+	mutex        sync.Mutex
+	limit        int64
+	used         int64
+	reservations int64
+	releases     int64
+	requested    []int64
+}
+
+func (ledger *buildTestAdmissionLedger) snapshot() (used, reservations, releases int64) {
+	if ledger == nil {
+		return 0, 0, 0
+	}
+	ledger.mutex.Lock()
+	defer ledger.mutex.Unlock()
+	return ledger.used, ledger.reservations, ledger.releases
+}
+
+func (ledger *buildTestAdmissionLedger) requestedSizes() []int64 {
+	if ledger == nil {
+		return nil
+	}
+	ledger.mutex.Lock()
+	defer ledger.mutex.Unlock()
+	return append([]int64(nil), ledger.requested...)
+}
+
+func (admission *buildTestAdmission) Reserve(bytes int64) (ports.ReconciliationLease, error) {
+	if admission == nil || admission.ledger == nil || bytes < 0 {
 		return nil, ports.ErrReconciliationAdmission
 	}
-	return &buildTestLease{size: bytes, limit: admission.limit}, nil
+	admission.mutex.Lock()
+	reject := admission.rejectSize > 0 && bytes == admission.rejectSize
+	for index, size := range admission.rejectSizes {
+		if bytes == size {
+			reject = true
+			admission.rejectSizes = append(admission.rejectSizes[:index], admission.rejectSizes[index+1:]...)
+			break
+		}
+	}
+	admission.mutex.Unlock()
+	ledger := admission.ledger
+	ledger.mutex.Lock()
+	defer ledger.mutex.Unlock()
+	ledger.requested = append(ledger.requested, bytes)
+	if reject {
+		return nil, ports.ErrReconciliationAdmission
+	}
+	if bytes > int64(^uint64(0)>>1)-ledger.used || ledger.limit > 0 && bytes > ledger.limit-ledger.used {
+		return nil, ports.ErrReconciliationAdmission
+	}
+	ledger.used += bytes
+	ledger.reservations++
+	return &buildTestLease{ledger: ledger, size: bytes}, nil
 }
 
 type buildTestLease struct {
-	size  int64
-	limit int64
+	mutex    sync.Mutex
+	ledger   *buildTestAdmissionLedger
+	size     int64
+	released bool
 }
 
 func (lease *buildTestLease) Grow(bytes int64) error {
-	if lease == nil || bytes < 0 || bytes > int64(^uint64(0)>>1)-lease.size ||
-		lease.limit > 0 && bytes > lease.limit-lease.size {
+	if lease == nil || bytes < 0 {
+		return ports.ErrReconciliationAdmission
+	}
+	lease.mutex.Lock()
+	defer lease.mutex.Unlock()
+	if lease.released || lease.ledger == nil || bytes > int64(^uint64(0)>>1)-lease.size {
+		return ports.ErrReconciliationAdmission
+	}
+	ledger := lease.ledger
+	ledger.mutex.Lock()
+	defer ledger.mutex.Unlock()
+	if bytes > int64(^uint64(0)>>1)-ledger.used || ledger.limit > 0 &&
+		(ledger.used > ledger.limit || bytes > ledger.limit-ledger.used) {
 		return ports.ErrReconciliationAdmission
 	}
 	lease.size += bytes
+	ledger.used += bytes
 	return nil
 }
-func (lease *buildTestLease) Release()    {}
-func (lease *buildTestLease) Size() int64 { return lease.size }
+
+func (lease *buildTestLease) Release() {
+	if lease == nil {
+		return
+	}
+	lease.mutex.Lock()
+	defer lease.mutex.Unlock()
+	if lease.released {
+		return
+	}
+	lease.released = true
+	if lease.ledger != nil {
+		lease.ledger.mutex.Lock()
+		lease.ledger.used -= lease.size
+		lease.ledger.releases++
+		lease.ledger.mutex.Unlock()
+	}
+}
+
+func (lease *buildTestLease) Size() int64 {
+	if lease == nil {
+		return 0
+	}
+	lease.mutex.Lock()
+	defer lease.mutex.Unlock()
+	return lease.size
+}
