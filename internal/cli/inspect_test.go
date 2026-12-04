@@ -424,7 +424,7 @@ func TestPublishInspectionOutputHandlesShortAndFailingWriters(t *testing.T) {
 			if got := publishInspectionOutput(encoded, code, writer, &stderr); got != 1 {
 				t.Fatalf("exit code = %d, want output failure 1", got)
 			}
-			if writer.data.Len() != 7 || stderr.String() != "report output failed\n" ||
+			if writer.data.Len() != 7 || stderr.String() != "report output failed\ndiagnostic stage=output_writer invariant=output_writer_failed\n" ||
 				bytes.Contains(stderr.Bytes(), []byte("writer-secret-canary")) {
 				t.Fatalf("unsafe partial-write behavior: stdout=%d stderr=%q", writer.data.Len(), stderr.String())
 			}
@@ -725,7 +725,7 @@ func TestSyntheticCoordinatorReportBuildAndWriterFailuresReleaseOwners(t *testin
 		if code := runContextWithRuntime(context.Background(), []string{"inspect", "owner/repo#17"}, &stdout, &stderr, runtime); code != 1 {
 			t.Fatalf("exit code = %d, want build failure 1", code)
 		}
-		if stdout.Len() != 0 || stderr.String() != "inspection report could not be prepared\n" ||
+		if stdout.Len() != 0 || stderr.String() != "inspection report could not be prepared\ndiagnostic stage=report_mapping invariant=report_mapping_failed\n" ||
 			strings.Contains(stderr.String(), "report-build-secret-canary") || counters.build.Load() != 1 ||
 			counters.budgetReleased.Load() != 1 || counters.finalized == nil || len(counters.finalized.Diagnostics()) != 0 {
 			t.Fatalf("build failure leaked output or ownership: stdout=%q stderr=%q counters=%+v", stdout.String(), stderr.String(), counters)
@@ -738,11 +738,40 @@ func TestSyntheticCoordinatorReportBuildAndWriterFailuresReleaseOwners(t *testin
 		if code := runContextWithRuntime(context.Background(), []string{"inspect", "owner/repo#17"}, writer, &stderr, runtime); code != 1 {
 			t.Fatalf("exit code = %d, want writer failure 1", code)
 		}
-		if writer.data.Len() != 7 || stderr.String() != "report output failed\n" ||
+		if writer.data.Len() != 7 || stderr.String() != "report output failed\ndiagnostic stage=output_writer invariant=output_writer_failed\n" ||
 			strings.Contains(stderr.String(), "stdout-secret-canary") || counters.build.Load() != 1 ||
 			counters.budgetReleased.Load() != 1 || counters.finalized == nil || len(counters.finalized.Diagnostics()) != 0 {
 			t.Fatalf("writer failure leaked details or owners: stdout=%d stderr=%q counters=%+v", writer.data.Len(), stderr.String(), counters)
 		}
+	})
+}
+
+func TestCLIPreparationDiagnosticsClassifyAndSanitizeRendererAndSerializerFailures(t *testing.T) {
+	t.Run("human renderer", func(t *testing.T) {
+		runtime, counters := syntheticInspectRuntime(t)
+		runtime.renderTerminal = func(report.Report) (string, error) {
+			return "", errors.New("private-path-canary comment-body-canary")
+		}
+		stdout, stderr, code := runStructuralCLI(t, runtime, formatTerminal)
+		want := "inspection report could not be prepared\n" +
+			"diagnostic stage=human_rendering invariant=human_rendering_failed\n"
+		if code != 1 || stdout != "" || stderr != want || strings.Contains(stderr, "canary") {
+			t.Fatalf("renderer diagnostic leaked details or stdout: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		assertSyntheticOwnershipReleased(t, counters, true)
+	})
+	t.Run("serializer", func(t *testing.T) {
+		runtime, counters := syntheticInspectRuntime(t)
+		runtime.marshal = func(report.Report) ([]byte, error) {
+			return nil, errors.New("header-canary raw-record-canary")
+		}
+		stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+		want := "inspection report could not be prepared\n" +
+			"diagnostic stage=serialization invariant=serialization_failed\n"
+		if code != 1 || stdout != "" || stderr != want || strings.Contains(stderr, "canary") {
+			t.Fatalf("serializer diagnostic leaked details or stdout: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		assertSyntheticOwnershipReleased(t, counters, true)
 	})
 }
 
@@ -779,11 +808,16 @@ type syntheticInspectCounters struct {
 }
 
 type syntheticReviewRow struct {
-	commentID      string
-	resolved       domain.Observation[bool]
-	outdated       domain.Observation[bool]
-	hasAuthorReply bool
-	evidence       *syntheticEvidenceFixture
+	commentID              string
+	resolved               domain.Observation[bool]
+	outdated               domain.Observation[bool]
+	hasAuthorReply         bool
+	hasUnknownParentReply  bool
+	hasMissingParentReply  bool
+	hasUnknownAuthorReply  bool
+	replyParentNodeID      string
+	graphDBIDErrorAffected bool
+	evidence               *syntheticEvidenceFixture
 }
 
 func syntheticMixedReviewRows() []syntheticReviewRow {
@@ -1206,6 +1240,9 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*synt
 			CreatedAt:     domain.KnownObservation(createdAt),
 			ReplyToNodeID: domain.NullObservation[string](),
 		})
+		if row.graphDBIDErrorAffected {
+			comments[len(comments)-1].DatabaseID = domain.ErrorAffectedObservation[string]()
+		}
 		if row.hasAuthorReply {
 			comments = append(comments, ports.ReviewThreadCommentObservation{
 				ThreadID:      domain.KnownObservation(threadID),
@@ -1214,6 +1251,46 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*synt
 				Author:        domain.KnownObservation(owner),
 				CreatedAt:     domain.KnownObservation(createdAt.Add(time.Second)),
 				ReplyToNodeID: domain.KnownObservation(rootNodeID),
+			})
+		}
+		if row.hasUnknownParentReply {
+			comments = append(comments, ports.ReviewThreadCommentObservation{
+				ThreadID:      domain.KnownObservation(threadID),
+				NodeID:        domain.KnownObservation("UNKNOWN_REPLY_NODE_" + row.commentID),
+				DatabaseID:    domain.KnownObservation("8" + row.commentID),
+				Author:        domain.KnownObservation(owner),
+				CreatedAt:     domain.KnownObservation(createdAt.Add(2 * time.Second)),
+				ReplyToNodeID: domain.ErrorAffectedObservation[string](),
+			})
+		}
+		if row.hasMissingParentReply {
+			comments = append(comments, ports.ReviewThreadCommentObservation{
+				ThreadID:      domain.KnownObservation(threadID),
+				NodeID:        domain.KnownObservation("MISSING_REPLY_NODE_" + row.commentID),
+				DatabaseID:    domain.KnownObservation("7" + row.commentID),
+				Author:        domain.KnownObservation(owner),
+				CreatedAt:     domain.KnownObservation(createdAt.Add(3 * time.Second)),
+				ReplyToNodeID: domain.MissingObservation[string](),
+			})
+		}
+		if row.hasUnknownAuthorReply {
+			comments = append(comments, ports.ReviewThreadCommentObservation{
+				ThreadID:      domain.KnownObservation(threadID),
+				NodeID:        domain.KnownObservation("UNKNOWN_AUTHOR_REPLY_NODE_" + row.commentID),
+				DatabaseID:    domain.KnownObservation("6" + row.commentID),
+				Author:        domain.UnknownObservation[ports.AuthorLogin](),
+				CreatedAt:     domain.KnownObservation(createdAt.Add(4 * time.Second)),
+				ReplyToNodeID: domain.KnownObservation(rootNodeID),
+			})
+		}
+		if row.replyParentNodeID != "" {
+			comments = append(comments, ports.ReviewThreadCommentObservation{
+				ThreadID:      domain.KnownObservation(threadID),
+				NodeID:        domain.KnownObservation("CROSS_THREAD_REPLY_NODE_" + row.commentID),
+				DatabaseID:    domain.KnownObservation("5" + row.commentID),
+				Author:        domain.KnownObservation(owner),
+				CreatedAt:     domain.KnownObservation(createdAt.Add(5 * time.Second)),
+				ReplyToNodeID: domain.KnownObservation(row.replyParentNodeID),
 			})
 		}
 	}
@@ -1431,6 +1508,7 @@ func testInspectRuntime() inspectRuntime {
 			return nil, nil
 		},
 		build:          report.Build,
+		marshal:        report.Marshal,
 		renderTerminal: report.RenderTerminal,
 		renderMarkdown: report.RenderMarkdown,
 	}

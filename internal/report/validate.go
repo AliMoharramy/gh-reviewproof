@@ -155,7 +155,8 @@ func (report Report) Validate() error {
 			return invalid(path+".record_id", "must be unique")
 		}
 		seenIDs[record.RecordID] = struct{}{}
-		if err := validateRecord(*record, path, report.Repository, report.PullRequest, report.HeadSHA, coverage.HeadConsistency, coverage.UnresolvedFilter); err != nil {
+		if err := validateRecord(*record, path, report.Repository, report.PullRequest, report.HeadSHA,
+			coverage.HeadConsistency, coverage.UnresolvedFilter, i+1); err != nil {
 			return err
 		}
 		if containsReason(coverage.Reasons, ReasonMissingAuthor) && record.PlatformState.AuthorReplyObserved.Known {
@@ -196,7 +197,8 @@ func (report Report) Validate() error {
 	return nil
 }
 
-func validateRecord(record Record, path, repository string, pullRequest int32, headSHA string, headConsistency HeadConsistency, unresolvedFilter bool) error {
+func validateRecord(record Record, path, repository string, pullRequest int32, headSHA string,
+	headConsistency HeadConsistency, unresolvedFilter bool, recordOrdinal int) error {
 	if record.RecordID == "" {
 		return invalid(path+".record_id", "must be nonempty")
 	}
@@ -228,13 +230,16 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 		return err
 	}
 	if !validCoverageState(record.Coverage.ReplyEnumeration) || !validCoverageState(record.Coverage.RangeEvidence) {
-		return invalid(path+".coverage", "contains an unsupported coverage value")
+		return recordValidationError(record, DiagnosticIDRecordCoverageStateInvalid, recordOrdinal, "",
+			invalid(path+".coverage", "contains an unsupported coverage value"))
 	}
 	if err := validateReasons(path+".coverage.reasons", record.Coverage.Reasons); err != nil {
-		return err
+		return recordValidationError(record, DiagnosticIDRecordCoverageReasonsInvalid, recordOrdinal,
+			firstValidDiagnosticReason(record.Coverage.Reasons), err)
 	}
 	if containsReason(record.Coverage.Reasons, ReasonUnknownVisibility) {
-		return invalid(path+".coverage.reasons", "unknown visibility is fatal and cannot produce a report")
+		return recordValidationError(record, DiagnosticIDRecordForbiddenVisibilityReason, recordOrdinal,
+			ReasonUnknownVisibility, invalid(path+".coverage.reasons", "unknown visibility is fatal and cannot produce a report"))
 	}
 	if containsReason(record.Coverage.Reasons, ReasonMissingAuthor) && record.PlatformState.AuthorReplyObserved.Known {
 		return invalid(path+".platform_state.author_reply_observed", "must be null when the author is missing")
@@ -245,17 +250,20 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 	if record.Coverage.ReplyEnumeration != CoverageComplete &&
 		!containsReason(record.Coverage.Reasons, ReasonIncompleteThreads) &&
 		!containsReason(record.Coverage.Reasons, ReasonIncompleteComments) {
-		return invalid(path+".coverage.reasons", "must identify incomplete thread or comment enumeration")
+		return recordValidationError(record, DiagnosticIDRecordIncompleteRepliesNoLimitation, recordOrdinal, "",
+			invalid(path+".coverage.reasons", "must identify incomplete thread or comment enumeration"))
 	}
 	if record.Coverage.RangeEvidence != CoverageComplete && len(record.Coverage.Reasons) == 0 {
-		return invalid(path+".coverage.reasons", "must identify why range evidence is incomplete")
+		return recordValidationError(record, DiagnosticIDRecordIncompleteRangeNoReason, recordOrdinal, "",
+			invalid(path+".coverage.reasons", "must identify why range evidence is incomplete"))
 	}
-	if err := validateEvidence(record, path, headConsistency); err != nil {
+	if err := validateEvidence(record, path, headConsistency, recordOrdinal); err != nil {
 		return err
 	}
 	if containsReason(record.Coverage.Reasons, ReasonComparisonTruncated) &&
 		(record.Coverage.RangeEvidence == CoverageComplete || record.Evidence.Classification != ClassificationUnknown || record.Provenance.CompareFileListCoverage != ComparePotentiallyTruncated) {
-		return invalid(path+".coverage.reasons", "comparison_truncated requires missing selected evidence from a potentially truncated list")
+		return recordValidationError(record, DiagnosticIDRecordComparisonTruncationInvalid, recordOrdinal,
+			ReasonComparisonTruncated, invalid(path+".coverage.reasons", "comparison_truncated requires missing selected evidence from a potentially truncated list"))
 	}
 	if err := validateProvenance(record.Provenance, record.Anchor, path+".provenance", headSHA); err != nil {
 		return err
@@ -278,10 +286,20 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 			reason = ReasonHeadRecheckFailed
 		}
 		if !containsReason(record.Coverage.Reasons, reason) {
-			return invalid(path+".coverage.reasons", "must include %q when head consistency invalidates evidence", reason)
+			return recordValidationError(record, DiagnosticIDRecordHeadConsistencyReasonMissing, recordOrdinal, reason,
+				invalid(path+".coverage.reasons", "must include %q when head consistency invalidates evidence", reason))
 		}
 	}
 	return nil
+}
+
+func firstValidDiagnosticReason(reasons []Reason) Reason {
+	for _, reason := range reasons {
+		if validReason(reason) {
+			return reason
+		}
+	}
+	return ""
 }
 
 func validateAnchor(anchor Anchor, path string) error {
@@ -317,7 +335,7 @@ func validateAnchor(anchor Anchor, path string) error {
 	return nil
 }
 
-func validateEvidence(record Record, path string, headConsistency HeadConsistency) error {
+func validateEvidence(record Record, path string, headConsistency HeadConsistency, recordOrdinal int) error {
 	evidence := record.Evidence
 	evidencePath := path + ".evidence"
 	if !oneOf(evidence.Classification, ClassificationRangeOverlap, ClassificationAdjacentInsert, ClassificationChangeElsewhere, ClassificationFileUnchanged, ClassificationFileRenamed, ClassificationFileRemoved, ClassificationUnknown) {
@@ -344,7 +362,8 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 	}
 	if evidence.Classification == ClassificationUnknown {
 		if len(record.Coverage.Reasons) == 0 {
-			return invalid(path+".coverage.reasons", "unknown classification requires an applicable reason")
+			return recordValidationError(record, DiagnosticIDRecordUnknownClassNoReason, recordOrdinal, "",
+				invalid(path+".coverage.reasons", "unknown classification requires an applicable reason"))
 		}
 		if record.Coverage.RangeEvidence == CoverageComplete {
 			return invalid(path+".coverage.range_evidence", "unknown classification requires partial or unknown range coverage")
@@ -356,7 +375,8 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 		if !eligibility.Eligible {
 			for _, reason := range eligibility.Reasons {
 				if !containsReason(record.Coverage.Reasons, Reason(reason.String())) {
-					return invalid(path+".coverage.reasons", "unsupported anchor requires reason %q", reason)
+					return recordValidationError(record, DiagnosticIDRecordUnsupportedAnchorReasonMissing, recordOrdinal,
+						Reason(reason.String()), invalid(path+".coverage.reasons", "unsupported anchor requires reason %q", reason))
 				}
 			}
 		}
@@ -364,40 +384,52 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 	}
 	if evidence.Classification == ClassificationFileRenamed || evidence.Classification == ClassificationFileRemoved {
 		if record.Provenance.Relation != RelationAncestor {
-			return invalid(path+".provenance.relation", "file-level rename/removal requires distinct known endpoint commits")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, "",
+				invalid(path+".provenance.relation", "file-level rename/removal requires distinct known endpoint commits"))
 		}
 		if !evidence.FileChanged.Known || !evidence.FileChanged.Value {
-			return invalid(evidencePath+".file_changed", "file-level rename/removal requires a known changed file")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, "",
+				invalid(evidencePath+".file_changed", "file-level rename/removal requires a known changed file"))
 		}
 		if evidence.DirectOverlap.Known || evidence.NearestChangedOldLineDistance.Known || evidence.NearestChangedOldLines.Known || evidence.ChangedOldRanges.Known || evidence.InsertionBoundaries.Known || evidence.AdjacentInsertion.Known {
-			return invalid(evidencePath, "file-level rename/removal keeps range evidence unknown in v0.1.0")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, "",
+				invalid(evidencePath, "file-level rename/removal keeps range evidence unknown in v0.1.0"))
 		}
 		if record.Coverage.RangeEvidence != CoveragePartial {
-			return invalid(path+".coverage.range_evidence", "file-level rename/removal requires partial range coverage")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, "",
+				invalid(path+".coverage.range_evidence", "file-level rename/removal requires partial range coverage"))
 		}
 		reason := ReasonUnsupportedRename
 		if evidence.Classification == ClassificationFileRemoved {
 			reason = ReasonFileRemoved
 		}
 		if !containsReason(record.Coverage.Reasons, reason) {
-			return invalid(path+".coverage.reasons", "file-level classification requires reason %q", reason)
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalReasonMissing, recordOrdinal, reason,
+				invalid(path+".coverage.reasons", "file-level classification requires reason %q", reason))
 		}
 		for _, source := range []Source{SourceRESTCompare, SourceRESTGitCommit, SourceRESTGitTree} {
 			if !containsSource(record.Provenance.Sources, source) {
-				return invalid(path+".provenance.sources", "file-level classification requires source %q", source)
+				return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, reason,
+					invalid(path+".provenance.sources", "file-level classification requires source %q", source))
 			}
 		}
 		if evidence.Classification == ClassificationFileRemoved {
 			if !record.Provenance.OldBlob.Known || record.Provenance.HeadBlob.Known {
-				return invalid(path+".provenance", "file_removed requires a known old blob and a null head blob")
+				return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, reason,
+					invalid(path+".provenance", "file_removed requires a known old blob and a null head blob"))
 			}
 		} else if !record.Provenance.OldBlob.Known || !record.Provenance.HeadBlob.Known {
-			return invalid(path+".provenance", "file_renamed requires known old and head blob identities")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, reason,
+				invalid(path+".provenance", "file_renamed requires known old and head blob identities"))
 		}
 		if evidence.PatchVerification != PatchNotApplicable && evidence.PatchVerification != PatchUnavailable && evidence.PatchVerification != PatchFailed {
-			return invalid(evidencePath+".patch_verification", "file-level rename/removal cannot claim verified range evidence")
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, reason,
+				invalid(evidencePath+".patch_verification", "file-level rename/removal cannot claim verified range evidence"))
 		}
-		return validateBlobAssertions(record, evidencePath)
+		if err := validateBlobAssertions(record, evidencePath); err != nil {
+			return recordValidationError(record, DiagnosticIDRecordRenameRemovalInconsistent, recordOrdinal, reason, err)
+		}
+		return nil
 	}
 	if headConsistency != HeadMatchedOnRecheck {
 		return invalid(evidencePath, "definitive classification requires a matched head recheck")
@@ -406,11 +438,13 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 		return invalid(evidencePath, "definitive classification requires a valid original RIGHT inline anchor")
 	}
 	if record.Coverage.RangeEvidence != CoverageComplete {
-		return invalid(path+".coverage.range_evidence", "definitive range evidence requires complete range coverage")
+		return recordValidationError(record, DiagnosticIDRecordDefinitiveRangeIncomplete, recordOrdinal, "",
+			invalid(path+".coverage.range_evidence", "definitive range evidence requires complete range coverage"))
 	}
 	for _, reason := range record.Coverage.Reasons {
 		if !reasonIndependentOfRangeEvidence(reason) {
-			return invalid(path+".coverage.reasons", "limitation %q is incompatible with definitive range evidence", reason)
+			return recordValidationError(record, DiagnosticIDRecordDefinitiveReasonIncompatible, recordOrdinal, reason,
+				invalid(path+".coverage.reasons", "limitation %q is incompatible with definitive range evidence", reason))
 		}
 	}
 	if !oneOf(record.Provenance.Relation, RelationAncestor, RelationIdentical) {

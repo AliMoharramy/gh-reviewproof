@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -231,6 +232,207 @@ func TestBuildMapsCoordinatorStructuralEvidenceAndStrictRoundTrip(t *testing.T) 
 	decoded, err := Decode(encoded)
 	if err != nil || !reflect.DeepEqual(decoded, got) {
 		t.Fatalf("strict decoder round-trip changed coordinator report: err=%v", err)
+	}
+}
+
+func TestBuildMatchesLargeRESTIdentityWhenGraphQLNumericIdentityIsErrorAffected(t *testing.T) {
+	largeID := "900719925474099312345678901234567890123456789"
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	finalized := buildTestFinalizedResult(t, []buildTestRow{{
+		commentID: largeID, resolved: domain.KnownObservation(false), line: 2,
+		evidence: fixture, graphDBIDErrorAffected: true,
+	}})
+	defer finalized.Release()
+
+	review, exists := finalized.RecordAt(0)
+	if !exists || review.Review().Identity.Kind != app.RecordMatched ||
+		!review.Review().Identity.RESTID.Known() || review.Review().Identity.RESTID.Value != largeID ||
+		!review.Review().Identity.RESTNodeID.Known() || !review.Review().Identity.RootNodeID.Known() ||
+		review.Review().Identity.RESTNodeID.Value != review.Review().Identity.RootNodeID.Value {
+		t.Fatalf("stable node identity did not match the error-affected numeric identity: %#v", review.Review().Identity)
+	}
+	got, err := Build(finalized, "0.1.0-test", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Coverage.ReportStatus != ReportComplete || len(got.Records) != 1 ||
+		got.Records[0].CommentID != Some(largeID) || !got.Records[0].CommentNodeID.Known ||
+		got.Records[0].CommentNodeID.Value != review.Review().Identity.RESTNodeID.Value ||
+		got.Records[0].Evidence.Classification != ClassificationRangeOverlap ||
+		got.Records[0].Evidence.PatchVerification != PatchLineReconstructionVerified {
+		t.Fatalf("large stable identity or independent evidence changed: coverage=%#v record=%#v", got.Coverage, got.Records)
+	}
+	encoded, err := Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, got) {
+		t.Fatalf("large-identity report failed strict round trip: err=%v", err)
+	}
+}
+
+func TestBuildDiagnosticsClassifyRecordAndCollectionMappingFailures(t *testing.T) {
+	t.Run("collection reason mapping", func(t *testing.T) {
+		finalized := buildTestFinalizedResultWithOptions(t, nil, buildTestFinalOptions{
+			graphQLIssues: []ports.CollectionIssue{{Code: "incomplete", Impact: ports.CollectionIssueCoverageGap,
+				Scope: ports.CollectionIssueScope(255), Count: 1}},
+		})
+		defer finalized.Release()
+		_, buildErr := Build(finalized, "0.1.0-test", false)
+		info, ok := DiagnosticFromError(buildErr)
+		if !ok || info.Stage != DiagnosticStageCollectionReasons ||
+			info.InvariantID != DiagnosticIDCollectionReasonMappingFailed || info.RecordOrdinal != 0 {
+			t.Fatalf("collection reason diagnostic = %#v, ok=%v err=%v", info, ok, buildErr)
+		}
+	})
+}
+
+func TestBuildKeepsParentUnknownRecordLocalWhenRootOrAnchorEvidenceConflicts(t *testing.T) {
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedPath, err := domain.NewRepoPath("src/other.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	for _, test := range []struct {
+		name string
+		row  buildTestRow
+	}{
+		{name: "root identity conflict", row: buildTestRow{commentID: "42", resolved: domain.KnownObservation(false),
+			line: 2, evidence: fixture, hasUnknownAuthorReply: true, graphDBIDOverride: "99"}},
+		{name: "anchor conflict", row: buildTestRow{commentID: "42", resolved: domain.KnownObservation(false),
+			line: 2, evidence: fixture, hasUnknownAuthorReply: true,
+			threadAnchor: &buildTestThreadAnchorFixture{path: domain.KnownObservation(unrelatedPath),
+				subjectType: domain.KnownObservation("LINE"), diffSide: domain.KnownObservation("RIGHT"),
+				startDiffSide: domain.KnownObservation("RIGHT"), originalLine: domain.KnownObservation[int64](2),
+				originalStartLine: domain.KnownObservation[int64](2)}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			finalized := buildTestFinalizedResult(t, []buildTestRow{test.row})
+			defer finalized.Release()
+			got, err := Build(finalized, "0.1.0-test", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var affected *Record
+			for index := range got.Records {
+				if containsReason(got.Records[index].Coverage.Reasons, ReasonUnmatchedComment) {
+					affected = &got.Records[index]
+					break
+				}
+			}
+			if affected == nil || got.Coverage.ReportStatus != ReportPartial ||
+				affected.Evidence.Classification != ClassificationUnknown ||
+				affected.Evidence.PatchVerification == PatchLineReconstructionVerified ||
+				!containsReason(affected.Coverage.Reasons, ReasonUnmatchedComment) {
+				t.Fatalf("conflicted identity or anchor was upgraded or parent reason was broadly deferred: %#v", got)
+			}
+			if err := got.Validate(); err != nil {
+				t.Fatalf("conflict boundary report failed validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestBuildDefersParentUnknownWhenStructuralEvidenceIsIndependentlyTrusted(t *testing.T) {
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	finalized := buildTestFinalizedResult(t, []buildTestRow{{
+		commentID: "42", resolved: domain.KnownObservation(false), line: 2,
+		evidence: fixture, hasAuthorReply: true, hasUnknownAuthorReply: true,
+	}})
+	defer finalized.Release()
+
+	review, exists := finalized.RecordAt(0)
+	if !exists || review.Review().Coverage.ReplyRelationships != domain.CoveragePartial ||
+		!review.Review().Coverage.RootIdentityKnown || !review.Review().Coverage.HeadConsistent ||
+		!review.Review().Anchor.IdentityTrusted || !review.Review().Anchor.ProvenanceConsistent ||
+		!review.Review().Anchor.StructuralEligible || review.Evidence().Classification() != domain.EvidenceRangeOverlap ||
+		!review.Evidence().PatchVerification().Verified() {
+		t.Fatalf("fixture did not preserve the independently trusted parent-unknown boundary: review=%#v evidence=%#v",
+			review.Review(), review.Evidence())
+	}
+	replyObserved, replyKnown := review.Review().Platform.AuthorReplyObserved.Value()
+	if !replyKnown || !replyObserved {
+		t.Fatalf("fixture should retain the independently observed author reply: %#v", review.Review().Platform)
+	}
+
+	got, err := Build(finalized, "0.1.0-test", false)
+	if err != nil {
+		t.Fatalf("Build() rejected trusted structural evidence with partial reply-parent coverage: %v", err)
+	}
+	if len(got.Records) != 1 || got.Records[0].Evidence.Classification != ClassificationRangeOverlap ||
+		got.Records[0].Evidence.PatchVerification != PatchLineReconstructionVerified ||
+		got.Records[0].PlatformState.AuthorReplyObserved != Some(true) ||
+		got.Records[0].Coverage.ReplyEnumeration != CoveragePartial ||
+		containsReason(got.Records[0].Coverage.Reasons, ReasonUnmatchedComment) ||
+		!containsReason(got.Records[0].Coverage.Reasons, ReasonIncompleteThreads) ||
+		!containsReason(got.Coverage.Reasons, ReasonUnmatchedComment) {
+		t.Fatalf("parent-unknown report lost scope, verified evidence, or known reply observation: coverage=%#v record=%#v",
+			got.Coverage, got.Records)
+	}
+	encoded, err := Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, got) {
+		t.Fatalf("parent-unknown report failed strict round trip: err=%v", err)
+	}
+	if containsReason(got.Coverage.Reasons, ReasonIncompleteThreads) ||
+		containsReason(got.Coverage.Reasons, ReasonIncompleteComments) {
+		t.Fatalf("record-local reply uncertainty fabricated global collection incompleteness: %#v", got.Coverage)
+	}
+
+	invalid := got
+	invalid.Records = append([]Record(nil), got.Records...)
+	invalid.Records[0].Coverage.Reasons = append(append([]Reason(nil), got.Records[0].Coverage.Reasons...), ReasonUnmatchedComment)
+	sort.Slice(invalid.Records[0].Coverage.Reasons, func(left, right int) bool {
+		return invalid.Records[0].Coverage.Reasons[left] < invalid.Records[0].Coverage.Reasons[right]
+	})
+	validationErr := invalid.Validate()
+	info, ok := DiagnosticFromError(validationErr)
+	if !ok || info.Stage != DiagnosticStageReportValidation ||
+		info.InvariantID != DiagnosticIDRecordDefinitiveReasonIncompatible || info.RecordOrdinal != 1 ||
+		info.Class != ClassificationRangeOverlap || info.Reason != ReasonUnmatchedComment ||
+		FormatDiagnostic(info) != "diagnostic stage=report_validation invariant=record_definitive_reason_incompatible record=1 class=range_overlap_observed reason=unmatched_comment\n" {
+		t.Fatalf("definitive evidence diagnostic was not exact and bounded: info=%#v err=%v formatted=%q",
+			info, validationErr, FormatDiagnostic(info))
 	}
 }
 
@@ -1219,22 +1421,25 @@ func commentIDs(records []Record) []string {
 }
 
 type buildTestRow struct {
-	commentID       string
-	resolved        domain.Observation[bool]
-	line            int64
-	anchorPath      *domain.RepoPath
-	diffHunk        *domain.Observation[string]
-	anchorOverride  *ports.ReviewCommentAnchor
-	threadAnchor    *buildTestThreadAnchorFixture
-	hasAuthorReply  bool
-	nestedCoverage  ports.EnumerationCoverage
-	evidence        *buildTestStructuralFixture
-	sourcePresence  buildTestSourcePresence
-	omitRESTID      bool
-	omitRESTNodeID  bool
-	omitGraphThread bool
-	omitGraphNode   bool
-	omitGraphDBID   bool
+	commentID              string
+	resolved               domain.Observation[bool]
+	line                   int64
+	anchorPath             *domain.RepoPath
+	diffHunk               *domain.Observation[string]
+	anchorOverride         *ports.ReviewCommentAnchor
+	threadAnchor           *buildTestThreadAnchorFixture
+	hasAuthorReply         bool
+	hasUnknownAuthorReply  bool
+	nestedCoverage         ports.EnumerationCoverage
+	evidence               *buildTestStructuralFixture
+	sourcePresence         buildTestSourcePresence
+	omitRESTID             bool
+	omitRESTNodeID         bool
+	omitGraphThread        bool
+	omitGraphNode          bool
+	omitGraphDBID          bool
+	graphDBIDErrorAffected bool
+	graphDBIDOverride      string
 }
 
 type buildTestThreadAnchorFixture struct {
@@ -1499,6 +1704,12 @@ func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options bu
 		if row.omitGraphDBID {
 			graphRoot.DatabaseID = domain.UnknownObservation[string]()
 		}
+		if row.graphDBIDErrorAffected {
+			graphRoot.DatabaseID = domain.ErrorAffectedObservation[string]()
+		}
+		if row.graphDBIDOverride != "" {
+			graphRoot.DatabaseID = domain.KnownObservation(row.graphDBIDOverride)
+		}
 		if row.sourcePresence != buildTestGraphQLOnly && row.sourcePresence != buildTestOrphanThread {
 			commentRows = append(commentRows, restRow)
 		}
@@ -1518,6 +1729,18 @@ func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options bu
 					Author:        domain.KnownObservation(owner),
 					CreatedAt:     domain.KnownObservation(base.Add(time.Duration(index+1)*time.Minute + time.Second)),
 					ReplyToNodeID: domain.KnownObservation(rootNodeID),
+				})
+			}
+		}
+		if row.hasUnknownAuthorReply {
+			if row.sourcePresence != buildTestRESTOnly && row.sourcePresence != buildTestOrphanThread {
+				graphComments = append(graphComments, ports.ReviewThreadCommentObservation{
+					ThreadID:      domain.KnownObservation(threadID),
+					NodeID:        domain.KnownObservation("UNKNOWN_REPLY_NODE_" + rootNodeID),
+					DatabaseID:    domain.KnownObservation("8" + row.commentID),
+					Author:        domain.KnownObservation(owner),
+					CreatedAt:     domain.KnownObservation(base.Add(time.Duration(index+1)*time.Minute + 2*time.Second)),
+					ReplyToNodeID: domain.ErrorAffectedObservation[string](),
 				})
 			}
 		}
