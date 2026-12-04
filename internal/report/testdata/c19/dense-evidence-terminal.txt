@@ -1,4 +1,5 @@
 ReviewProof evidence report
+===========================
 Tool version: 0.1.0-test
 Schema version: 0.1.0
 Repository: owner/repo
@@ -8,27 +9,70 @@ PR state: Open
 Pinned head SHA: 0123456789abcdef0123456789abcdef01234567
 Rechecked head SHA: 0123456789abcdef0123456789abcdef01234567
 Capture interval: 2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z
+
 Coverage and limitations
+------------------------
 Report coverage: Complete
 REST review-comment coverage: Complete
 Review-thread enumeration: Complete
 Head consistency: Matched on recheck
+Thread-state atomicity: No; platform thread state is not an atomic snapshot
+Observed threads: 1
+Observed REST roots: 1
 Observed logical records: 1
 Selected records: 1
 Omitted records: 0
 Unresolved filter: Disabled
 Global reasons: None
+Global warnings: None
 Semantic verification: Unknown
 Human review required: Yes
+Evidence limitation: Structural observations compare immutable endpoints and do not establish merge safety
+Snapshot limitation: Matching observed heads do not prove an atomic review-thread snapshot
+
 Selected records
+----------------
+
+Record 1
+--------
 Stable record ID: rp1-57d9e51caf3cb09c28b3162ddecc30a63b09b8ce59436a76dde5f3b2b22d2280
+Thread identity: THREAD_42
+Comment identity: 42
+Comment node identity: COMMENT_NODE_42
+Canonical source: https://github.com/owner/repo/pull/17#discussion_r42
 Repository-relative path: src/main.go
+Anchor start line: 1
+Anchor end line: 1
+Anchor side: RIGHT
+Anchor start side: RIGHT
+Anchor subject: LINE
+Original commit SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+Comment commit SHA: 0123456789abcdef0123456789abcdef01234567
 Resolved (observed GitHub flag): Observed false
+Outdated (observed GitHub flag): Observed false
+Author reply observed: Observed false
+Reply enumeration coverage: Complete
+Range evidence coverage: Complete
 Structural classification: Adjacent insertion observed
 File change between compared endpoints: Observed true
 Direct range overlap observed: Observed false
 Nearest changed old-line distance: Unknown
+Nearest changed old-line intervals: None observed (0 intervals)
 Changed old-line intervals: None observed (0 intervals)
 Insertion boundaries: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11; showing 12 of 20 boundaries; 8 omitted
+Adjacent insertion observed: Observed true
 Patch verification: Line reconstruction verified
 Applicable reasons: None
+Provider: github_remote
+Algorithm version: remote-unified-v1
+Comparison semantics: endpoint_net_diff
+REST API version: 2026-03-10
+Commit relation: Ancestor observed
+Comparison file-list coverage: Not truncated observed
+Original blob identity: 814f4a422927b82f5f8a43f8fab6d3839e3983f2
+Head blob identity: af9184c9166f361d3f37194028dbb10576633f1b
+Provenance head SHA: 0123456789abcdef0123456789abcdef01234567
+Evidence observed at: 2026-12-03T10:00:03Z
+Source endpoint identities: GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request
+Semantic verification: Unknown
+Human review required: Yes

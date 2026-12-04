@@ -1,4 +1,5 @@
 ReviewProof evidence report
+===========================
 Tool version: 0.1.0-test
 Schema version: 0.1.0
 Repository: owner/repo
@@ -8,27 +9,70 @@ PR state: Open
 Pinned head SHA: 0123456789abcdef0123456789abcdef01234567
 Rechecked head SHA: Unknown
 Capture interval: 2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z
+
 Coverage and limitations
+------------------------
 Report coverage: Partial
 REST review-comment coverage: Complete
 Review-thread enumeration: Complete
 Head consistency: Unverified
+Thread-state atomicity: No; platform thread state is not an atomic snapshot
+Observed threads: 1
+Observed REST roots: 1
 Observed logical records: 1
 Selected records: 1
 Omitted records: 0
 Unresolved filter: Disabled
 Global reasons: Final head recheck failed
+Global warnings: None
 Semantic verification: Unknown
 Human review required: Yes
+Evidence limitation: Structural observations compare immutable endpoints and do not establish merge safety
+Snapshot limitation: Matching observed heads do not prove an atomic review-thread snapshot
+
 Selected records
+----------------
+
+Record 1
+--------
 Stable record ID: rp1-df01daf87b064b5dba7ddb9c6a49bcc5d172c6faea91baf593a8731d0318d677
+Thread identity: THREAD_2
+Comment identity: 2
+Comment node identity: COMMENT_NODE_2
+Canonical source: https://github.com/owner/repo/pull/17#discussion_r2
 Repository-relative path: src/main.go
+Anchor start line: 7
+Anchor end line: 7
+Anchor side: RIGHT
+Anchor start side: RIGHT
+Anchor subject: LINE
+Original commit SHA: Unknown
+Comment commit SHA: 0123456789abcdef0123456789abcdef01234567
 Resolved (observed GitHub flag): Observed true
+Outdated (observed GitHub flag): Observed false
+Author reply observed: Observed false
+Reply enumeration coverage: Complete
+Range evidence coverage: Unknown
 Structural classification: Unknown
 File change between compared endpoints: Unknown
 Direct range overlap observed: Unknown
 Nearest changed old-line distance: Unknown
+Nearest changed old-line intervals: Unknown
 Changed old-line intervals: Unknown
 Insertion boundaries: Unknown
+Adjacent insertion observed: Unknown
 Patch verification: Unavailable
 Applicable reasons: Final head recheck failed, Review identities conflict, Original commit unavailable
+Provider: github_remote
+Algorithm version: remote-unified-v1
+Comparison semantics: endpoint_net_diff
+REST API version: 2026-03-10
+Commit relation: Unknown
+Comparison file-list coverage: Unknown
+Original blob identity: Unknown
+Head blob identity: Unknown
+Provenance head SHA: 0123456789abcdef0123456789abcdef01234567
+Evidence observed at: 2026-12-03T10:00:03Z
+Source endpoint identities: GraphQL review threads, REST review comments, REST pull request
+Semantic verification: Unknown
+Human review required: Yes

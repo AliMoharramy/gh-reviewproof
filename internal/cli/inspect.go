@@ -265,7 +265,8 @@ func finalizedFailureDiagnostic(finalized *app.FinalizedResult, budget invocatio
 		return contextDiagnostic(contextErr)
 	}
 	if finalized != nil {
-		for _, diagnostic := range finalized.Diagnostics() {
+		diagnostics := finalized.Diagnostics()
+		for _, diagnostic := range diagnostics {
 			switch diagnostic.Code {
 			case app.ConsistencyIssueFinalVisibilityUnavailable, app.ConsistencyIssueFinalVisibilityMismatch:
 				return "public visibility could not be confirmed; no report produced\n"
@@ -273,22 +274,55 @@ func finalizedFailureDiagnostic(finalized *app.FinalizedResult, budget invocatio
 				return "final pull request head could not be confirmed; no report produced\n"
 			case app.ConsistencyIssueFinalIdentityMismatch:
 				return "final pull request identity was inconsistent; no report produced\n"
-			case app.ConsistencyIssueInvalidAttempt, app.ConsistencyIssueInvocationAlreadyUsed:
-				return "inspection failed; no report produced\n"
 			}
 		}
-	}
-	if diagnosticSource, ok := budget.(interface {
-		Diagnostics() []github.RequestDiagnostic
-	}); ok {
-		diagnostics := diagnosticSource.Diagnostics()
-		for index := len(diagnostics) - 1; index >= 0; index-- {
-			if message := requestFailureDiagnostic(diagnostics[index]); message != "" {
-				return message
+		if len(diagnostics) == 1 && diagnostics[0].Code == app.ConsistencyIssueInvalidAttempt {
+			if request, ok := terminalInitialIdentityRequestFailure(finalized, budget); ok {
+				if message := requestFailureDiagnostic(request); message != "" {
+					return message
+				}
 			}
 		}
 	}
 	return "inspection failed; no report produced\n"
+}
+
+func terminalInitialIdentityRequestFailure(finalized *app.FinalizedResult, budget invocationBudgetOwner) (github.RequestDiagnostic, bool) {
+	if finalized == nil || budget == nil || finalized.Reportable() || finalized.Finalization() != app.FinalizationFatal {
+		return github.RequestDiagnostic{}, false
+	}
+	accounting := finalized.InvocationRequests()
+	if accounting.Count != 1 || accounting.Total < 1 || accounting.Total != budget.RequestCount() {
+		return github.RequestDiagnostic{}, false
+	}
+	attempt := accounting.Attempts[0]
+	if attempt.AttemptNumber != 1 || attempt.OrdinaryRequests != accounting.Total ||
+		attempt.FinalHeadInvocations != 0 || attempt.FinalHeadRequests != 0 ||
+		attempt.FinalVisibilityInvocations != 0 || attempt.FinalVisibilityRequests != 0 {
+		return github.RequestDiagnostic{}, false
+	}
+	diagnosticSource, ok := budget.(interface {
+		Diagnostics() []github.RequestDiagnostic
+	})
+	if !ok {
+		return github.RequestDiagnostic{}, false
+	}
+	diagnostics := diagnosticSource.Diagnostics()
+	if len(diagnostics) != 1 {
+		return github.RequestDiagnostic{}, false
+	}
+	value := diagnostics[0]
+	if value.Retries != 0 || (value.Operation != github.OperationRepository && value.Operation != github.OperationPullRequest) {
+		return github.RequestDiagnostic{}, false
+	}
+	switch value.ErrorClass {
+	case github.ErrorAuthenticationMissing, github.ErrorAuthenticationRejected, github.ErrorPermissionDenied,
+		github.ErrorNotFoundOrHidden, github.ErrorUnsupportedAPIVersion, github.ErrorUnsafeDestination,
+		github.ErrorUnsafeRedirect, github.ErrorTransportSecurity:
+		return value, true
+	default:
+		return github.RequestDiagnostic{}, false
+	}
 }
 
 func requestFailureDiagnostic(value github.RequestDiagnostic) string {

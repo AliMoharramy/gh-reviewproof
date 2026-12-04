@@ -6,7 +6,10 @@ import (
 	"strings"
 )
 
-var errHumanDocumentLimit = errors.New("human report exceeds the bounded display size")
+var (
+	errHumanDocumentLimit = errors.New("human report exceeds the bounded display size")
+	errHumanFieldLimit    = errors.New("human report field exceeds the bounded display size")
+)
 
 type humanRenderer struct {
 	document *boundedHumanDocument
@@ -57,8 +60,8 @@ func renderHuman(value Report, markdown bool) (string, error) {
 	} else {
 		renderer.field("Unresolved filter", "Disabled")
 	}
-	renderer.field("Global reasons", reasonList(value.Coverage.Reasons))
-	renderer.field("Global warnings", warningList(value.Coverage.Warnings))
+	renderer.listField("Global reasons", reasonList(value.Coverage.Reasons))
+	renderer.listField("Global warnings", warningList(value.Coverage.Warnings))
 	renderer.field("Semantic verification", "Unknown")
 	renderer.field("Human review required", "Yes")
 	renderer.field("Evidence limitation", "Structural observations compare immutable endpoints and do not establish merge safety")
@@ -100,11 +103,27 @@ func (renderer humanRenderer) field(label, value string) {
 	renderer.document.line(label + ": " + SanitizeTerminalText(value, maxHumanFieldBytes))
 }
 
+func (renderer humanRenderer) listField(label, value string) {
+	if len(value) > maxHumanFieldBytes {
+		renderer.document.err = errHumanFieldLimit
+		return
+	}
+	if renderer.markdown {
+		renderer.document.line("- **" + label + ":** " + markdownCodeSpanLiteral(value))
+		return
+	}
+	renderer.document.line(label + ": " + value)
+}
+
 // markdownInlineLiteral uses a trusted single-line code span so metadata can
 // never become a Markdown URL, heading, table cell, HTML element, or link. The
 // delimiter is longer than any bounded backtick run in the sanitized value.
 func markdownInlineLiteral(value string) string {
 	literal := SanitizeTerminalText(value, maxHumanFieldBytes)
+	return markdownCodeSpanLiteral(literal)
+}
+
+func markdownCodeSpanLiteral(literal string) string {
 	longestRun, currentRun := 0, 0
 	for _, r := range literal {
 		if r == '`' {
@@ -167,12 +186,12 @@ func (renderer humanRenderer) record(number int, value Record) {
 	renderer.field("File change between compared endpoints", humanNullableBool(value.Evidence.FileChanged))
 	renderer.field("Direct range overlap observed", humanNullableBool(value.Evidence.DirectOverlap))
 	renderer.field("Nearest changed old-line distance", nullableInt64(value.Evidence.NearestChangedOldLineDistance))
-	renderer.field("Nearest changed old-line intervals", intervalList(value.Evidence.NearestChangedOldLines))
-	renderer.field("Changed old-line intervals", intervalList(value.Evidence.ChangedOldRanges))
-	renderer.field("Insertion boundaries", integerList(value.Evidence.InsertionBoundaries))
+	renderer.listField("Nearest changed old-line intervals", intervalList(value.Evidence.NearestChangedOldLines))
+	renderer.listField("Changed old-line intervals", intervalList(value.Evidence.ChangedOldRanges))
+	renderer.listField("Insertion boundaries", integerList(value.Evidence.InsertionBoundaries))
 	renderer.field("Adjacent insertion observed", humanNullableBool(value.Evidence.AdjacentInsertion))
 	renderer.field("Patch verification", patchVerificationLabel(value.Evidence.PatchVerification))
-	renderer.field("Applicable reasons", reasonList(value.Coverage.Reasons))
+	renderer.listField("Applicable reasons", reasonList(value.Coverage.Reasons))
 	renderer.field("Provider", string(value.Provenance.Provider))
 	renderer.field("Algorithm version", string(value.Provenance.AlgorithmVersion))
 	renderer.field("Comparison semantics", string(value.Provenance.ComparisonType))
@@ -183,7 +202,7 @@ func (renderer humanRenderer) record(number int, value Record) {
 	renderer.field("Head blob identity", humanNullableString(value.Provenance.HeadBlob))
 	renderer.field("Provenance head SHA", value.Provenance.HeadSHA)
 	renderer.field("Evidence observed at", value.Provenance.ObservedAt)
-	renderer.field("Source endpoint identities", sourceList(value.Provenance.Sources))
+	renderer.listField("Source endpoint identities", sourceList(value.Provenance.Sources))
 	renderer.field("Semantic verification", "Unknown")
 	renderer.field("Human review required", "Yes")
 }
@@ -191,6 +210,9 @@ func (renderer humanRenderer) record(number int, value Record) {
 func humanNullableString(value Nullable[string]) string {
 	if !value.Known {
 		return "Unknown"
+	}
+	if value.Value == "Unknown" {
+		return `"Unknown"`
 	}
 	return value.Value
 }
@@ -239,20 +261,10 @@ func intervalList(value Nullable[[]LineInterval]) string {
 	if len(value.Value) == 0 {
 		return "None observed (0 intervals)"
 	}
-	var output strings.Builder
-	limit := min(len(value.Value), maxHumanListItems)
-	for index := 0; index < limit; index++ {
-		if index > 0 {
-			output.WriteString(", ")
-		}
-		output.WriteByte('[')
-		output.WriteString(strconv.FormatInt(value.Value[index][0], 10))
-		output.WriteString("–")
-		output.WriteString(strconv.FormatInt(value.Value[index][1], 10))
-		output.WriteByte(']')
-	}
-	appendOmittedListCount(&output, len(value.Value), limit, "intervals")
-	return output.String()
+	return boundedHumanList(len(value.Value), "intervals", func(index int) string {
+		return "[" + strconv.FormatInt(value.Value[index][0], 10) + "–" +
+			strconv.FormatInt(value.Value[index][1], 10) + "]"
+	})
 }
 
 func integerList(value Nullable[[]int64]) string {
@@ -262,37 +274,55 @@ func integerList(value Nullable[[]int64]) string {
 	if len(value.Value) == 0 {
 		return "None observed (0 boundaries)"
 	}
-	var output strings.Builder
-	limit := min(len(value.Value), maxHumanListItems)
-	for index := 0; index < limit; index++ {
-		if index > 0 {
-			output.WriteString(", ")
-		}
-		output.WriteString(strconv.FormatInt(value.Value[index], 10))
+	return boundedHumanList(len(value.Value), "boundaries", func(index int) string {
+		return strconv.FormatInt(value.Value[index], 10)
+	})
+}
+
+func boundedHumanList(total int, itemName string, item func(int) string) string {
+	if total <= 0 || item == nil {
+		return ""
 	}
-	appendOmittedListCount(&output, len(value.Value), limit, "boundaries")
+	var output strings.Builder
+	limit := min(total, maxHumanListItems)
+	shown := 0
+	for index := 0; index < limit; index++ {
+		value := item(index)
+		separator := ""
+		if shown > 0 {
+			separator = ", "
+		}
+		omittedSuffix := humanListOmissionSuffix(total, shown+1, itemName)
+		if output.Len()+len(separator)+len(value)+len(omittedSuffix) > maxHumanFieldBytes {
+			break
+		}
+		output.WriteString(separator)
+		output.WriteString(value)
+		shown++
+	}
+	if shown < total {
+		output.WriteString(humanListOmissionSuffix(total, shown, itemName))
+	}
 	return output.String()
 }
 
-func appendOmittedListCount(output *strings.Builder, total, shown int, itemName string) {
-	if total > shown {
-		output.WriteString("; showing ")
-		output.WriteString(strconv.Itoa(shown))
-		output.WriteString(" of ")
-		output.WriteString(strconv.Itoa(total))
-		output.WriteString(" ")
-		output.WriteString(itemName)
-		output.WriteString("; ")
-		output.WriteString(strconv.Itoa(total - shown))
-		output.WriteString(" omitted")
+func humanListOmissionSuffix(total, shown int, itemName string) string {
+	if total <= shown {
+		return ""
 	}
+	prefix := "; "
+	if shown == 0 {
+		prefix = ""
+	}
+	return prefix + "showing " + strconv.Itoa(shown) + " of " + strconv.Itoa(total) + " " +
+		itemName + "; " + strconv.Itoa(total-shown) + " omitted"
 }
 
 func reasonList(values []Reason) string {
 	if len(values) == 0 {
 		return "None"
 	}
-	return boundedLabelList(len(values), maxHumanListItems, "reasons", func(index int) string {
+	return boundedHumanList(len(values), "reasons", func(index int) string {
 		return reasonLabel(values[index])
 	})
 }
@@ -301,7 +331,7 @@ func warningList(values []Warning) string {
 	if len(values) == 0 {
 		return "None"
 	}
-	return boundedLabelList(len(values), maxHumanListItems, "warnings", func(index int) string {
+	return boundedHumanList(len(values), "warnings", func(index int) string {
 		return warningLabel(values[index])
 	})
 }
@@ -310,22 +340,9 @@ func sourceList(values []Source) string {
 	if len(values) == 0 {
 		return "None recorded (0 sources)"
 	}
-	return boundedLabelList(len(values), maxHumanListItems, "sources", func(index int) string {
+	return boundedHumanList(len(values), "sources", func(index int) string {
 		return sourceLabel(values[index])
 	})
-}
-
-func boundedLabelList(total, maximum int, itemName string, label func(int) string) string {
-	limit := min(total, maximum)
-	var output strings.Builder
-	for index := 0; index < limit; index++ {
-		if index > 0 {
-			output.WriteString(", ")
-		}
-		output.WriteString(label(index))
-	}
-	appendOmittedListCount(&output, total, limit, itemName)
-	return output.String()
 }
 
 func reportStatusLabel(value ReportStatus) string {

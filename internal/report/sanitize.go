@@ -65,6 +65,8 @@ func sanitizeLiteral(value string, maxBytes int, markdown bool) string {
 
 func escapedRune(r rune) string {
 	switch r {
+	case '\\':
+		return `\\`
 	case '\n':
 		return `\n`
 	case '\r':

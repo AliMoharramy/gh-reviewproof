@@ -33,61 +33,22 @@ func TestHumanRendererGoldenSnapshots(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			actual = humanGoldenSnapshot(actual)
 			goldenPath := filepath.Join("testdata", "c19", test.name+".txt")
+			if os.Getenv("UPDATE_C19_HUMAN_GOLDENS") == "1" {
+				if err := os.WriteFile(goldenPath, []byte(actual), 0o644); err != nil {
+					t.Fatalf("update full human golden %s: %v", goldenPath, err)
+				}
+			}
 			want, err := os.ReadFile(goldenPath)
 			if err != nil {
 				t.Errorf("missing reviewed human golden %s; snapshot follows:\n%s", goldenPath, actual)
 				return
 			}
-			if string(want) != actual {
+			if !reflect.DeepEqual(string(want), actual) {
 				t.Errorf("human output differs from %s\n--- got ---\n%s\n--- want ---\n%s", goldenPath, actual, want)
 			}
 		})
 	}
-}
-
-func humanGoldenSnapshot(output string) string {
-	selected := map[string]bool{
-		"Tool version": true, "Schema version": true, "Repository": true, "Pull request": true,
-		"Canonical PR source": true, "PR state": true, "Pinned head SHA": true, "Rechecked head SHA": true,
-		"Capture interval": true, "Report coverage": true, "REST review-comment coverage": true,
-		"Review-thread enumeration": true, "Head consistency": true, "Observed logical records": true,
-		"Selected records": true, "Omitted records": true, "Unresolved filter": true, "Global reasons": true,
-		"Semantic verification": true, "Human review required": true, "Stable record ID": true,
-		"Repository-relative path": true, "Resolved (observed GitHub flag)": true,
-		"Structural classification": true, "File change between compared endpoints": true,
-		"Direct range overlap observed": true, "Nearest changed old-line distance": true,
-		"Changed old-line intervals": true, "Insertion boundaries": true, "Patch verification": true,
-		"Applicable reasons": true,
-	}
-	var lines []string
-	inRecords := false
-	for _, line := range strings.Split(output, "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		if line == "Selected records" || line == "## Selected records" {
-			inRecords = true
-		}
-		if strings.HasPrefix(line, "#") || line == "ReviewProof evidence report" ||
-			line == "Coverage and limitations" || line == "Selected records" || line == "No records are selected." {
-			lines = append(lines, line)
-			continue
-		}
-		var label string
-		if strings.HasPrefix(line, "- **") {
-			if end := strings.Index(line, ":**"); end > len("- **") {
-				label = line[len("- **"):end]
-			}
-		} else if end := strings.Index(line, ": "); end > 0 {
-			label = line[:end]
-		}
-		if selected[label] && !(inRecords && (label == "Semantic verification" || label == "Human review required")) {
-			lines = append(lines, line)
-		}
-	}
-	return strings.Join(lines, "\n") + "\n"
 }
 
 func buildHumanMixedReport(t *testing.T) Report {

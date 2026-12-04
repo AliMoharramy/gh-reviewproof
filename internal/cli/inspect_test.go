@@ -758,9 +758,18 @@ type syntheticInspectCounters struct {
 	restartPerformed               bool
 	provider                       *syntheticProvider
 	rows                           []syntheticReviewRow
+	attemptRows                    [][]syntheticReviewRow
+	requestDiagnostics             []github.RequestDiagnostic
+	retained                       *syntheticRetainedLedger
+	accounting                     app.InvocationRequestAccounting
 	failVisibility                 bool
 	failHeadRecheck                bool
+	failFinalHeadCall              int
 	failInitialAcquisition         bool
+	initialAcquisitionFailure      ports.AcquisitionFailureKind
+	initialFailureOperation        github.Operation
+	priorRecoverableRequestCount   int
+	invalidInitialIdentity         bool
 	cancelDuringInitialAcquisition bool
 	acquisitionStarted             chan struct{}
 	partialCollections             bool
@@ -774,6 +783,7 @@ type syntheticReviewRow struct {
 	resolved       domain.Observation[bool]
 	outdated       domain.Observation[bool]
 	hasAuthorReply bool
+	evidence       *syntheticEvidenceFixture
 }
 
 func syntheticMixedReviewRows() []syntheticReviewRow {
@@ -793,7 +803,7 @@ func syntheticKnownReviewRows() []syntheticReviewRow {
 
 func syntheticInspectRuntime(t *testing.T) (inspectRuntime, *syntheticInspectCounters) {
 	t.Helper()
-	counters := &syntheticInspectCounters{}
+	counters := &syntheticInspectCounters{retained: newSyntheticRetainedLedger(32 << 20)}
 	runtime := testInspectRuntime()
 	runtime.authenticate = func(ctx context.Context) (github.Credential, error) {
 		counters.auth.Add(1)
@@ -808,7 +818,7 @@ func syntheticInspectRuntime(t *testing.T) (inspectRuntime, *syntheticInspectCou
 			deadline: deadline,
 			comments: ports.NewReviewCommentAdmission(),
 			threads:  ports.NewReviewThreadAdmission(),
-			counters: counters,
+			counters: counters, retained: counters.retained,
 		}, nil
 	}
 	runtime.compose = func(_ github.Credential, budget invocationBudgetOwner) (inspectionCoordinator, error) {
@@ -828,18 +838,28 @@ func syntheticInspectRuntime(t *testing.T) (inspectRuntime, *syntheticInspectCou
 		provider.failVisibility = counters.failVisibility
 		provider.changeHead = counters.changeHead
 		provider.failHeadRecheck = counters.failHeadRecheck
+		provider.failFinalHeadCall = counters.failFinalHeadCall
 		provider.failInitialAcquisition = counters.failInitialAcquisition
+		provider.initialAcquisitionFailure = counters.initialAcquisitionFailure
+		provider.initialFailureOperation = counters.initialFailureOperation
+		provider.priorRecoverableRequestCount = counters.priorRecoverableRequestCount
+		provider.invalidInitialIdentity = counters.invalidInitialIdentity
 		provider.cancelDuringInitialAcquisition = counters.cancelDuringInitialAcquisition
 		provider.acquisitionStarted = counters.acquisitionStarted
 		provider.partialCollections = counters.partialCollections
 		provider.allowRestart = counters.allowRestart
 		provider.persistentHeadChange = counters.persistentHeadChange
 		provider.rows = append([]syntheticReviewRow(nil), counters.rows...)
+		provider.attemptRows = cloneSyntheticAttemptRows(counters.attemptRows)
+		if len(provider.attemptRows) == 0 {
+			provider.attemptRows = [][]syntheticReviewRow{provider.rows, provider.rows}
+		}
 		counters.provider = provider
 		shared.provider = provider
 		dependencies := app.InspectDependencies{
 			PRSource: provider, ReviewComments: provider, ReviewThreads: provider,
-			Comparisons: provider, Blobs: provider, Admission: syntheticReconciliationAdmission{},
+			Comparisons: provider, Blobs: provider,
+			Admission:  syntheticReconciliationAdmission{ledger: counters.retained},
 			Invocation: shared, Clock: &syntheticInspectClock{},
 		}
 		coordinator, err := app.NewConsistencyCoordinator(app.ConsistencyDependencies{Inspect: dependencies, FinalSource: provider})
@@ -870,6 +890,7 @@ type syntheticInvocationBudget struct {
 	attempt  atomic.Int32
 	provider *syntheticProvider
 	counters *syntheticInspectCounters
+	retained *syntheticRetainedLedger
 	released atomic.Bool
 }
 
@@ -891,41 +912,24 @@ func (budget *syntheticInvocationBudget) BeginNextAttempt(ctx context.Context, _
 	}
 	return nil
 }
+func (budget *syntheticInvocationBudget) Diagnostics() []github.RequestDiagnostic {
+	return append([]github.RequestDiagnostic(nil), budget.counters.requestDiagnostics...)
+}
 func (budget *syntheticInvocationBudget) Release() {
 	if budget == nil || !budget.released.CompareAndSwap(false, true) {
 		return
 	}
-	expectedAttempts := int64(budget.AttemptIndex() + 1)
-	expectedThreads := int64(len(budget.providerRows())) * expectedAttempts
-	expectedComments := expectedThreads*2 + int64(budget.replyCount())*expectedAttempts
-	if budget.provider != nil && budget.provider.failInitialAcquisition {
-		expectedThreads = 0
-		expectedComments = 0
-	}
+	used, reservations, releases, peak := budget.retained.snapshot()
 	if budget.provider == nil || budget.provider.viewReleases.Load() != budget.provider.viewCreations.Load() ||
-		budget.comments.Admitted() != uint64(expectedComments) || budget.threads.Admitted() != uint64(expectedThreads) ||
-		budget.counters.finalized == nil || len(budget.counters.finalized.Diagnostics()) != 0 {
+		budget.comments.Admitted() != budget.provider.expectedCommentAdmissions.Load() ||
+		budget.threads.Admitted() != budget.provider.expectedThreadAdmissions.Load() ||
+		used != 0 || reservations != releases || budget.counters.finalized == nil ||
+		budget.counters.finalized.Reportable() || budget.counters.finalized.Finalization() != app.FinalizationUnknown ||
+		budget.counters.accounting.Total != int(budget.requests.Load()) || peak > budget.retained.limit {
 		budget.counters.budgetReleased.Add(-1000)
 		return
 	}
 	budget.counters.budgetReleased.Add(1)
-}
-
-func (budget *syntheticInvocationBudget) providerRows() []syntheticReviewRow {
-	if budget == nil || budget.provider == nil {
-		return nil
-	}
-	return budget.provider.rows
-}
-
-func (budget *syntheticInvocationBudget) replyCount() int {
-	count := 0
-	for _, row := range budget.providerRows() {
-		if row.hasAuthorReply {
-			count++
-		}
-	}
-	return count
 }
 
 type syntheticInspectClock struct{ calls atomic.Int64 }
@@ -944,10 +948,12 @@ func (coordinator syntheticTrackingCoordinator) Inspect(ctx context.Context, tar
 	coordinator.counters.finalized = result
 	coordinator.counters.attemptCount = result.AttemptCount()
 	coordinator.counters.restartPerformed = result.RestartPerformed()
+	coordinator.counters.accounting = result.InvocationRequests()
 	return result
 }
 
 type syntheticProvider struct {
+	t                              testing.TB
 	target                         domain.Target
 	repository                     ports.PublicRepositoryIdentity
 	identity                       ports.PRIdentity
@@ -957,9 +963,19 @@ type syntheticProvider struct {
 	viewReleases                   atomic.Int32
 	finalHeadCalls                 atomic.Int32
 	rows                           []syntheticReviewRow
+	attemptRows                    [][]syntheticReviewRow
+	expectedCommentAdmissions      atomic.Uint64
+	expectedThreadAdmissions       atomic.Uint64
+	comparisonCalls                atomic.Int32
+	fileCalls                      atomic.Int32
 	failVisibility                 bool
 	failHeadRecheck                bool
+	failFinalHeadCall              int
 	failInitialAcquisition         bool
+	initialAcquisitionFailure      ports.AcquisitionFailureKind
+	initialFailureOperation        github.Operation
+	priorRecoverableRequestCount   int
+	invalidInitialIdentity         bool
 	cancelDuringInitialAcquisition bool
 	acquisitionStarted             chan struct{}
 	partialCollections             bool
@@ -1004,13 +1020,13 @@ func newSyntheticProvider(t *testing.T, target domain.Target, budget *syntheticI
 		return nil, err
 	}
 	return &syntheticProvider{
-		target: target, repository: repository, identity: identity, restartIdentity: restartIdentity, budget: budget,
+		t: t, target: target, repository: repository, identity: identity, restartIdentity: restartIdentity, budget: budget,
 	}, nil
 }
 
 func (provider *syntheticProvider) GetPR(ctx context.Context, target domain.Target) (ports.PRIdentity, error) {
-	provider.budget.requests.Add(2)
 	if target != provider.target {
+		provider.budget.requests.Add(1)
 		return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
 	if provider.cancelDuringInitialAcquisition {
@@ -1019,7 +1035,23 @@ func (provider *syntheticProvider) GetPR(ctx context.Context, target domain.Targ
 		return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailureCanceled)
 	}
 	if provider.failInitialAcquisition {
-		return ports.PRIdentity{}, ports.NewAcquisitionError(ports.FailureAuthenticationRejected)
+		failure := provider.initialAcquisitionFailure
+		if failure == "" {
+			failure = ports.FailureAuthenticationRejected
+		}
+		if provider.initialFailureOperation == github.OperationPullRequest {
+			provider.budget.requests.Add(2)
+		} else {
+			provider.budget.requests.Add(1)
+		}
+		return ports.PRIdentity{}, ports.NewAcquisitionError(failure)
+	}
+	if provider.priorRecoverableRequestCount > 0 {
+		provider.budget.requests.Add(int64(provider.priorRecoverableRequestCount))
+	}
+	provider.budget.requests.Add(2)
+	if provider.invalidInitialIdentity {
+		return ports.PRIdentity{}, nil
 	}
 	if provider.budget.AttemptIndex() == 1 {
 		return provider.restartIdentity, nil
@@ -1032,7 +1064,7 @@ func (provider *syntheticProvider) GetFinalPR(_ context.Context, target domain.T
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureInvalidTarget)
 	}
 	call := provider.finalHeadCalls.Add(1)
-	if provider.failHeadRecheck {
+	if provider.failHeadRecheck || provider.failFinalHeadCall > 0 && int(call) == provider.failFinalHeadCall {
 		return ports.PRObservation{}, ports.NewAcquisitionError(ports.FailureTransientTransport)
 	}
 	finalHead := provider.identity.HeadSHA()
@@ -1061,49 +1093,58 @@ func (provider *syntheticProvider) GetFinalRepository(_ context.Context, target 
 	return provider.repository, nil
 }
 func (provider *syntheticProvider) ListReviewComments(_ context.Context, identity ports.PRIdentity) (ports.ReviewCommentsView, error) {
-	return provider.commentsView(identity), nil
+	return provider.commentsView(identity)
 }
 func (provider *syntheticProvider) ListReviewCommentsWithAdmission(_ context.Context, identity ports.PRIdentity, admission ports.ReviewCommentAdmission) (ports.ReviewCommentsView, error) {
 	provider.budget.requests.Add(1)
-	for range provider.rows {
+	rows := provider.rowsFor(identity)
+	for range rows {
 		if admission.Admit() != ports.ReviewCommentAdmissionAdmitted {
-			return provider.commentsView(identity), ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+			view, err := provider.commentsView(identity)
+			if err != nil {
+				return nil, err
+			}
+			return view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
+		provider.expectedCommentAdmissions.Add(1)
 	}
-	return provider.commentsView(identity), nil
+	return provider.commentsView(identity)
 }
 func (provider *syntheticProvider) ListReviewThreads(_ context.Context, identity ports.PRIdentity) (ports.ReviewThreadsView, error) {
-	return provider.threadsView(identity), nil
+	return provider.threadsView(identity)
 }
 func (provider *syntheticProvider) ListReviewThreadsWithAdmission(_ context.Context, identity ports.PRIdentity, _ ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
-	return provider.threadsView(identity), nil
+	return provider.threadsView(identity)
 }
 func (provider *syntheticProvider) ListReviewThreadsWithAdmissions(_ context.Context, identity ports.PRIdentity,
 	threadAdmission ports.ReviewThreadAdmission, commentAdmission ports.ReviewCommentAdmission) (ports.ReviewThreadsView, error) {
 	provider.budget.requests.Add(1)
-	for _, row := range provider.rows {
+	for _, row := range provider.rowsFor(identity) {
 		if threadAdmission.Admit() != ports.ReviewThreadAdmissionAdmitted {
-			return provider.threadsView(identity), ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+			view, err := provider.threadsView(identity)
+			if err != nil {
+				return nil, err
+			}
+			return view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
+		provider.expectedThreadAdmissions.Add(1)
 		commentCount := 1
 		if row.hasAuthorReply {
 			commentCount++
 		}
 		for range commentCount {
 			if commentAdmission.Admit() != ports.ReviewCommentAdmissionAdmitted {
-				return provider.threadsView(identity), ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+				view, err := provider.threadsView(identity)
+				if err != nil {
+					return nil, err
+				}
+				return view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 			}
+			provider.expectedCommentAdmissions.Add(1)
 		}
 	}
-	return provider.threadsView(identity), nil
+	return provider.threadsView(identity)
 }
-func (provider *syntheticProvider) Compare(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.SHA) (ports.ComparisonView, error) {
-	return nil, nil
-}
-func (provider *syntheticProvider) ReadFile(context.Context, ports.PublicRepositoryIdentity, domain.SHA, domain.RepoPath) (ports.FileVersion, error) {
-	return nil, nil
-}
-func (provider *syntheticProvider) SupportsImmutableTreeCache() bool { return true }
 
 func (provider *syntheticProvider) collectionProvenance(identity ports.PRIdentity) ports.ReviewCollectionProvenance {
 	started := identity.ObservedAt()
@@ -1112,56 +1153,49 @@ func (provider *syntheticProvider) collectionProvenance(identity ports.PRIdentit
 		PinnedObservedAt: identity.ObservedAt(), CaptureStartedAt: started, CaptureFinishedAt: started.Add(time.Second),
 	}
 }
-func (provider *syntheticProvider) commentsView(identity ports.PRIdentity) *syntheticCommentsView {
-	provider.viewCreations.Add(1)
-	path, _ := domain.NewRepoPath("src/main.go")
+func (provider *syntheticProvider) commentsView(identity ports.PRIdentity) (*syntheticCommentsView, error) {
 	reviewer, _ := ports.NewAuthorLogin("reviewer")
-	items := make([]ports.ReviewCommentObservation, 0, len(provider.rows))
-	for index, row := range provider.rows {
-		line := int64(index + 1)
-		lineRange, _ := domain.NewLineRange(int(line), int(line))
+	rows := provider.rowsFor(identity)
+	items := make([]ports.ReviewCommentObservation, 0, len(rows))
+	for index, row := range rows {
+		anchor := syntheticReviewAnchor(identity, row, index)
 		items = append(items, ports.ReviewCommentObservation{
 			RESTID:    domain.KnownObservation(row.commentID),
 			NodeID:    domain.KnownObservation("COMMENT_NODE_" + row.commentID),
 			Relation:  ports.ReviewCommentRelationRoot,
 			Author:    domain.KnownObservation(reviewer),
 			CreatedAt: domain.KnownObservation(identity.ObservedAt().Add(time.Duration(index+1) * time.Minute)),
-			Anchor: ports.ReviewCommentAnchor{Fields: domain.AnchorObservation{
-				OriginalCommit:    domain.MissingObservation[domain.SHA](),
-				CommentCommit:     domain.KnownObservation(identity.HeadSHA()),
-				Path:              domain.KnownObservation(path),
-				Side:              domain.KnownObservation(domain.SideRight),
-				StartSide:         domain.KnownObservation(domain.SideRight),
-				Subject:           domain.KnownObservation(domain.SubjectLine),
-				OriginalLine:      domain.KnownObservation(line),
-				OriginalStartLine: domain.KnownObservation(line),
-				Range:             domain.KnownObservation(lineRange),
-			}, DiffHunk: domain.MissingObservation[string]()},
+			Anchor:    anchor,
 		})
 	}
-	return &syntheticCommentsView{provider: provider, identity: identity, items: items}
-}
-func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) *syntheticThreadsView {
+	lease, err := provider.reserveSyntheticView(int64(128 + len(items)*256))
+	if err != nil {
+		return nil, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+	}
 	provider.viewCreations.Add(1)
-	path, _ := domain.NewRepoPath("src/main.go")
+	return &syntheticCommentsView{provider: provider, identity: identity, items: items, lease: lease}, nil
+}
+func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*syntheticThreadsView, error) {
 	reviewer, _ := ports.NewAuthorLogin("reviewer")
 	owner, _ := ports.NewAuthorLogin("owner")
-	threads := make([]ports.ReviewThreadObservation, 0, len(provider.rows))
-	comments := make([]ports.ReviewThreadCommentObservation, 0, len(provider.rows)*2)
-	for index, row := range provider.rows {
-		line := int64(index + 1)
+	rows := provider.rowsFor(identity)
+	threads := make([]ports.ReviewThreadObservation, 0, len(rows))
+	comments := make([]ports.ReviewThreadCommentObservation, 0, len(rows)*2)
+	for index, row := range rows {
+		anchor := syntheticReviewAnchor(identity, row, index)
+		fields := anchor.Fields
 		threadID := "THREAD_" + row.commentID
 		rootNodeID := "COMMENT_NODE_" + row.commentID
 		threads = append(threads, ports.ReviewThreadObservation{
 			NodeID:            domain.KnownObservation(threadID),
 			Resolved:          row.resolved,
 			Outdated:          row.outdated,
-			Path:              domain.KnownObservation(path),
+			Path:              fields.Path,
 			SubjectType:       domain.KnownObservation("LINE"),
 			DiffSide:          domain.KnownObservation("RIGHT"),
 			StartDiffSide:     domain.KnownObservation("RIGHT"),
-			OriginalLine:      domain.KnownObservation(line),
-			OriginalStartLine: domain.KnownObservation(line),
+			OriginalLine:      fields.OriginalLine,
+			OriginalStartLine: fields.OriginalStartLine,
 		})
 		createdAt := identity.ObservedAt().Add(time.Duration(index+1) * time.Minute)
 		comments = append(comments, ports.ReviewThreadCommentObservation{
@@ -1183,7 +1217,12 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) *synth
 			})
 		}
 	}
-	return &syntheticThreadsView{provider: provider, identity: identity, threads: threads, comments: comments}
+	lease, err := provider.reserveSyntheticView(int64(128 + len(threads)*256 + len(comments)*192))
+	if err != nil {
+		return nil, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
+	}
+	provider.viewCreations.Add(1)
+	return &syntheticThreadsView{provider: provider, identity: identity, threads: threads, comments: comments, lease: lease}, nil
 }
 
 type syntheticCommentsView struct {
@@ -1191,6 +1230,7 @@ type syntheticCommentsView struct {
 	identity ports.PRIdentity
 	released atomic.Bool
 	items    []ports.ReviewCommentObservation
+	lease    ports.ReconciliationLease
 }
 
 func (view *syntheticCommentsView) Retained() bool { return !view.released.Load() }
@@ -1221,6 +1261,7 @@ func (view *syntheticCommentsView) ObservationAt(index int) (ports.ReviewComment
 func (view *syntheticCommentsView) Release() {
 	if view.released.CompareAndSwap(false, true) {
 		view.items = nil
+		view.lease.Release()
 		view.provider.viewReleases.Add(1)
 	}
 }
@@ -1231,6 +1272,7 @@ type syntheticThreadsView struct {
 	released atomic.Bool
 	threads  []ports.ReviewThreadObservation
 	comments []ports.ReviewThreadCommentObservation
+	lease    ports.ReconciliationLease
 }
 
 func (view *syntheticThreadsView) Retained() bool { return !view.released.Load() }
@@ -1297,33 +1339,19 @@ func (view *syntheticThreadsView) Release() {
 	if view.released.CompareAndSwap(false, true) {
 		view.threads = nil
 		view.comments = nil
+		view.lease.Release()
 		view.provider.viewReleases.Add(1)
 	}
 }
 
-type syntheticReconciliationAdmission struct{}
+type syntheticReconciliationAdmission struct{ ledger *syntheticRetainedLedger }
 
-func (syntheticReconciliationAdmission) Reserve(size int64) (ports.ReconciliationLease, error) {
-	if size < 0 || size > 32<<20 {
+func (admission syntheticReconciliationAdmission) Reserve(size int64) (ports.ReconciliationLease, error) {
+	if admission.ledger == nil {
 		return nil, ports.ErrReconciliationAdmission
 	}
-	return &syntheticReconciliationLease{size: size}, nil
+	return admission.ledger.Reserve(size)
 }
-
-type syntheticReconciliationLease struct {
-	size int64
-	used atomic.Bool
-}
-
-func (lease *syntheticReconciliationLease) Grow(size int64) error {
-	if lease.used.Load() || size < 0 || size > (32<<20)-lease.size {
-		return ports.ErrReconciliationAdmission
-	}
-	lease.size += size
-	return nil
-}
-func (lease *syntheticReconciliationLease) Release()    { lease.used.Store(true) }
-func (lease *syntheticReconciliationLease) Size() int64 { return lease.size }
 
 func TestOfflineExecutableEntryPoint(t *testing.T) {
 	directory := t.TempDir()
