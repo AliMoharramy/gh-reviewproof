@@ -155,7 +155,8 @@ func (report Report) Validate() error {
 			return invalid(path+".record_id", "must be unique")
 		}
 		seenIDs[record.RecordID] = struct{}{}
-		if err := validateRecord(*record, path, report.Repository, report.PullRequest, report.HeadSHA, coverage.HeadConsistency, coverage.UnresolvedFilter); err != nil {
+		if err := validateRecord(*record, path, report.Repository, report.PullRequest, report.HeadSHA,
+			coverage.HeadConsistency, coverage.UnresolvedFilter, i+1); err != nil {
 			return err
 		}
 		if containsReason(coverage.Reasons, ReasonMissingAuthor) && record.PlatformState.AuthorReplyObserved.Known {
@@ -196,7 +197,8 @@ func (report Report) Validate() error {
 	return nil
 }
 
-func validateRecord(record Record, path, repository string, pullRequest int32, headSHA string, headConsistency HeadConsistency, unresolvedFilter bool) error {
+func validateRecord(record Record, path, repository string, pullRequest int32, headSHA string,
+	headConsistency HeadConsistency, unresolvedFilter bool, recordOrdinal int) error {
 	if record.RecordID == "" {
 		return invalid(path+".record_id", "must be nonempty")
 	}
@@ -250,7 +252,7 @@ func validateRecord(record Record, path, repository string, pullRequest int32, h
 	if record.Coverage.RangeEvidence != CoverageComplete && len(record.Coverage.Reasons) == 0 {
 		return invalid(path+".coverage.reasons", "must identify why range evidence is incomplete")
 	}
-	if err := validateEvidence(record, path, headConsistency); err != nil {
+	if err := validateEvidence(record, path, headConsistency, recordOrdinal); err != nil {
 		return err
 	}
 	if containsReason(record.Coverage.Reasons, ReasonComparisonTruncated) &&
@@ -317,7 +319,7 @@ func validateAnchor(anchor Anchor, path string) error {
 	return nil
 }
 
-func validateEvidence(record Record, path string, headConsistency HeadConsistency) error {
+func validateEvidence(record Record, path string, headConsistency HeadConsistency, recordOrdinal int) error {
 	evidence := record.Evidence
 	evidencePath := path + ".evidence"
 	if !oneOf(evidence.Classification, ClassificationRangeOverlap, ClassificationAdjacentInsert, ClassificationChangeElsewhere, ClassificationFileUnchanged, ClassificationFileRenamed, ClassificationFileRemoved, ClassificationUnknown) {
@@ -410,7 +412,10 @@ func validateEvidence(record Record, path string, headConsistency HeadConsistenc
 	}
 	for _, reason := range record.Coverage.Reasons {
 		if !reasonIndependentOfRangeEvidence(reason) {
-			return invalid(path+".coverage.reasons", "limitation %q is incompatible with definitive range evidence", reason)
+			return NewDiagnosticError(DiagnosticInfo{Stage: DiagnosticStageReportValidation,
+				InvariantID: DiagnosticIDRecordDefinitiveReasonIncompatible, RecordOrdinal: recordOrdinal,
+				Class: evidence.Classification, Reason: reason},
+				invalid(path+".coverage.reasons", "limitation %q is incompatible with definitive range evidence", reason))
 		}
 	}
 	if !oneOf(record.Provenance.Relation, RelationAncestor, RelationIdentical) {

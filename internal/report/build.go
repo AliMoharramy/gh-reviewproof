@@ -20,10 +20,18 @@ var (
 // Build converts a retained, reportable result into a detached, validated
 // schema DTO. The result must remain valid for the duration of this call. Build
 // neither mutates nor releases it, and checks its lifetime again before return.
-func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Report, error) {
+func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (output Report, buildErr error) {
 	var zero Report
+	stage := DiagnosticStageReportMapping
+	diagnosticID := DiagnosticIDReportMappingFailed
+	recordOrdinal := 0
+	defer func() {
+		buildErr = withBuildDiagnostic(buildErr, DiagnosticInfo{Stage: stage, InvariantID: diagnosticID,
+			RecordOrdinal: recordOrdinal})
+	}()
 	if result == nil || !result.Reportable() || !result.FinalPublicVisibilityConfirmed() {
-		return zero, ErrBuildNotReportable
+		return zero, NewDiagnosticError(DiagnosticInfo{Stage: DiagnosticStageReportInput,
+			InvariantID: DiagnosticIDReportInputNotReportable}, ErrBuildNotReportable)
 	}
 	if toolVersion == "" || !utf8.ValidString(toolVersion) {
 		return zero, ErrBuildInvariant
@@ -125,18 +133,21 @@ func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Re
 		if !exists {
 			return zero, ErrBuildNotReportable
 		}
+		stage, diagnosticID, recordOrdinal = DiagnosticStageRecordMapping, DiagnosticIDRecordMappingFailed, index+1
 		built, err := mapRecord(attemptRecord, identity, head, result.HeadConsistency(), finishedAt)
 		if err != nil {
 			return zero, err
 		}
 		fullRecords = append(fullRecords, built)
 	}
+	stage, diagnosticID, recordOrdinal = DiagnosticStageCollectionReasons, DiagnosticIDCollectionReasonMappingFailed, 0
 	if err := mapCollectionIssues(fullRecords, collections.Issues, coverageReasons); err != nil {
 		return zero, err
 	}
 	if err := addUnmaterializedReconciliationReasons(coverageReasons, result.ReconciliationIssues(), counts); err != nil {
 		return zero, err
 	}
+	stage, diagnosticID, recordOrdinal = DiagnosticStageReportMapping, DiagnosticIDReportMappingFailed, 0
 	if err := assignRecordIDs(fullRecords); err != nil {
 		return zero, err
 	}
@@ -201,13 +212,28 @@ func Build(result *app.FinalizedResult, toolVersion string, unresolved bool) (Re
 		},
 		Records: selected,
 	}
+	stage, diagnosticID = DiagnosticStageReportValidation, DiagnosticIDReportValidationFailed
 	if err := report.Validate(); err != nil {
+		if diagnostic, ok := DiagnosticFromError(err); ok {
+			return zero, NewDiagnosticError(diagnostic, ErrBuildInvariant)
+		}
 		return zero, ErrBuildInvariant
 	}
 	if !result.Reportable() {
-		return zero, ErrBuildNotReportable
+		return zero, NewDiagnosticError(DiagnosticInfo{Stage: DiagnosticStageReportMapping,
+			InvariantID: DiagnosticIDReportMappingFailed}, ErrBuildNotReportable)
 	}
 	return report, nil
+}
+
+func withBuildDiagnostic(err error, info DiagnosticInfo) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := DiagnosticFromError(err); ok {
+		return err
+	}
+	return NewDiagnosticError(info, err)
 }
 
 type builtRecord struct {

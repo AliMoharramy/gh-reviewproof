@@ -1,6 +1,7 @@
 package report
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,48 @@ import (
 	"github.com/AliMoharramy/gh-reviewproof/internal/domain"
 	"github.com/AliMoharramy/gh-reviewproof/internal/ports"
 )
+
+func TestBuildInputFailureExposesAllowlistedDiagnosticAndPreservesSentinel(t *testing.T) {
+	_, err := Build(nil, "0.1.0-test", false)
+	if !errors.Is(err, ErrBuildNotReportable) {
+		t.Fatalf("Build(nil) error = %v, want ErrBuildNotReportable compatibility", err)
+	}
+	info, ok := DiagnosticFromError(err)
+	if !ok || info.Stage != DiagnosticStageReportInput || info.InvariantID != DiagnosticIDReportInputNotReportable ||
+		FormatDiagnostic(info) != "diagnostic stage=report_input invariant=report_input_not_reportable\n" {
+		t.Fatalf("report input diagnostic = %#v, ok=%v formatted=%q", info, ok, FormatDiagnostic(info))
+	}
+}
+
+func TestFormatDiagnosticBoundsOrdinalAndFiltersClassAndReason(t *testing.T) {
+	info := DiagnosticInfo{
+		Stage: DiagnosticStageReportValidation, InvariantID: DiagnosticIDRecordDefinitiveReasonIncompatible,
+		RecordOrdinal: 1000000, Class: Classification("class-canary"), Reason: Reason("reason-canary"),
+	}
+	got := FormatDiagnostic(info)
+	want := "diagnostic stage=report_validation invariant=record_definitive_reason_incompatible " +
+		"record=999 class=unknown reason=invalid_response\n"
+	if got != want || strings.Contains(got, "canary") {
+		t.Fatalf("diagnostic did not bound or filter fields: got=%q want=%q", got, want)
+	}
+	info.RecordOrdinal = -5
+	if got := FormatDiagnostic(info); !strings.Contains(got, "record=1 ") {
+		t.Fatalf("diagnostic ordinal was not clamped to one: %q", got)
+	}
+}
+
+func TestBuildDiagnosticPreservesRecordMappingStageWithoutExposingCause(t *testing.T) {
+	cause := errors.New("private-path-and-comment-canary")
+	err := withBuildDiagnostic(cause, DiagnosticInfo{
+		Stage: DiagnosticStageRecordMapping, InvariantID: DiagnosticIDRecordMappingFailed, RecordOrdinal: 12,
+	})
+	info, ok := DiagnosticFromError(err)
+	if !ok || info.Stage != DiagnosticStageRecordMapping || info.InvariantID != DiagnosticIDRecordMappingFailed ||
+		info.RecordOrdinal != 12 || !errors.Is(err, cause) || strings.Contains(FormatDiagnostic(info), "canary") {
+		t.Fatalf("record mapping diagnostic failed to preserve safe stage and cause: info=%#v ok=%v err=%v formatted=%q",
+			info, ok, err, FormatDiagnostic(info))
+	}
+}
 
 func TestMapCollectionIssuesScopesNestedFailuresToMatchingThread(t *testing.T) {
 	records := []builtRecord{
@@ -150,6 +193,37 @@ func TestMapIdentityObservationsPreservesNullAndConflictStates(t *testing.T) {
 	}
 	if _, _, err := mapCommentID(domain.KnownObservation("0")); err == nil {
 		t.Fatal("zero numeric comment identity was accepted")
+	}
+}
+
+func TestParentRelationshipDeferralRemainsSpecificToIndependentlyTrustedUnknown(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		code         app.IssueCode
+		wantReason   Reason
+		trusted      bool
+		wantDeferred bool
+	}{
+		{name: "parent unknown with independent evidence", code: app.IssueParentUnknown,
+			wantReason: ReasonUnmatchedComment, trusted: true, wantDeferred: true},
+		{name: "parent unknown without independent evidence", code: app.IssueParentUnknown,
+			wantReason: ReasonUnmatchedComment},
+		{name: "parent conflict", code: app.IssueParentConflict, wantReason: ReasonIdentityConflict, trusted: true},
+		{name: "parent cycle", code: app.IssueParentCycle, wantReason: ReasonIdentityConflict, trusted: true},
+		{name: "cross-thread parent", code: app.IssueCrossThreadParent, wantReason: ReasonUnmatchedComment, trusted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reason, ok := reconciliationIssueReason(test.code)
+			if !ok || reason != test.wantReason {
+				t.Fatalf("issue mapping = (%q,%v), want (%q,true)", reason, ok, test.wantReason)
+			}
+			if got := shouldDeferReconciliationIssue(test.code, test.trusted); got != test.wantDeferred {
+				t.Fatalf("trusted-evidence deferral = %v, want %v", got, test.wantDeferred)
+			}
+			if shouldDeferReconciliationIssue(test.code, false) {
+				t.Fatal("an ineligible record deferred a reconciliation reason")
+			}
+		})
 	}
 }
 

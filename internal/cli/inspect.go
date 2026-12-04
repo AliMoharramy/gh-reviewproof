@@ -30,6 +30,7 @@ type inspectRuntime struct {
 	newBudget      func(time.Time) (invocationBudgetOwner, error)
 	compose        func(github.Credential, invocationBudgetOwner) (inspectionCoordinator, error)
 	build          func(*app.FinalizedResult, string, bool) (report.Report, error)
+	marshal        func(report.Report) ([]byte, error)
 	renderTerminal func(report.Report) (string, error)
 	renderMarkdown func(report.Report) (string, error)
 }
@@ -43,6 +44,7 @@ func productionInspectRuntime() inspectRuntime {
 			return composeProductionCoordinator(credential, budget)
 		},
 		build:          report.Build,
+		marshal:        report.Marshal,
 		renderTerminal: report.RenderTerminal,
 		renderMarkdown: report.RenderMarkdown,
 	}
@@ -96,7 +98,8 @@ func composeProductionCoordinator(credential github.Credential, budget invocatio
 
 func runInspection(parent context.Context, target domain.Target, options inspectOptions, stdout, stderr io.Writer, runtime inspectRuntime) int {
 	if runtime.now == nil || runtime.authenticate == nil || runtime.newBudget == nil ||
-		runtime.compose == nil || runtime.build == nil || runtime.renderTerminal == nil || runtime.renderMarkdown == nil {
+		runtime.compose == nil || runtime.build == nil || runtime.marshal == nil ||
+		runtime.renderTerminal == nil || runtime.renderMarkdown == nil {
 		writeDiagnostic(stderr, "inspection setup failed\n")
 		return 1
 	}
@@ -157,6 +160,8 @@ func runInspection(parent context.Context, target domain.Target, options inspect
 	value, err := runtime.build(finalized, ToolVersion, options.unresolved)
 	if err != nil {
 		writeDiagnostic(stderr, "inspection report could not be prepared\n")
+		writeReportDiagnostic(stderr, err, report.DiagnosticInfo{Stage: report.DiagnosticStageReportMapping,
+			InvariantID: report.DiagnosticIDReportMappingFailed})
 		return 1
 	}
 	if err := invocation.Err(); err != nil {
@@ -166,6 +171,8 @@ func runInspection(parent context.Context, target domain.Target, options inspect
 	encoded, exitCode, err := prepareInspectionOutput(value, options, runtime)
 	if err != nil {
 		writeDiagnostic(stderr, "inspection report could not be prepared\n")
+		writeReportDiagnostic(stderr, err, report.DiagnosticInfo{Stage: report.DiagnosticStageReportValidation,
+			InvariantID: report.DiagnosticIDReportValidationFailed})
 		return 1
 	}
 	if err := invocation.Err(); err != nil {
@@ -178,6 +185,8 @@ func runInspection(parent context.Context, target domain.Target, options inspect
 func publishInspectionOutput(encoded []byte, exitCode int, stdout, stderr io.Writer) int {
 	if err := writeAll(stdout, encoded); err != nil {
 		writeDiagnostic(stderr, "report output failed\n")
+		writeDiagnostic(stderr, report.FormatDiagnostic(report.DiagnosticInfo{Stage: report.DiagnosticStageOutputWriter,
+			InvariantID: report.DiagnosticIDOutputWriterFailed}))
 		return 1
 	}
 	return exitCode
@@ -185,7 +194,8 @@ func publishInspectionOutput(encoded []byte, exitCode int, stdout, stderr io.Wri
 
 func prepareInspectionOutput(value report.Report, options inspectOptions, runtime inspectRuntime) ([]byte, int, error) {
 	if err := value.Validate(); err != nil {
-		return nil, 0, err
+		return nil, 0, withReportDiagnostic(err, report.DiagnosticInfo{Stage: report.DiagnosticStageReportValidation,
+			InvariantID: report.DiagnosticIDReportValidationFailed})
 	}
 	var output []byte
 	var err error
@@ -195,18 +205,27 @@ func prepareInspectionOutput(value report.Report, options inspectOptions, runtim
 		rendered, err = runtime.renderTerminal(value)
 		if err == nil {
 			output = []byte(rendered)
+		} else {
+			err = withReportDiagnostic(err, report.DiagnosticInfo{Stage: report.DiagnosticStageHumanRendering,
+				InvariantID: report.DiagnosticIDHumanRenderingFailed})
 		}
 	case formatMarkdown:
 		var rendered string
 		rendered, err = runtime.renderMarkdown(value)
 		if err == nil {
 			output = []byte(rendered)
+		} else {
+			err = withReportDiagnostic(err, report.DiagnosticInfo{Stage: report.DiagnosticStageHumanRendering,
+				InvariantID: report.DiagnosticIDHumanRenderingFailed})
 		}
 	case formatJSON:
 		var encoded []byte
-		encoded, err = report.Marshal(value)
+		encoded, err = runtime.marshal(value)
 		if err == nil {
 			output = append(encoded, '\n')
+		} else {
+			err = withReportDiagnostic(err, report.DiagnosticInfo{Stage: report.DiagnosticStageSerialization,
+				InvariantID: report.DiagnosticIDSerializationFailed})
 		}
 	default:
 		return nil, 0, errors.New("unsupported report format")
@@ -225,6 +244,24 @@ func prepareInspectionOutput(value report.Report, options inspectOptions, runtim
 	default:
 		return nil, 0, errors.New("unsupported report status")
 	}
+}
+
+func withReportDiagnostic(err error, fallback report.DiagnosticInfo) error {
+	if err == nil {
+		return nil
+	}
+	if info, ok := report.DiagnosticFromError(err); ok {
+		return report.NewDiagnosticError(info, err)
+	}
+	return report.NewDiagnosticError(fallback, err)
+}
+
+func writeReportDiagnostic(writer io.Writer, err error, fallback report.DiagnosticInfo) {
+	if info, ok := report.DiagnosticFromError(err); ok {
+		writeDiagnostic(writer, report.FormatDiagnostic(info))
+		return
+	}
+	writeDiagnostic(writer, report.FormatDiagnostic(fallback))
 }
 
 func authenticationDiagnostic(err, contextErr error) string {

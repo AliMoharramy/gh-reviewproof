@@ -859,6 +859,194 @@ func humanRelation(value report.Relation) string {
 	}[value]
 }
 
+func TestStructuralCLIParentUnknownPreservesVerifiedEvidenceAcrossFormats(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/main.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	var reports []report.Report
+	for _, format := range []outputFormat{formatJSON, formatTerminal, formatMarkdown} {
+		t.Run(string(format), func(t *testing.T) {
+			runtime, counters := syntheticInspectRuntime(t)
+			row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+			row.hasAuthorReply = true
+			row.hasUnknownParentReply = true
+			counters.rows = []syntheticReviewRow{row}
+			stdout, stderr, code := runStructuralCLI(t, runtime, format)
+			if code != 3 || stderr != "" || stdout == "" {
+				t.Fatalf("parent-unknown result: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+			}
+			value := onlyBuiltReport(t, counters)
+			if value.Coverage.ReportStatus != report.ReportPartial || value.Coverage.RESTComments != report.CoverageComplete ||
+				value.Coverage.ThreadEnumeration != report.CoverageComplete ||
+				!sameReportReasons(value.Coverage.Reasons, []report.Reason{report.ReasonUnmatchedComment}) ||
+				len(value.Records) != 1 {
+				t.Fatalf("parent-unknown global scope or status changed: %#v", value.Coverage)
+			}
+			record := value.Records[0]
+			if record.Evidence.Classification != report.ClassificationRangeOverlap ||
+				record.Evidence.DirectOverlap != report.Some(true) ||
+				record.Evidence.PatchVerification != report.PatchLineReconstructionVerified ||
+				record.Coverage.RangeEvidence != report.CoverageComplete ||
+				record.Coverage.ReplyEnumeration != report.CoveragePartial ||
+				!sameReportReasons(record.Coverage.Reasons, []report.Reason{report.ReasonIncompleteThreads}) ||
+				record.PlatformState.AuthorReplyObserved != report.Some(true) ||
+				!record.Provenance.OldBlob.Known || !record.Provenance.HeadBlob.Known ||
+				!hasReportSource(record.Provenance.Sources, report.SourceRESTCompare) ||
+				!hasReportSource(record.Provenance.Sources, report.SourceRESTGitBlob) {
+				t.Fatalf("parent uncertainty changed independent record facts: %#v", record)
+			}
+			if err := value.Validate(); err != nil {
+				t.Fatalf("actual CLI report failed validation: %v", err)
+			}
+			if format == formatJSON {
+				decoded, err := report.Decode([]byte(stdout))
+				if err != nil || !reflect.DeepEqual(decoded, value) {
+					t.Fatalf("strict JSON output differed from the report: err=%v", err)
+				}
+			}
+			reports = append(reports, value)
+			assertSyntheticOwnershipReleased(t, counters, true)
+		})
+	}
+	if len(reports) != 3 || !reflect.DeepEqual(reports[0], reports[1]) || !reflect.DeepEqual(reports[0], reports[2]) {
+		t.Fatalf("JSON, terminal and Markdown changed validated report facts: %#v", reports)
+	}
+}
+
+func TestStructuralCLILargeRESTIdentityWithErrorAffectedGraphQLID(t *testing.T) {
+	largeID := "900719925474099312345678901234567890123456789"
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/main.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	runtime, counters := syntheticInspectRuntime(t)
+	row := structuralReviewRow(largeID, domain.KnownObservation(false), fixture)
+	row.graphDBIDErrorAffected = true
+	counters.rows = []syntheticReviewRow{row}
+	stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+	if code != 0 || stderr != "" {
+		t.Fatalf("large-identity result: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+	}
+	value := onlyBuiltReport(t, counters)
+	if len(value.Records) != 1 || value.Records[0].CommentID != report.Some(largeID) ||
+		!value.Records[0].CommentNodeID.Known || value.Records[0].CommentNodeID.Value != "COMMENT_NODE_"+largeID ||
+		value.Records[0].Evidence.Classification != report.ClassificationRangeOverlap {
+		t.Fatalf("stable node identity failed to preserve the large REST identity: %#v", value.Records)
+	}
+	decoded, err := report.Decode([]byte(stdout))
+	if err != nil || !reflect.DeepEqual(decoded, value) {
+		t.Fatalf("large-identity JSON failed strict validation: err=%v", err)
+	}
+	assertSyntheticOwnershipReleased(t, counters, true)
+}
+
+func TestStructuralCLIReplyParentBoundariesRemainNarrow(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/main.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+
+	t.Run("missing parent stays partial", func(t *testing.T) {
+		runtime, counters := syntheticInspectRuntime(t)
+		row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+		row.hasMissingParentReply = true
+		counters.rows = []syntheticReviewRow{row}
+		stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+		if code != 3 || stderr != "" {
+			t.Fatalf("missing-parent result: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+		}
+		value := onlyBuiltReport(t, counters)
+		record := value.Records[0]
+		if record.Evidence.Classification != report.ClassificationRangeOverlap ||
+			record.Evidence.PatchVerification != report.PatchLineReconstructionVerified ||
+			record.Coverage.ReplyEnumeration != report.CoveragePartial ||
+			!sameReportReasons(record.Coverage.Reasons, []report.Reason{report.ReasonIncompleteThreads}) ||
+			!containsReportReason(value.Coverage.Reasons, report.ReasonUnmatchedComment) {
+			t.Fatalf("missing parent changed independent evidence or reason scope: global=%#v record=%#v", value.Coverage, record)
+		}
+		assertSyntheticOwnershipReleased(t, counters, true)
+	})
+
+	t.Run("unknown author stays nullable", func(t *testing.T) {
+		runtime, counters := syntheticInspectRuntime(t)
+		row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+		row.hasUnknownAuthorReply = true
+		counters.rows = []syntheticReviewRow{row}
+		stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+		if code != 3 || stderr != "" {
+			t.Fatalf("unknown-author result: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+		}
+		value := onlyBuiltReport(t, counters)
+		record := value.Records[0]
+		if record.PlatformState.AuthorReplyObserved.Known ||
+			record.Evidence.Classification != report.ClassificationRangeOverlap ||
+			record.Evidence.PatchVerification != report.PatchLineReconstructionVerified {
+			t.Fatalf("unknown reply author was promoted or structural evidence lost: %#v", record)
+		}
+		if _, err := report.Decode([]byte(stdout)); err != nil {
+			t.Fatalf("unknown-author output failed strict validation: %v", err)
+		}
+		assertSyntheticOwnershipReleased(t, counters, true)
+	})
+
+	t.Run("cross-thread reason with same public value remains record-local", func(t *testing.T) {
+		runtime, counters := syntheticInspectRuntime(t)
+		first := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+		first.hasUnknownParentReply = true
+		first.replyParentNodeID = "COMMENT_NODE_43"
+		second := structuralReviewRow("43", domain.KnownObservation(false), fixture)
+		counters.rows = []syntheticReviewRow{first, second}
+		stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+		want := "inspection report could not be prepared\n" +
+			"diagnostic stage=report_validation invariant=record_definitive_reason_incompatible record=1 class=range_overlap_observed reason=unmatched_comment\n"
+		if code != 1 || stdout != "" || stderr != want {
+			t.Fatalf("cross-thread reason was erased or leaked details: exit=%d stdout=%q stderr=%q want=%q",
+				code, stdout, stderr, want)
+		}
+		if strings.Contains(stderr, "COMMENT_NODE_") || strings.Contains(stderr, "src/main.go") ||
+			strings.Contains(stderr, "42") || strings.Contains(stderr, "43") {
+			t.Fatalf("diagnostic exposed an identity or path: %q", stderr)
+		}
+		assertSyntheticOwnershipReleased(t, counters, true)
+	})
+}
+
+func TestStructuralCLIUnresolvedFilterPreservesGlobalUnmaterializedLimitations(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/main.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	runtime, counters := syntheticInspectRuntime(t)
+	affected := structuralReviewRow("42", domain.KnownObservation(true), fixture)
+	affected.hasUnknownParentReply = true
+	selected := structuralReviewRow("43", domain.KnownObservation(false), fixture)
+	counters.rows = []syntheticReviewRow{affected, selected}
+	stdout, stderr, code := runStructuralCLIArgs(t, runtime, formatJSON, "--unresolved")
+	if code != 3 || stderr != "" {
+		t.Fatalf("filtered parent-unknown result: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+	}
+	value := onlyBuiltReport(t, counters)
+	if value.Coverage.ObservedRecordCount != 2 || value.Coverage.SelectedRecordCount != 1 ||
+		value.Coverage.OmittedRecordCount != 1 || !value.Coverage.UnresolvedFilter || len(value.Records) != 1 ||
+		value.Records[0].CommentID != report.Some("43") ||
+		!containsReportReason(value.Coverage.Reasons, report.ReasonUnmatchedComment) ||
+		containsReportReason(value.Coverage.Reasons, report.ReasonIncompleteThreads) ||
+		containsReportReason(value.Records[0].Coverage.Reasons, report.ReasonUnmatchedComment) {
+		t.Fatalf("filter erased global unmaterialized limitation or selected omitted identity: coverage=%#v records=%#v",
+			value.Coverage, value.Records)
+	}
+	decoded, err := report.Decode([]byte(stdout))
+	if err != nil || !reflect.DeepEqual(decoded, value) {
+		t.Fatalf("filtered report failed strict decode: err=%v", err)
+	}
+	assertSyntheticOwnershipReleased(t, counters, true)
+}
+
 func humanCompareCoverage(value report.CompareFileListCoverage) string {
 	return map[report.CompareFileListCoverage]string{
 		report.CompareNotTruncatedObserved: "Not truncated observed", report.ComparePotentiallyTruncated: "Potentially truncated",
