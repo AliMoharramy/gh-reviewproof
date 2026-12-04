@@ -2,11 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 	"unicode"
+
+	"github.com/AliMoharramy/gh-reviewproof/internal/github"
 )
 
 var (
@@ -51,7 +54,11 @@ func TestInspectAcceptsSupportedTargetForms(t *testing.T) {
 			var stdout bytes.Buffer
 			var stderr bytes.Buffer
 
-			code := Run(test.args, &stdout, &stderr)
+			runtime := testInspectRuntime()
+			runtime.authenticate = func(context.Context) (github.Credential, error) {
+				return github.Credential{}, github.ErrExecutableNotFound
+			}
+			code := runContextWithRuntime(context.Background(), test.args, &stdout, &stderr, runtime)
 
 			if code != 1 {
 				t.Errorf("Run() exit code = %d, want 1", code)
@@ -59,8 +66,8 @@ func TestInspectAcceptsSupportedTargetForms(t *testing.T) {
 			if got := stdout.String(); got != "" {
 				t.Errorf("Run() stdout = %q, want empty", got)
 			}
-			if got := stderr.String(); !strings.Contains(got, "inspect is not implemented") {
-				t.Errorf("Run() stderr = %q, want explicit inspect-not-implemented diagnostic", got)
+			if got, want := stderr.String(), "GitHub CLI was not found\n"; got != want {
+				t.Errorf("inspect dispatch stderr = %q, want safe authentication diagnostic %q", got, want)
 			}
 		})
 	}

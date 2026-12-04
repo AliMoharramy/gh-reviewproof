@@ -16,7 +16,7 @@ func TestHelpWritesUsageToStdout(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("Run() exit code = %d, want 0", code)
 	}
-	if got, want := stdout.String(), "Usage: gh-reviewproof <command>\n\nCommands:\n  inspect   Not implemented\n\nOptions:\n  --help    Show this help\n  --version Show version\n"; got != want {
+	if got, want := stdout.String(), helpText; got != want {
 		t.Errorf("Run() stdout = %q, want %q", got, want)
 	}
 	if got := stderr.String(); got != "" {
@@ -140,41 +140,6 @@ func TestUnknownCommandDiagnosticsAreBoundedAndEscapeControls(t *testing.T) {
 		})
 	}
 }
-func TestInspectIsExplicitlyNotImplemented(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-	}{
-		{
-			name: "target with default options",
-			args: []string{"inspect", "owner/repo#1"},
-		},
-		{
-			name: "target with options",
-			args: []string{"inspect", "owner/repo#1", "--format", "json", "--unresolved"},
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			var stdout bytes.Buffer
-			var stderr bytes.Buffer
-
-			code := Run(test.args, &stdout, &stderr)
-
-			if code != 1 {
-				t.Errorf("Run() exit code = %d, want 1", code)
-			}
-			if got := stdout.String(); got != "" {
-				t.Errorf("Run() stdout = %q, want empty", got)
-			}
-			if got, want := stderr.String(), "inspect is not implemented yet\n"; got != want {
-				t.Errorf("Run() stderr = %q, want %q", got, want)
-			}
-		})
-	}
-}
-
 func TestInspectRejectsInvalidArguments(t *testing.T) {
 	tests := []struct {
 		name string

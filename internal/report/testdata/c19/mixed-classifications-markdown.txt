@@ -1,0 +1,323 @@
+# ReviewProof evidence report
+- **Tool version:** `0.1.0-test`
+- **Schema version:** `0.1.0`
+- **Repository:** `owner/repo`
+- **Pull request:** `#17 (Open)`
+- **Canonical PR source:** [Pull request](https://github.com/owner/repo/pull/17)
+- **PR state:** `Open`
+- **Pinned head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Rechecked head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Capture interval:** `2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z`
+## Coverage and limitations
+- **Report coverage:** `Partial`
+- **REST review-comment coverage:** `Complete`
+- **Review-thread enumeration:** `Complete`
+- **Head consistency:** `Matched on recheck`
+- **Thread-state atomicity:** `No; platform thread state is not an atomic snapshot`
+- **Observed threads:** `7`
+- **Observed REST roots:** `7`
+- **Observed logical records:** `7`
+- **Selected records:** `7`
+- **Omitted records:** `0`
+- **Unresolved filter:** `Disabled`
+- **Global reasons:** `None`
+- **Global warnings:** `None`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+- **Evidence limitation:** `Structural observations compare immutable endpoints and do not establish merge safety`
+- **Snapshot limitation:** `Matching observed heads do not prove an atomic review-thread snapshot`
+## Selected records
+### Record 1
+- **Stable record ID:** `golden-record-1`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `2`
+- **Anchor end line:** `2`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Complete`
+- **Structural classification:** `Range overlap observed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed true`
+- **Nearest changed old-line distance:** `0`
+- **Nearest changed old-line intervals:** `[2–2]`
+- **Changed old-line intervals:** `[2–2]`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Adjacent insertion observed:** `Observed false`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Ancestor observed`
+- **Comparison file-list coverage:** `Not truncated observed`
+- **Original blob identity:** `abb789fcb82d2a478777034e515226b1bf429947`
+- **Head blob identity:** `07724de941424cb2663f9eabcd599d0cbfa54fe9`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 2
+- **Stable record ID:** `golden-record-2`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `1`
+- **Anchor end line:** `1`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Complete`
+- **Structural classification:** `Adjacent insertion observed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `Unknown`
+- **Nearest changed old-line intervals:** `None observed (0 intervals)`
+- **Changed old-line intervals:** `None observed (0 intervals)`
+- **Insertion boundaries:** `0`
+- **Adjacent insertion observed:** `Observed true`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Ancestor observed`
+- **Comparison file-list coverage:** `Not truncated observed`
+- **Original blob identity:** `814f4a422927b82f5f8a43f8fab6d3839e3983f2`
+- **Head blob identity:** `af9184c9166f361d3f37194028dbb10576633f1b`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 3
+- **Stable record ID:** `golden-record-3`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `3`
+- **Anchor end line:** `3`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Complete`
+- **Structural classification:** `Change elsewhere in file`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `2`
+- **Nearest changed old-line intervals:** `[1–1]`
+- **Changed old-line intervals:** `[1–1]`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Adjacent insertion observed:** `Observed false`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Ancestor observed`
+- **Comparison file-list coverage:** `Not truncated observed`
+- **Original blob identity:** `4cb29ea38f70d7c61b2a3a25b02e3bdf44905402`
+- **Head blob identity:** `59cb04ec4650390a3e0e5eb12eb2fd8f09f2d534`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 4
+- **Stable record ID:** `golden-record-4`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `2`
+- **Anchor end line:** `2`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Complete`
+- **Structural classification:** `File unchanged at compared endpoints`
+- **File change between compared endpoints:** `Observed false`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `Unknown`
+- **Nearest changed old-line intervals:** `None observed (0 intervals)`
+- **Changed old-line intervals:** `None observed (0 intervals)`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Adjacent insertion observed:** `Observed false`
+- **Patch verification:** `Identical endpoint bytes verified`
+- **Applicable reasons:** `None`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Identical endpoints observed`
+- **Comparison file-list coverage:** `Not applicable`
+- **Original blob identity:** `814f4a422927b82f5f8a43f8fab6d3839e3983f2`
+- **Head blob identity:** `814f4a422927b82f5f8a43f8fab6d3839e3983f2`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 5
+- **Stable record ID:** `golden-record-5`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `2`
+- **Anchor end line:** `2`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Partial`
+- **Structural classification:** `File renamed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Nearest changed old-line intervals:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Adjacent insertion observed:** `Unknown`
+- **Patch verification:** `Not applicable`
+- **Applicable reasons:** `Original file baseline unavailable, Anchor range invalid, File rename is observed; range mapping is unsupported`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Ancestor observed`
+- **Comparison file-list coverage:** `Not truncated observed`
+- **Original blob identity:** `0f414727a9686c80ea10d79235e65849b9bf24ed`
+- **Head blob identity:** `dffacc57acaafda49e0aafe7a307c927532b0a2b`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 6
+- **Stable record ID:** `golden-record-6`
+- **Thread identity:** `THREAD_42`
+- **Comment identity:** `42`
+- **Comment node identity:** `COMMENT_NODE_42`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r42)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `2`
+- **Anchor end line:** `2`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Partial`
+- **Structural classification:** `File removed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Nearest changed old-line intervals:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Adjacent insertion observed:** `Unknown`
+- **Patch verification:** `Not applicable`
+- **Applicable reasons:** `Original file baseline unavailable, File removal is observed, Anchor range invalid`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Ancestor observed`
+- **Comparison file-list coverage:** `Not truncated observed`
+- **Original blob identity:** `0f414727a9686c80ea10d79235e65849b9bf24ed`
+- **Head blob identity:** `Unknown`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST comparison, REST Git blob, REST Git commit, REST Git tree, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+### Record 7
+- **Stable record ID:** `golden-record-7`
+- **Thread identity:** `THREAD_2`
+- **Comment identity:** `2`
+- **Comment node identity:** `COMMENT_NODE_2`
+- **Canonical source:** [Pull request](https://github.com/owner/repo/pull/17#discussion_r2)
+- **Repository-relative path:** `src/main.go`
+- **Anchor start line:** `7`
+- **Anchor end line:** `7`
+- **Anchor side:** `RIGHT`
+- **Anchor start side:** `RIGHT`
+- **Anchor subject:** `LINE`
+- **Original commit SHA:** `Unknown`
+- **Comment commit SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Resolved (observed GitHub flag):** `Observed true`
+- **Outdated (observed GitHub flag):** `Observed false`
+- **Author reply observed:** `Observed false`
+- **Reply enumeration coverage:** `Complete`
+- **Range evidence coverage:** `Unknown`
+- **Structural classification:** `Unknown`
+- **File change between compared endpoints:** `Unknown`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Nearest changed old-line intervals:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Adjacent insertion observed:** `Unknown`
+- **Patch verification:** `Unavailable`
+- **Applicable reasons:** `Original file baseline unavailable, Review identities conflict, Original commit unavailable`
+- **Provider:** `github_remote`
+- **Algorithm version:** `remote-unified-v1`
+- **Comparison semantics:** `endpoint_net_diff`
+- **REST API version:** `2026-03-10`
+- **Commit relation:** `Unknown`
+- **Comparison file-list coverage:** `Unknown`
+- **Original blob identity:** `Unknown`
+- **Head blob identity:** `Unknown`
+- **Provenance head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Evidence observed at:** `2026-12-03T10:00:03Z`
+- **Source endpoint identities:** `GraphQL review threads, REST review comments, REST pull request`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
