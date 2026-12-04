@@ -1,0 +1,34 @@
+ReviewProof evidence report
+Tool version: 0.1.0-test
+Schema version: 0.1.0
+Repository: owner/repo
+Pull request: #17 (Open)
+Canonical PR source: https://github.com/owner/repo/pull/17
+PR state: Open
+Pinned head SHA: 0123456789abcdef0123456789abcdef01234567
+Rechecked head SHA: Unknown
+Capture interval: 2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z
+Coverage and limitations
+Report coverage: Partial
+REST review-comment coverage: Complete
+Review-thread enumeration: Complete
+Head consistency: Unverified
+Observed logical records: 1
+Selected records: 1
+Omitted records: 0
+Unresolved filter: Disabled
+Global reasons: Final head recheck failed
+Semantic verification: Unknown
+Human review required: Yes
+Selected records
+Stable record ID: rp1-df01daf87b064b5dba7ddb9c6a49bcc5d172c6faea91baf593a8731d0318d677
+Repository-relative path: src/main.go
+Resolved (observed GitHub flag): Observed true
+Structural classification: Unknown
+File change between compared endpoints: Unknown
+Direct range overlap observed: Unknown
+Nearest changed old-line distance: Unknown
+Changed old-line intervals: Unknown
+Insertion boundaries: Unknown
+Patch verification: Unavailable
+Applicable reasons: Final head recheck failed, Review identities conflict, Original commit unavailable

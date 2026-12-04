@@ -1,0 +1,35 @@
+# ReviewProof evidence report
+- **Tool version:** `0.1.0-test`
+- **Schema version:** `0.1.0`
+- **Repository:** `owner/repo`
+- **Pull request:** `#17 (Open)`
+- **Canonical PR source:** [Pull request](https://github.com/owner/repo/pull/17)
+- **PR state:** `Open`
+- **Pinned head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Rechecked head SHA:** `abcdefabcdefabcdefabcdefabcdefabcdefabcd`
+- **Capture interval:** `2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z`
+## Coverage and limitations
+- **Report coverage:** `Partial`
+- **REST review-comment coverage:** `Complete`
+- **Review-thread enumeration:** `Complete`
+- **Head consistency:** `Changed`
+- **Observed logical records:** `1`
+- **Selected records:** `1`
+- **Omitted records:** `0`
+- **Unresolved filter:** `Disabled`
+- **Global reasons:** `Pull request head changed during inspection`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+## Selected records
+### Record 1
+- **Stable record ID:** `rp1-31f6766f3ef54ace6961d92900b2de0b21dc1fd15b68cc69c0b0016311213d6e`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed true`
+- **Structural classification:** `Unknown`
+- **File change between compared endpoints:** `Unknown`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Patch verification:** `Unavailable`
+- **Applicable reasons:** `Pull request head changed during inspection, Review identities conflict, Original commit unavailable`

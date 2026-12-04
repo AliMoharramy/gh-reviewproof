@@ -1,0 +1,24 @@
+ReviewProof evidence report
+Tool version: 0.1.0-test
+Schema version: 0.1.0
+Repository: owner/repo
+Pull request: #17 (Open)
+Canonical PR source: https://github.com/owner/repo/pull/17
+PR state: Open
+Pinned head SHA: 0123456789abcdef0123456789abcdef01234567
+Rechecked head SHA: 0123456789abcdef0123456789abcdef01234567
+Capture interval: 2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z
+Coverage and limitations
+Report coverage: Complete
+REST review-comment coverage: Complete
+Review-thread enumeration: Complete
+Head consistency: Matched on recheck
+Observed logical records: 1
+Selected records: 0
+Omitted records: 1
+Unresolved filter: Enabled
+Global reasons: None
+Semantic verification: Unknown
+Human review required: Yes
+Selected records
+No records are selected.

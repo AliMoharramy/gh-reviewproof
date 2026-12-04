@@ -104,6 +104,17 @@ func TestWriteJSONHandlesNoProgressAndWriterFailure(t *testing.T) {
 	}
 }
 
+func TestWriteJSONRejectsInvalidWriterCounts(t *testing.T) {
+	value := readJSONOutputFixture(t, "complete.json")
+	var stderr bytes.Buffer
+	if got := WriteJSON(value, invalidCountWriter{}, &stderr); got != 1 {
+		t.Fatalf("WriteJSON exit code = %d, want 1", got)
+	}
+	if got, want := stderr.String(), "report JSON output failed\n"; got != want {
+		t.Fatalf("WriteJSON stderr = %q, want %q", got, want)
+	}
+}
+
 func readJSONOutputFixture(t *testing.T, name string) report.Report {
 	t.Helper()
 	path := filepath.Join("..", "..", "testdata", "contracts", name)
@@ -124,6 +135,10 @@ type limitedWriter struct {
 	failAt      int
 	fail        error
 }
+
+type invalidCountWriter struct{}
+
+func (invalidCountWriter) Write(data []byte) (int, error) { return len(data) + 1, nil }
 
 func (writer *limitedWriter) Write(data []byte) (int, error) {
 	if writer.fail != nil && writer.data.Len() >= writer.failAt {

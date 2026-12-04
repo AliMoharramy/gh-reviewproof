@@ -33,9 +33,7 @@ func WriteJSON(value report.Report, stdout, stderr io.Writer) int {
 		writeReportOutputFailure(stderr)
 		return 1
 	}
-	document := make([]byte, len(encoded)+1)
-	copy(document, encoded)
-	document[len(encoded)] = '\n'
+	document := append(encoded, '\n')
 	if err := writeAll(stdout, document); err != nil {
 		writeReportOutputFailure(stderr)
 		return 1

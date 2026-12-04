@@ -1,0 +1,34 @@
+ReviewProof evidence report
+Tool version: 0.1.0-test
+Schema version: 0.1.0
+Repository: owner/repo
+Pull request: #17 (Open)
+Canonical PR source: https://github.com/owner/repo/pull/17
+PR state: Open
+Pinned head SHA: 0123456789abcdef0123456789abcdef01234567
+Rechecked head SHA: 0123456789abcdef0123456789abcdef01234567
+Capture interval: 2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z
+Coverage and limitations
+Report coverage: Complete
+REST review-comment coverage: Complete
+Review-thread enumeration: Complete
+Head consistency: Matched on recheck
+Observed logical records: 1
+Selected records: 1
+Omitted records: 0
+Unresolved filter: Disabled
+Global reasons: None
+Semantic verification: Unknown
+Human review required: Yes
+Selected records
+Stable record ID: rp1-57d9e51caf3cb09c28b3162ddecc30a63b09b8ce59436a76dde5f3b2b22d2280
+Repository-relative path: src/main.go
+Resolved (observed GitHub flag): Observed false
+Structural classification: Adjacent insertion observed
+File change between compared endpoints: Observed true
+Direct range overlap observed: Observed false
+Nearest changed old-line distance: Unknown
+Changed old-line intervals: None observed (0 intervals)
+Insertion boundaries: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11; showing 12 of 20 boundaries; 8 omitted
+Patch verification: Line reconstruction verified
+Applicable reasons: None

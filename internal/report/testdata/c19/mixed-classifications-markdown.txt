@@ -1,0 +1,107 @@
+# ReviewProof evidence report
+- **Tool version:** `0.1.0-test`
+- **Schema version:** `0.1.0`
+- **Repository:** `owner/repo`
+- **Pull request:** `#17 (Open)`
+- **Canonical PR source:** [Pull request](https://github.com/owner/repo/pull/17)
+- **PR state:** `Open`
+- **Pinned head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Rechecked head SHA:** `0123456789abcdef0123456789abcdef01234567`
+- **Capture interval:** `2026-12-03T10:00:01Z through 2026-12-03T10:00:03Z`
+## Coverage and limitations
+- **Report coverage:** `Partial`
+- **REST review-comment coverage:** `Complete`
+- **Review-thread enumeration:** `Complete`
+- **Head consistency:** `Matched on recheck`
+- **Observed logical records:** `7`
+- **Selected records:** `7`
+- **Omitted records:** `0`
+- **Unresolved filter:** `Disabled`
+- **Global reasons:** `None`
+- **Semantic verification:** `Unknown`
+- **Human review required:** `Yes`
+## Selected records
+### Record 1
+- **Stable record ID:** `golden-record-1`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `Range overlap observed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed true`
+- **Nearest changed old-line distance:** `0`
+- **Changed old-line intervals:** `[2–2]`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+### Record 2
+- **Stable record ID:** `golden-record-2`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `Adjacent insertion observed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `None observed (0 intervals)`
+- **Insertion boundaries:** `0`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+### Record 3
+- **Stable record ID:** `golden-record-3`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `Change elsewhere in file`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `2`
+- **Changed old-line intervals:** `[1–1]`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Patch verification:** `Line reconstruction verified`
+- **Applicable reasons:** `None`
+### Record 4
+- **Stable record ID:** `golden-record-4`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `File unchanged at compared endpoints`
+- **File change between compared endpoints:** `Observed false`
+- **Direct range overlap observed:** `Observed false`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `None observed (0 intervals)`
+- **Insertion boundaries:** `None observed (0 boundaries)`
+- **Patch verification:** `Identical endpoint bytes verified`
+- **Applicable reasons:** `None`
+### Record 5
+- **Stable record ID:** `golden-record-5`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `File renamed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Patch verification:** `Not applicable`
+- **Applicable reasons:** `Original file baseline unavailable, Anchor range invalid, File rename is observed; range mapping is unsupported`
+### Record 6
+- **Stable record ID:** `golden-record-6`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed false`
+- **Structural classification:** `File removed`
+- **File change between compared endpoints:** `Observed true`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Patch verification:** `Not applicable`
+- **Applicable reasons:** `Original file baseline unavailable, File removal is observed, Anchor range invalid`
+### Record 7
+- **Stable record ID:** `golden-record-7`
+- **Repository-relative path:** `src/main.go`
+- **Resolved (observed GitHub flag):** `Observed true`
+- **Structural classification:** `Unknown`
+- **File change between compared endpoints:** `Unknown`
+- **Direct range overlap observed:** `Unknown`
+- **Nearest changed old-line distance:** `Unknown`
+- **Changed old-line intervals:** `Unknown`
+- **Insertion boundaries:** `Unknown`
+- **Patch verification:** `Unavailable`
+- **Applicable reasons:** `Original file baseline unavailable, Review identities conflict, Original commit unavailable`
