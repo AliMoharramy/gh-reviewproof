@@ -164,9 +164,11 @@ func (inspector *Inspector) inspect(ctx context.Context, target domain.Target, s
 	var summaryRetained bool
 	var collectionLease ports.ReconciliationLease
 	result.reviewCollections, collectionLease, summaryRetained = summarizeReviewCollections(restView, threadsView, dependencies.Admission)
+	result.reviewCollections.RESTFailure = summarizeCollectionFailure(restErr)
+	result.reviewCollections.GraphQLFailure = summarizeCollectionFailure(threadsErr)
 	result.collectionLease = collectionLease
 	if !summaryRetained {
-		result.addDiagnostic(InspectIssueResourceAdmission, 1)
+		result.addGlobalResourceAdmissionDiagnostic(1)
 	}
 	restForReconcile, restReconcileErr := retainedCollectionView(restView, restErr)
 	threadsForReconcile, threadsReconcileErr := retainedThreadView(threadsView, threadsErr)
@@ -194,7 +196,7 @@ func (inspector *Inspector) inspect(ctx context.Context, target domain.Target, s
 	baseBytes, ok := inspectRecordAllocationBytes(len(records))
 	if !ok || !result.reserveResultBytes(baseBytes) {
 		result.Status = AttemptPartial
-		result.addDiagnostic(InspectIssueResourceAdmission, int64(maxInt(len(records), 1)))
+		result.addGlobalResourceAdmissionDiagnostic(int64(maxInt(len(records), 1)))
 		result.captureFinishedAt = dependencies.Clock.Now()
 		result.requestCountAtEnd = dependencies.Invocation.RequestCount()
 		return result
@@ -260,24 +262,46 @@ func summarizeReviewCollections(rest ports.ReviewCommentsView, threads ports.Rev
 			graphQLIssues = threads.Issues()
 		}
 	}
-	const issueBytes = int64(96)
+	const issueBaseBytes = int64(96)
 	if len(restIssues) > math.MaxInt-len(graphQLIssues) {
 		return summary, nil, false
 	}
 	issueCount := len(restIssues) + len(graphQLIssues)
 	var lease ports.ReconciliationLease
 	if issueCount > 0 {
-		if int64(issueCount) > math.MaxInt64/issueBytes || admission == nil {
+		if int64(issueCount) > math.MaxInt64/issueBaseBytes {
 			retained = false
 		} else {
-			var err error
-			lease, err = admission.Reserve(int64(issueCount) * issueBytes)
-			if err != nil || lease == nil {
-				if lease != nil {
-					lease.Release()
+			retainedBytes := int64(issueCount) * issueBaseBytes
+			for _, issues := range [][]ports.CollectionIssue{restIssues, graphQLIssues} {
+				for _, issue := range issues {
+					if !issue.ThreadID.Known() || !validOpaqueIdentity(issue.ThreadID.Value) {
+						continue
+					}
+					threadIDBytes := int64(len(issue.ThreadID.Value))
+					if threadIDBytes > math.MaxInt64-retainedBytes {
+						retained = false
+						break
+					}
+					retainedBytes += threadIDBytes
 				}
-				lease = nil
+				if !retained {
+					break
+				}
+			}
+			if retained && admission == nil {
 				retained = false
+			}
+			if retained {
+				var err error
+				lease, err = admission.Reserve(retainedBytes)
+				if err != nil || lease == nil {
+					if lease != nil {
+						lease.Release()
+					}
+					lease = nil
+					retained = false
+				}
 			}
 		}
 	}
@@ -295,7 +319,30 @@ func summarizeReviewCollections(rest ports.ReviewCommentsView, threads ports.Rev
 func summarizeCollectionIssue(source string, issue ports.CollectionIssue) CollectionIssueSummary {
 	code := safeCode(issue.Code)
 	return CollectionIssueSummary{Source: source, Code: code, Impact: issue.Impact, Scope: issue.Scope,
-		Page: issue.Page, Position: issue.Position, Count: issue.Count}
+		Page: issue.Page, Position: issue.Position, Count: issue.Count, ThreadID: detachedIssueThreadID(issue.ThreadID)}
+}
+
+func summarizeCollectionFailure(err error) domain.Observation[ports.CollectionFailureKind] {
+	if err == nil {
+		return domain.MissingObservation[ports.CollectionFailureKind]()
+	}
+	collectionError, ok := ports.ReviewCollectionErrorOf(err)
+	if !ok {
+		return domain.UnknownObservation[ports.CollectionFailureKind]()
+	}
+	return domain.KnownObservation(collectionError.Kind())
+}
+
+func detachedIssueThreadID(observation domain.Observation[string]) domain.Observation[string] {
+	if !observation.Known() {
+		observation.Value = ""
+		return observation
+	}
+	if !validOpaqueIdentity(observation.Value) {
+		return domain.InvalidObservation[string]()
+	}
+	observation.Value = strings.Clone(observation.Value)
+	return observation
 }
 
 func retainedCollectionView(view ports.ReviewCommentsView, acquisitionErr error) (ports.ReviewCommentsView, error) {
@@ -366,7 +413,11 @@ func (result *AttemptResult) mapReconciliationIssues() {
 		case IssueDeadline:
 			code = InspectIssueDeadline
 		}
-		result.addDiagnostic(code, issue.Count)
+		if code == InspectIssueResourceAdmission {
+			result.addGlobalResourceAdmissionDiagnostic(issue.Count)
+		} else {
+			result.addDiagnostic(code, issue.Count)
+		}
 	}
 }
 
@@ -411,6 +462,18 @@ func (inspector *Inspector) markIncompleteRecords(result *AttemptResult) {
 }
 
 func (result *AttemptResult) addDiagnostic(code InspectDiagnosticCode, count int64) {
+	result.addDiagnosticWithScope(code, count, InspectDiagnosticScopeUnspecified)
+}
+
+func (result *AttemptResult) addGlobalResourceAdmissionDiagnostic(count int64) {
+	result.addDiagnosticWithScope(InspectIssueResourceAdmission, count, InspectDiagnosticScopeGlobal)
+}
+
+func (result *AttemptResult) addRecordResourceAdmissionDiagnostic(count int64) {
+	result.addDiagnosticWithScope(InspectIssueResourceAdmission, count, InspectDiagnosticScopeRecord)
+}
+
+func (result *AttemptResult) addDiagnosticWithScope(code InspectDiagnosticCode, count int64, scope InspectDiagnosticScope) {
 	if result == nil || code == "" {
 		return
 	}
@@ -418,7 +481,7 @@ func (result *AttemptResult) addDiagnostic(code InspectDiagnosticCode, count int
 		count = 0
 	}
 	for index := range result.diagnostics {
-		if result.diagnostics[index].Code == code {
+		if result.diagnostics[index].Code == code && result.diagnostics[index].Scope == scope {
 			if result.diagnostics[index].Count > math.MaxInt64-count {
 				result.diagnostics[index].Count = math.MaxInt64
 			} else {
@@ -427,7 +490,7 @@ func (result *AttemptResult) addDiagnostic(code InspectDiagnosticCode, count int
 			return
 		}
 	}
-	result.diagnostics = append(result.diagnostics, InspectDiagnostic{Code: code, Count: count})
+	result.diagnostics = append(result.diagnostics, InspectDiagnostic{Code: code, Count: count, Scope: scope})
 }
 
 func (result *AttemptResult) addContextDiagnostic(ctx context.Context) {
@@ -662,7 +725,7 @@ func (inspector *Inspector) acquireStructuralEvidenceWithAdmission(providerConte
 		}
 	}()
 	if !result.growResultBytes(inspectEvidenceWorkingBytes(len(result.records))) {
-		result.addDiagnostic(InspectIssueResourceAdmission, int64(maxInt(len(result.records), 1)))
+		result.addRecordResourceAdmissionDiagnostic(int64(maxInt(len(result.records), 1)))
 		for index := range result.records {
 			result.records[index].resourceLimited = true
 		}
@@ -823,7 +886,11 @@ func (inspector *Inspector) acquireStructuralEvidenceWithAdmission(providerConte
 		}
 		comparisons[task.key] = response.entry
 		if response.issue != "" {
-			result.addDiagnostic(response.issue, 1)
+			if response.issue == InspectIssueResourceAdmission {
+				result.addRecordResourceAdmissionDiagnostic(1)
+			} else {
+				result.addDiagnostic(response.issue, 1)
+			}
 		}
 		if response.fatal {
 			result.Status = AttemptFatal
@@ -952,7 +1019,7 @@ func (inspector *Inspector) correlateWithoutFileReads(ctx context.Context, resul
 			} else {
 				record.resourceLimited = true
 				record.patchFailure = patch.VerifyFailureResourceLimit
-				result.addDiagnostic(InspectIssueResourceAdmission, 1)
+				result.addRecordResourceAdmissionDiagnostic(1)
 			}
 		}
 	}
@@ -979,7 +1046,7 @@ func (inspector *Inspector) correlateUnavailableRecord(ctx context.Context, resu
 	} else {
 		result.records[index].resourceLimited = true
 		result.records[index].patchFailure = patch.VerifyFailureResourceLimit
-		result.addDiagnostic(InspectIssueResourceAdmission, 1)
+		result.addRecordResourceAdmissionDiagnostic(1)
 	}
 }
 
@@ -2215,14 +2282,18 @@ func endpointInput(snapshot *fileSnapshot) patch.EndpointInput {
 
 func (inspector *Inspector) applyEvidenceGroupResult(result *AttemptResult, groupResult evidenceGroupResult) {
 	if groupResult.issue != "" {
-		result.addDiagnostic(groupResult.issue, 1)
+		if groupResult.issue == InspectIssueResourceAdmission {
+			result.addRecordResourceAdmissionDiagnostic(1)
+		} else {
+			result.addDiagnostic(groupResult.issue, 1)
+		}
 	}
 	if groupResult.fatal {
 		result.Status = AttemptFatal
 		result.addDiagnostic(InspectIssueFatalAcquisition, 1)
 	}
 	if groupResult.resourceLimited {
-		result.addDiagnostic(InspectIssueResourceAdmission, 1)
+		result.addRecordResourceAdmissionDiagnostic(1)
 	}
 	for anchorIndex, recordIndex := range groupResult.group.indices {
 		if recordIndex < 0 || recordIndex >= len(result.records) {
@@ -2272,7 +2343,7 @@ func (inspector *Inspector) applyEvidenceGroupResult(result *AttemptResult, grou
 			} else {
 				record.resourceLimited = true
 				record.patchFailure = patch.VerifyFailureResourceLimit
-				result.addDiagnostic(InspectIssueResourceAdmission, 1)
+				result.addRecordResourceAdmissionDiagnostic(1)
 			}
 		}
 		if groupResult.resourceLimited {
