@@ -1256,6 +1256,134 @@ func TestBuildCanReturnCompleteZeroSelectedReportAfterFiltering(t *testing.T) {
 	}
 }
 
+func TestBuildPreservesStructuralEvidenceWithRootAuthorConflict(t *testing.T) {
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	finalized := buildTestFinalizedResult(t, []buildTestRow{{
+		commentID: "42", resolved: domain.KnownObservation(false), line: 2, evidence: fixture,
+		restAuthorOverride: "rest-bot", graphAuthorOverride: "graphql-bot",
+	}})
+	defer finalized.Release()
+
+	review, exists := finalized.RecordAt(0)
+	if !exists {
+		t.Fatal("synthetic root author conflict produced no record")
+	}
+	reviewView := review.Review()
+	if reviewView.Identity.Kind != app.RecordMatched || !reviewView.Anchor.StructuralEligible ||
+		!review.Evidence().PatchVerification().Verified() {
+		t.Fatalf("synthetic root author conflict did not retain the independent structural inputs: review=%#v evidence=%#v",
+			reviewView, review.Evidence())
+	}
+	hasObservationConflict := false
+	for _, limitation := range reviewView.Limitations {
+		hasObservationConflict = hasObservationConflict || limitation == app.IssueObservationConflict
+	}
+	if !hasObservationConflict {
+		t.Fatalf("synthetic author discrepancy was not retained as an observation limitation: %v", reviewView.Limitations)
+	}
+
+	got, err := Build(finalized, "0.1.0-test", false)
+	if err != nil {
+		info, _ := DiagnosticFromError(err)
+		t.Fatalf("independent structural evidence could not produce a valid partial report: diagnostic=%#v err=%v", info, err)
+	}
+	if got.Coverage.ReportStatus != ReportPartial || len(got.Records) != 1 ||
+		got.Records[0].Evidence.Classification != ClassificationRangeOverlap ||
+		got.Records[0].Coverage.RangeEvidence != CoverageComplete ||
+		got.Records[0].Evidence.PatchVerification != PatchLineReconstructionVerified ||
+		containsReason(got.Records[0].Coverage.Reasons, ReasonIdentityConflict) ||
+		!containsReason(got.Coverage.Reasons, ReasonIdentityConflict) {
+		t.Fatalf("root-author conflict report lost evidence or scoped its reason incorrectly: coverage=%#v record=%#v",
+			got.Coverage, got.Records)
+	}
+}
+
+func TestBuildPreservesStructuralEvidenceWithReplyObservationConflicts(t *testing.T) {
+	original, err := domain.ParseSHA(strings.Repeat("a", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := domain.NewRepoPath("src/main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &buildTestStructuralFixture{
+		original: original, path: path,
+		old: []byte("before\nold\nafter\n"), head: []byte("before\nnew\nafter\n"),
+		patch: "@@ -2 +2 @@\n-old\n+new\n", additions: 1, deletions: 1, changes: 2,
+	}
+	for _, test := range []struct {
+		name                      string
+		row                       buildTestRow
+		wantReplyIdentityConflict bool
+	}{
+		{name: "reply author conflict", row: buildTestRow{commentID: "42", resolved: domain.KnownObservation(false),
+			line: 2, evidence: fixture, hasAuthorReply: true, replyAuthorConflict: true}},
+		{name: "reply chronology conflict", row: buildTestRow{commentID: "43", resolved: domain.KnownObservation(false),
+			line: 2, evidence: fixture, hasAuthorReply: true, replyChronologyConflict: true}},
+		{name: "reply numeric identity conflict", row: buildTestRow{commentID: "44", resolved: domain.KnownObservation(false),
+			line: 2, evidence: fixture, hasAuthorReply: true, replyIdentityConflict: true}, wantReplyIdentityConflict: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			finalized := buildTestFinalizedResult(t, []buildTestRow{test.row})
+			defer finalized.Release()
+			review, exists := finalized.RecordAt(0)
+			if !exists {
+				t.Fatal("synthetic reply conflict produced no record")
+			}
+			reviewView := review.Review()
+			if reviewView.Identity.Kind != app.RecordMatched || !reviewView.Anchor.StructuralEligible ||
+				!review.Evidence().PatchVerification().Verified() {
+				t.Fatalf("reply conflict damaged independent root evidence: review=%#v evidence=%#v",
+					reviewView, review.Evidence())
+			}
+			if reviewView.Platform.AuthorReplyObserved.Known() {
+				t.Fatalf("conflicted reply observation became a fabricated known value: %#v", reviewView.Platform.AuthorReplyObserved)
+			}
+			hasReplyIdentityConflict := false
+			hasObservationConflict := false
+			for _, limitation := range reviewView.Limitations {
+				hasReplyIdentityConflict = hasReplyIdentityConflict || limitation == app.IssueReplyIdentityConflict
+				hasObservationConflict = hasObservationConflict || limitation == app.IssueObservationConflict
+			}
+			if test.wantReplyIdentityConflict && !hasReplyIdentityConflict {
+				t.Fatalf("reply numeric contradiction lost its scoped origin: %v", reviewView.Limitations)
+			}
+			if !test.wantReplyIdentityConflict && !hasObservationConflict {
+				t.Fatalf("reply observation discrepancy lost its limitation: %v", reviewView.Limitations)
+			}
+
+			got, err := Build(finalized, "0.1.0-test", false)
+			if err != nil {
+				info, _ := DiagnosticFromError(err)
+				t.Fatalf("independent structural evidence could not produce a valid partial report: diagnostic=%#v err=%v", info, err)
+			}
+			record := got.Records[0]
+			if got.Coverage.ReportStatus != ReportPartial || record.Evidence.Classification != ClassificationRangeOverlap ||
+				record.Coverage.RangeEvidence != CoverageComplete ||
+				record.Evidence.PatchVerification != PatchLineReconstructionVerified ||
+				record.PlatformState.AuthorReplyObserved.Known ||
+				containsReason(record.Coverage.Reasons, ReasonIdentityConflict) ||
+				!containsReason(got.Coverage.Reasons, ReasonIdentityConflict) {
+				t.Fatalf("reply-conflict report lost evidence or scoped its reason incorrectly: coverage=%#v record=%#v",
+					got.Coverage, record)
+			}
+		})
+	}
+}
+
 func TestBuildGoldenReports(t *testing.T) {
 	rows := []buildTestRow{
 		{commentID: "2", resolved: domain.KnownObservation(true), line: 7},
@@ -1421,25 +1549,30 @@ func commentIDs(records []Record) []string {
 }
 
 type buildTestRow struct {
-	commentID              string
-	resolved               domain.Observation[bool]
-	line                   int64
-	anchorPath             *domain.RepoPath
-	diffHunk               *domain.Observation[string]
-	anchorOverride         *ports.ReviewCommentAnchor
-	threadAnchor           *buildTestThreadAnchorFixture
-	hasAuthorReply         bool
-	hasUnknownAuthorReply  bool
-	nestedCoverage         ports.EnumerationCoverage
-	evidence               *buildTestStructuralFixture
-	sourcePresence         buildTestSourcePresence
-	omitRESTID             bool
-	omitRESTNodeID         bool
-	omitGraphThread        bool
-	omitGraphNode          bool
-	omitGraphDBID          bool
-	graphDBIDErrorAffected bool
-	graphDBIDOverride      string
+	commentID               string
+	restAuthorOverride      string
+	graphAuthorOverride     string
+	replyAuthorConflict     bool
+	replyChronologyConflict bool
+	replyIdentityConflict   bool
+	resolved                domain.Observation[bool]
+	line                    int64
+	anchorPath              *domain.RepoPath
+	diffHunk                *domain.Observation[string]
+	anchorOverride          *ports.ReviewCommentAnchor
+	threadAnchor            *buildTestThreadAnchorFixture
+	hasAuthorReply          bool
+	hasUnknownAuthorReply   bool
+	nestedCoverage          ports.EnumerationCoverage
+	evidence                *buildTestStructuralFixture
+	sourcePresence          buildTestSourcePresence
+	omitRESTID              bool
+	omitRESTNodeID          bool
+	omitGraphThread         bool
+	omitGraphNode           bool
+	omitGraphDBID           bool
+	graphDBIDErrorAffected  bool
+	graphDBIDOverride       string
 }
 
 type buildTestThreadAnchorFixture struct {
@@ -1646,11 +1779,25 @@ func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options bu
 		if row.omitRESTNodeID {
 			restNodeID = domain.UnknownObservation[string]()
 		}
+		restAuthor := reviewer
+		if row.restAuthorOverride != "" {
+			restAuthor, err = ports.NewAuthorLogin(row.restAuthorOverride)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		graphAuthor := reviewer
+		if row.graphAuthorOverride != "" {
+			graphAuthor, err = ports.NewAuthorLogin(row.graphAuthorOverride)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		restRow := ports.ReviewCommentObservation{
 			RESTID:    restID,
 			NodeID:    restNodeID,
 			Relation:  ports.ReviewCommentRelationRoot,
-			Author:    domain.KnownObservation(reviewer),
+			Author:    domain.KnownObservation(restAuthor),
 			CreatedAt: domain.KnownObservation(base.Add(time.Duration(index+1) * time.Minute)),
 			Anchor: ports.ReviewCommentAnchor{Fields: domain.AnchorObservation{
 				OriginalCommit:    originalCommit,
@@ -1690,7 +1837,7 @@ func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options bu
 			ThreadID:      domain.KnownObservation(threadID),
 			NodeID:        domain.KnownObservation(rootNodeID),
 			DatabaseID:    domain.KnownObservation(row.commentID),
-			Author:        domain.KnownObservation(reviewer),
+			Author:        domain.KnownObservation(graphAuthor),
 			CreatedAt:     domain.KnownObservation(base.Add(time.Duration(index+1) * time.Minute)),
 			ReplyToNodeID: domain.NullObservation[string](),
 		}
@@ -1722,14 +1869,27 @@ func buildTestExecutionWithOptions(t testing.TB, rows []buildTestRow, options bu
 		}
 		if row.hasAuthorReply {
 			if row.sourcePresence != buildTestRESTOnly && row.sourcePresence != buildTestOrphanThread {
-				graphComments = append(graphComments, ports.ReviewThreadCommentObservation{
+				reply := ports.ReviewThreadCommentObservation{
 					ThreadID:      domain.KnownObservation(threadID),
 					NodeID:        domain.KnownObservation("REPLY_NODE_" + rootNodeID),
 					DatabaseID:    domain.KnownObservation("9" + row.commentID),
 					Author:        domain.KnownObservation(owner),
 					CreatedAt:     domain.KnownObservation(base.Add(time.Duration(index+1)*time.Minute + time.Second)),
 					ReplyToNodeID: domain.KnownObservation(rootNodeID),
-				})
+				}
+				graphComments = append(graphComments, reply)
+				if row.replyAuthorConflict || row.replyChronologyConflict || row.replyIdentityConflict {
+					conflict := reply
+					switch {
+					case row.replyAuthorConflict:
+						conflict.Author = domain.KnownObservation(reviewer)
+					case row.replyChronologyConflict:
+						conflict.CreatedAt = domain.KnownObservation(conflict.CreatedAt.Value.Add(time.Second))
+					case row.replyIdentityConflict:
+						conflict.DatabaseID = domain.KnownObservation("8" + row.commentID)
+					}
+					graphComments = append(graphComments, conflict)
+				}
 			}
 		}
 		if row.hasUnknownAuthorReply {
