@@ -35,6 +35,8 @@ jobs:
         run: go test -race ./...
       - name: Build
         run: go build ./...
+      - name: Verify modules
+        run: go mod verify
       - name: Install pinned schema validation tooling
         run: python3 -m pip install --disable-pip-version-check -r validation/requirements-ci.txt
       - name: Test offline validation tooling
