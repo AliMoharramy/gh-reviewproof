@@ -96,7 +96,7 @@ def expected_observation(classification: str) -> dict[str, object]:
                 "changed_old_ranges": None,
                 "insertion_boundaries": None,
                 "adjacent_insertion": None,
-                "patch_verification": "unavailable",
+                "patch_verification": "not_applicable",
             }
         )
     elif classification == "file_removed":
@@ -109,7 +109,7 @@ def expected_observation(classification: str) -> dict[str, object]:
                 "changed_old_ranges": None,
                 "insertion_boundaries": None,
                 "adjacent_insertion": None,
-                "patch_verification": "unavailable",
+                "patch_verification": "not_applicable",
             }
         )
     known = [key for key, value in facts.items() if value is not None]
@@ -167,7 +167,8 @@ def make_case(
     ]
     original = ORIGINAL_SHA
     old_blob = OLD_BLOB
-    head_blob = OLD_BLOB if classification == "file_unchanged" else HEAD_BLOB
+    head_blob = None if classification == "file_removed" else OLD_BLOB if classification == "file_unchanged" else HEAD_BLOB
+    head_path_status = "absent" if classification in ("file_removed", "file_renamed") else "present"
     anchor = {
         "path": "src/synthetic.go",
         "side": "RIGHT",
@@ -193,6 +194,8 @@ def make_case(
             "old_blob": old_blob,
             "head_blob": head_blob,
             "anchor_evidence_sha256": sha256(f"anchor:{case_id}"),
+            "head_path_status": head_path_status,
+            "head_path_evidence_sha256": sha256(f"head-path:{case_id}"),
             "visibility": "synthetic",
             "visibility_evidence_sha256": sha256(f"visibility:{case_id}"),
             "observed_at": "2026-11-25T09:00:00Z",
@@ -218,6 +221,12 @@ def make_case(
             "adjudication": {"status": "not_required", "adjudicator_id": None, "timestamp": None, "evidence_sha256": None, "decision": None},
         },
     }
+
+
+def as_file_anchor(case: dict[str, object]) -> dict[str, object]:
+    anchor = case["source"]["anchor"]
+    anchor.update(side=None, start_side=None, subject="FILE", start=None, end=None)
+    return case
 
 
 def make_report(cases: list[dict[str, object]], *, classification_override: str | None = None, partial_unknown: bool = False) -> dict[str, object]:
@@ -256,7 +265,12 @@ def make_report(cases: list[dict[str, object]], *, classification_override: str 
             evidence = dict(expected)
             if classification_override is not None:
                 evidence = dict(expected_observation(classification_override)["facts"])
-            record_coverage = {"reply_enumeration": "complete", "range_evidence": "complete", "reasons": []}
+            observed_class = classification_override or expected_class
+            if observed_class in ("file_renamed", "file_removed"):
+                reason = "unsupported_rename" if observed_class == "file_renamed" else "file_removed"
+                record_coverage = {"reply_enumeration": "complete", "range_evidence": "partial", "reasons": [reason]}
+            else:
+                record_coverage = {"reply_enumeration": "complete", "range_evidence": "complete", "reasons": []}
             platform = {"resolved": False, "outdated": False, "author_reply_observed": False}
             relation = "ancestor"
             compare_coverage = "not_truncated_observed"
@@ -297,10 +311,13 @@ def make_report(cases: list[dict[str, object]], *, classification_override: str 
                 "requires_human_review": True,
             }
         )
-    if partial_unknown:
+    has_file_level_classification = any(
+        record["evidence"]["classification"] in ("file_renamed", "file_removed") for record in records
+    )
+    if partial_unknown or has_file_level_classification:
         status = "partial"
-        reasons = ["incomplete_comments"]
-        rest_comments = "partial"
+        reasons = ["incomplete_comments"] if partial_unknown else []
+        rest_comments = "partial" if partial_unknown else "complete"
     else:
         status = "complete"
         reasons = []
@@ -578,6 +595,140 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         self.assertEqual(summary["numeric_benchmark_gate"]["status"], "not_met")
         self.assertEqual(summary["provenance"]["valid_report_count"], 2)
 
+    def test_valid_file_removed_is_assessed_with_independent_head_absence(self) -> None:
+        case = as_file_anchor(make_case("verified-file-removal", classification="file_removed", anchor_type="file"))
+        report = make_report([case])
+        evidence = report["records"][0]["evidence"]
+        self.assertEqual(evidence["classification"], "file_removed")
+        self.assertIsNone(evidence["direct_overlap"])
+        self.assertIsNone(evidence["nearest_changed_old_line_distance"])
+        self.assertIsNone(evidence["nearest_changed_old_lines"])
+        self.assertIsNone(evidence["changed_old_ranges"])
+        self.assertIsNone(evidence["insertion_boundaries"])
+        self.assertIsNone(evidence["adjacent_insertion"])
+        self.assertEqual(evidence["patch_verification"], "not_applicable")
+        self.assertEqual(case["source"]["head_path_status"], "absent")
+        self.assertIsNone(case["source"]["head_blob"])
+        run = make_run(self.evidence_root, run_id="verified-file-removal", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(cohort["binding_issue_counts"], {})
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 1)
+        self.assertEqual(cohort["correct_definitive_observations"], 1)
+
+    def test_valid_file_removed_against_independently_present_path_is_false(self) -> None:
+        case = as_file_anchor(make_case("incorrect-file-removal", classification="file_unchanged", anchor_type="file"))
+        case["source"]["head_blob"] = None
+        case["source"]["head_path_status"] = "present"
+        report = make_report([case], classification_override="file_removed")
+        run = make_run(self.evidence_root, run_id="incorrect-file-removal", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 1)
+        self.assertEqual(cohort["false_definitive_count"], 1)
+        self.assertEqual(cohort["correct_definitive_observations"], 0)
+
+    def test_file_removed_is_unassessable_without_verified_head_absence(self) -> None:
+        case = as_file_anchor(make_case("unverified-file-removal", classification="file_removed", anchor_type="file"))
+        case["source"]["head_path_status"] = "unavailable"
+        case["source"]["head_path_evidence_sha256"] = None
+        report = make_report([case])
+        run = make_run(self.evidence_root, run_id="unverified-file-removal", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(cohort["valid_unassessable_report_attempt_count"], 1)
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 0)
+        self.assertEqual(cohort["correct_definitive_observations"], 0)
+        self.assertEqual(cohort["unassessed_definitive_count"], 1)
+
+    def test_head_path_absence_cannot_be_asserted_without_retained_evidence(self) -> None:
+        case = as_file_anchor(make_case("absence-without-evidence", classification="file_removed", anchor_type="file"))
+        case["source"]["head_path_status"] = "absent"
+        case["source"]["head_path_evidence_sha256"] = None
+        report = make_report([case])
+        run = make_run(self.evidence_root, run_id="absence-without-evidence", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        with self.assertRaises(AnalysisError) as raised:
+            self.analyze_ledger(make_ledger([case], [run]))
+        self.assertEqual(raised.exception.code, "ledger_value_invalid")
+
+    def test_valid_file_renamed_uses_blob_identities_and_unknown_ranges(self) -> None:
+        case = as_file_anchor(make_case("verified-file-rename", classification="file_renamed", anchor_type="file"))
+        report = make_report([case])
+        evidence = report["records"][0]["evidence"]
+        self.assertEqual(evidence["classification"], "file_renamed")
+        self.assertIsNone(evidence["direct_overlap"])
+        self.assertIsNone(evidence["nearest_changed_old_line_distance"])
+        self.assertIsNone(evidence["nearest_changed_old_lines"])
+        self.assertIsNone(evidence["changed_old_ranges"])
+        self.assertIsNone(evidence["insertion_boundaries"])
+        self.assertIsNone(evidence["adjacent_insertion"])
+        self.assertEqual(evidence["patch_verification"], "not_applicable")
+        self.assertEqual(case["source"]["head_path_status"], "absent")
+        self.assertIsNotNone(case["source"]["head_blob"])
+        run = make_run(self.evidence_root, run_id="verified-file-rename", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 1)
+        self.assertEqual(cohort["correct_definitive_observations"], 1)
+
+    def test_missing_endpoint_evidence_remains_unassessable_in_valid_partial_report(self) -> None:
+        case = make_case("missing-endpoint-partial")
+        case["source"]["head_blob"] = None
+        case["source"]["head_path_status"] = "unavailable"
+        case["source"]["head_path_evidence_sha256"] = None
+        report = make_report([case], partial_unknown=True)
+        run = make_run(self.evidence_root, run_id="missing-endpoint-partial", cases=[case], stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 0)
+        self.assertEqual(cohort["successfully_assessed_case_count"], 0)
+
+    def test_heldout_supported_root_gate_ignores_unsupported_and_ambiguous_abstentions(self) -> None:
+        cases = [
+            make_case(
+                f"mixed-heldout-{index}",
+                cohort="held_out",
+                state="supported" if index == 0 else "unsupported" if index % 2 else "ambiguous",
+                pr_number=22500,
+                scenario_id=None,
+            )
+            for index in range(50)
+        ]
+        for case in cases:
+            case["source"]["visibility"] = "public"
+        report = make_report(cases, partial_unknown=True)
+        run = make_run(self.evidence_root, run_id="mixed-heldout", cases=cases, stdout=json.dumps(report).encode(), process_exit_code=3)
+        summary = self.analyze_ledger(make_ledger(cases, [run]))
+        heldout = summary["cohorts"]["held_out"]
+        self.assertEqual(heldout["successfully_assessed_case_count"], 50)
+        self.assertEqual(heldout["correct_abstentions"], 49)
+        self.assertEqual(heldout["successfully_assessed_supported_root_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["held_out_independently_assessed_roots_at_least_50"])
+
+    def test_controlled_scenarios_count_only_valid_scored_outcomes(self) -> None:
+        supported = make_case("scenario-supported", pr_number=22601)
+        abstention = make_case("scenario-abstention", state="unsupported", pr_number=22602)
+        failed = make_case("scenario-failed", state="ambiguous", pr_number=22603)
+        missing = make_case("scenario-missing", pr_number=22604)
+        supported_report = make_report([supported])
+        abstention_report = make_report([abstention], partial_unknown=True)
+        supported_run = make_run(self.evidence_root, run_id="scenario-supported", cases=[supported], stdout=json.dumps(supported_report).encode())
+        abstention_run = make_run(self.evidence_root, run_id="scenario-abstention", cases=[abstention], stdout=json.dumps(abstention_report).encode(), process_exit_code=3)
+        failed_run = make_run(self.evidence_root, run_id="scenario-failed", cases=[failed], stdout=b"synthetic failure\n", process_exit_code=1)
+        summary = self.analyze_ledger(make_ledger([supported, abstention, failed, missing], [supported_run, abstention_run, failed_run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["registered_scenario_count"], 4)
+        self.assertEqual(control["attempted_scenario_count"], 3)
+        self.assertEqual(control["successfully_assessed_scenario_count"], 2)
+        self.assertEqual(control["correct_abstentions"], 1)
+        self.assertEqual(control["not_attempted_case_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["controlled_scenarios_at_least_30"])
+
     def test_multiple_roots_from_one_pr_keep_independent_original_commits(self) -> None:
         first = make_case("multi-root-a")
         second = make_case("multi-root-b")
@@ -802,6 +953,7 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         control = {
             **common,
             "supported_denominator": 1,
+            "successfully_assessed_scenario_count": 30,
             "unsupported_case_count": 1,
             "ambiguous_case_count": 1,
             "strata": {"change_types": {"boundary": 1}},
@@ -810,6 +962,7 @@ class BenchmarkAnalysisTests(unittest.TestCase):
             **common,
             "supported_denominator": 50,
             "successfully_assessed_case_count": 50,
+            "successfully_assessed_supported_root_count": 50,
             "strata": {
                 "anchor_types": {key: 1 for key in anchors},
                 "change_types": {key: 1 for key in change_types[:4]},
@@ -831,10 +984,8 @@ class BenchmarkAnalysisTests(unittest.TestCase):
             {"live_private_independent_evidence_required"},
         )
 
-        def all_control_scenarios_removed(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
-            for case in inputs[0].values():
-                if case["cohort"] == "controlled":
-                    case["scenario_id"] = None
+        def too_few_assessed_control_scenarios(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            inputs[1]["controlled"]["successfully_assessed_scenario_count"] = 29
 
         def fewer_heldout_prs(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
             for case in inputs[0].values():
@@ -863,10 +1014,10 @@ class BenchmarkAnalysisTests(unittest.TestCase):
             "candidate_cohort_sources_are_public": lambda inputs: next(
                 case for case in inputs[0].values() if case["cohort"] == "controlled"
             )["source"].update(visibility="synthetic"),
-            "controlled_scenarios_at_least_30": all_control_scenarios_removed,
+            "controlled_scenarios_at_least_30": too_few_assessed_control_scenarios,
             "held_out_public_prs_at_least_20": fewer_heldout_prs,
             "held_out_supported_roots_at_least_50": lambda inputs: inputs[1]["held_out"].update(supported_denominator=49),
-            "held_out_independently_assessed_roots_at_least_50": lambda inputs: inputs[1]["held_out"].update(successfully_assessed_case_count=49),
+            "held_out_independently_assessed_roots_at_least_50": lambda inputs: inputs[1]["held_out"].update(successfully_assessed_supported_root_count=49),
             "held_out_spans_five_repositories": fewer_heldout_repositories,
             "held_out_spans_all_anchor_types": remove_anchor_type,
             "held_out_spans_all_supported_classes": fewer_heldout_classes,

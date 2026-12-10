@@ -209,8 +209,16 @@ def _is_mapping(value: Any) -> bool:
     return isinstance(value, dict)
 
 
-def _keys(value: Any, expected: Iterable[str], code: str = "ledger_shape_invalid") -> None:
-    if not _is_mapping(value) or set(value) != set(expected):
+def _keys(
+    value: Any,
+    expected: Iterable[str],
+    code: str = "ledger_shape_invalid",
+    *,
+    optional: Iterable[str] = (),
+) -> None:
+    required_keys = set(expected)
+    allowed_keys = required_keys | set(optional)
+    if not _is_mapping(value) or not required_keys.issubset(value) or not set(value).issubset(allowed_keys):
         _fail(code)
 
 
@@ -545,6 +553,7 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
             "observed_at",
             "anchor",
         ),
+        optional=("head_path_status", "head_path_evidence_sha256"),
     )
     _public_pr_key(source["reference"])
     if source["original_sha"] is not None:
@@ -557,6 +566,15 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
         _hash(source["head_blob"], sha256=False)
     if source["anchor_evidence_sha256"] is not None:
         _hash(source["anchor_evidence_sha256"])
+    head_path_status = source.get("head_path_status", "unavailable")
+    head_path_evidence = source.get("head_path_evidence_sha256")
+    if head_path_status not in ("present", "absent", "unavailable"):
+        _fail("ledger_value_invalid")
+    if head_path_status == "unavailable":
+        if head_path_evidence is not None:
+            _fail("ledger_contradiction")
+    else:
+        _hash(head_path_evidence)
     if source["visibility"] not in ("public", "synthetic"):
         _fail("source_visibility_invalid")
     _hash(source["visibility_evidence_sha256"])
@@ -566,6 +584,8 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
     _keys(anchor, ("path", "side", "start_side", "subject", "start", "end", "original_commit_sha", "comment_commit_sha"))
     if anchor["path"] is not None:
         _string(anchor["path"], max_length=1024)
+    elif head_path_status != "unavailable":
+        _fail("ledger_contradiction")
     for key in ("side", "start_side"):
         if anchor[key] not in (None, "LEFT", "RIGHT"):
             _fail("ledger_value_invalid")
@@ -599,6 +619,14 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
         _fail("ledger_value_invalid")
 
     _ground_truth_shape(case["ground_truth"], strata, labels_frozen_at)
+    ground_truth = case["ground_truth"]
+    expected_class = ground_truth["expected_facts"]["classification"]
+    if (
+        ground_truth["state"] == "supported"
+        and expected_class in ("file_renamed", "file_removed")
+        and head_path_status == "present"
+    ):
+        _fail("ledger_contradiction")
 
 
 def _ground_truth_shape(ground_truth: Any, strata: dict[str, Any], labels_frozen_at: dt.datetime) -> None:
@@ -1298,9 +1326,42 @@ def _report_cross_checks(
             continue
         bound.add(record["record_id"])
         source = case["source"]
+        record_class = record["evidence"]["classification"]
+        ground_truth = case["ground_truth"]
+        expected_class = (
+            ground_truth["expected_facts"]["classification"]
+            if ground_truth["state"] == "supported"
+            else None
+        )
+        source_head_path_status = source.get("head_path_status", "unavailable")
+        source_head_path_evidence = source.get("head_path_evidence_sha256")
+        head_path_state_verified = (
+            source_head_path_status in ("present", "absent")
+            and source_head_path_evidence is not None
+        )
+        file_level_context = record_class in ("file_renamed", "file_removed") or expected_class in (
+            "file_renamed",
+            "file_removed",
+        )
+        removed_observation_assessable = (
+            source["old_blob"] is not None
+            and head_path_state_verified
+            and (
+                (record_class == "file_removed" and source_head_path_status == "present")
+                or (
+                    source_head_path_status == "absent"
+                    and ground_truth["state"] == "supported"
+                    and expected_class == "file_removed"
+                )
+            )
+        )
         if report["head_sha"] != source["head_sha"]:
             issues.add("report_head_mismatch")
             continue
+        record_assessable = recheck_verified
+        if file_level_context and not head_path_state_verified:
+            record_assessable = False
+            issues.add("root_head_path_unavailable")
         anchor = record["anchor"]
         expected_anchor = source["anchor"]
         file_anchor_without_line_range = (
@@ -1333,11 +1394,19 @@ def _report_cross_checks(
             expected_value = source[key]
             observed_value = provenance[key]
             if expected_value is None:
+                # Removal uses explicit path evidence plus an independently
+                # assessed removal label; a null blob alone is never enough.
+                if key == "head_blob" and observed_value is None and removed_observation_assessable:
+                    continue
                 record_assessable = False
                 issues.add("root_provenance_unavailable")
             elif observed_value is None:
                 record_assessable = False
-                issues.add("report_provenance_unavailable")
+                issues.add(
+                    "report_provenance_mismatch"
+                    if key == "head_blob" and record_class == "file_removed"
+                    else "report_provenance_unavailable"
+                )
             elif observed_value != expected_value:
                 record_assessable = False
                 issues.add("report_provenance_mismatch")
@@ -1350,7 +1419,7 @@ def _report_cross_checks(
             or source["anchor_evidence_sha256"] is None
             or any(anchor[key] is None for key in required_anchor_fields)
             or source["old_blob"] is None
-            or source["head_blob"] is None
+            or (source["head_blob"] is None and not removed_observation_assessable)
         ):
             record_assessable = False
             issues.add("root_immutable_evidence_unavailable")
@@ -1529,6 +1598,8 @@ def _cohort_metrics(
     strata = {"repositories": Counter(), "anchor_types": Counter(), "structural_classes": Counter(), "change_types": Counter()}
     unresolved_disagreements = 0
     successful_assessments: set[str] = set()
+    successfully_assessed_supported_roots: set[str] = set()
+    independently_scored_case_ids: set[str] = set()
     bound_observations: set[str] = set()
     unassessed_valid_observations = 0
     unbound_observations = 0
@@ -1561,22 +1632,28 @@ def _cohort_metrics(
         claims = _claims(record)
         if assessable:
             successful_assessments.add(case_id)
+            if gt["state"] == "supported":
+                successfully_assessed_supported_roots.add(case["source"]["root_reference_sha256"])
         elif claims:
             unassessed_valid_observations += 1
 
         outcome = _score_observation(case, record)[0] if assessable or not claims else "unverifiable"
         if outcome == "correct_definitive":
             observations["correct_definitive"] += 1
+            independently_scored_case_ids.add(case_id)
         elif outcome == "incorrect_definitive":
             observations["incorrect_definitive"] += 1
+            independently_scored_case_ids.add(case_id)
         elif outcome == "unverifiable":
             observations["unverifiable_definitive"] += 1
             if gt["state"] == "supported":
                 observations["supported_unverifiable_definitive"] += 1
         elif gt["state"] == "supported":
             observations["incorrect_abstention"] += 1
+            independently_scored_case_ids.add(case_id)
         elif gt["state"] in ("unsupported", "ambiguous"):
             observations["correct_abstention"] += 1
+            independently_scored_case_ids.add(case_id)
         else:
             observations["unlabeled_abstention"] += 1
 
@@ -1696,7 +1773,20 @@ def _cohort_metrics(
                 repeat_unverifiable_definitive += 1
                 repeat_counts["unverifiable_definitive"] += 1
 
-    scenario_count = len({case["scenario_id"] for case in eligible.values() if case["scenario_id"] is not None})
+    scenario_cases: dict[str, set[str]] = defaultdict(set)
+    attempted_scenarios: set[str] = set()
+    for case_id, case in eligible.items():
+        scenario_id = case["scenario_id"]
+        if scenario_id is None:
+            continue
+        scenario_cases[scenario_id].add(case_id)
+        if case_id in primary_run_for_case:
+            attempted_scenarios.add(scenario_id)
+    scenario_count = len(scenario_cases)
+    successfully_assessed_scenarios = sum(
+        scenario_case_ids.issubset(independently_scored_case_ids)
+        for scenario_case_ids in scenario_cases.values()
+    )
     distinct_pr_count = len({
         _public_pr_key(case["source"]["reference"])
         for case in eligible.values()
@@ -1706,6 +1796,9 @@ def _cohort_metrics(
         "eligible_case_count": len(eligible),
         "excluded_case_count": len(members) - len(eligible),
         "distinct_scenario_count": scenario_count,
+        "registered_scenario_count": scenario_count,
+        "attempted_scenario_count": len(attempted_scenarios),
+        "successfully_assessed_scenario_count": successfully_assessed_scenarios,
         "distinct_public_pr_count": distinct_pr_count,
         "distinct_repository_count": len(strata["repositories"]),
         "distinct_root_count": len({case["source"]["root_reference_sha256"] for case in eligible.values()}),
@@ -1717,6 +1810,7 @@ def _cohort_metrics(
         "not_attempted_case_count": len(eligible) - len(set(primary_run_for_case)),
         "attempted_case_count": len(primary_run_for_case),
         "successfully_assessed_case_count": len(successful_assessments),
+        "successfully_assessed_supported_root_count": len(successfully_assessed_supported_roots),
         "valid_bound_observation_case_count": len(bound_observations),
         "insufficient_assessment_case_count": len(eligible) - len(successful_assessments),
         "unassessed_valid_observation_count": unassessed_valid_observations,
@@ -1821,11 +1915,6 @@ def _gate_status(
         for case in cases.values()
         if case["cohort"] == "held_out" and case["eligible"] and case["ground_truth"]["state"] == "supported"
     }
-    control_scenarios = {
-        case["scenario_id"]
-        for case in cases.values()
-        if case["cohort"] == "controlled" and case["eligible"] and case["scenario_id"] is not None
-    }
     heldout_repositories = {
         _public_pr_key(case["source"]["reference"])[:2]
         for case in cases.values()
@@ -1841,10 +1930,10 @@ def _gate_status(
     checks = {
         "live_private_independent_evidence_required": dataset_classification == "live_private",
         "candidate_cohort_sources_are_public": candidate_sources_public,
-        "controlled_scenarios_at_least_30": len(control_scenarios) >= 30,
+        "controlled_scenarios_at_least_30": control["successfully_assessed_scenario_count"] >= 30,
         "held_out_public_prs_at_least_20": len(heldout_prs) >= 20,
         "held_out_supported_roots_at_least_50": heldout["supported_denominator"] >= 50,
-        "held_out_independently_assessed_roots_at_least_50": heldout["successfully_assessed_case_count"] >= 50,
+        "held_out_independently_assessed_roots_at_least_50": heldout["successfully_assessed_supported_root_count"] >= 50,
         "held_out_spans_five_repositories": len(heldout_repositories) >= 5,
         "held_out_spans_all_anchor_types": all(anchor in heldout["strata"]["anchor_types"] for anchor in ANCHOR_TYPES),
         "held_out_spans_all_supported_classes": all(name in heldout_classes for name in STRUCTURAL_CLASSES[:-1]),
@@ -1967,7 +2056,7 @@ def summary_markdown(summary: dict[str, Any]) -> bytes:
         "",
         f"Numeric benchmark gate: **{summary['numeric_benchmark_gate']['status']}**.",
         "",
-        "| Cohort | Eligible | Scenarios | Public PRs | Supported roots | Correct definitive | False definitive | Definitive coverage | Failed or missing observations |",
+        "| Cohort | Eligible | Registered / attempted / assessed scenarios | Public PRs | Supported roots | Correct definitive | False definitive | Definitive coverage | Failed or missing observations |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for cohort in ("controlled", "held_out"):
@@ -1975,7 +2064,9 @@ def summary_markdown(summary: dict[str, Any]) -> bytes:
         coverage = "not measured" if item["definitive_coverage"] is None else f"{item['definitive_coverage']:.4f}"
         no_observation = item["cases_without_valid_observation"] + item["unreported_cases"]
         lines.append(
-            f"| {cohort} | {item['eligible_case_count']} | {item['distinct_scenario_count']} | {item['distinct_public_pr_count']} | {item['supported_denominator']} | "
+            f"| {cohort} | {item['eligible_case_count']} | "
+            f"{item['registered_scenario_count']} / {item['attempted_scenario_count']} / {item['successfully_assessed_scenario_count']} | "
+            f"{item['distinct_public_pr_count']} | {item['supported_denominator']} | "
             f"{item['correct_definitive_observations']} | {item['false_definitive_count']} | {coverage} | {no_observation} |"
         )
     lines.extend(("", "## Numeric gate checks", "", "| Check | Result |", "| --- | --- |"))
