@@ -25,7 +25,6 @@ jobs:
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.12.14'
-          cache: false
       - name: Verify formatting
         run: python3 validation/check_gofmt.py
       - name: Test
@@ -83,7 +82,6 @@ jobs:
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.12.14'
-          cache: false
       - name: Cross-compile and verify artifact
         run: |
           set -euo pipefail
