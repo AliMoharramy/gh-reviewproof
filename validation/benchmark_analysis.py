@@ -1368,7 +1368,6 @@ def _report_cross_checks(
             case["strata"]["anchor_type"] == "file"
             and expected_anchor["subject"] == "FILE"
         )
-        record_assessable = recheck_verified
         for key in ("path", "side", "start_side", "subject", "start", "end", "original_commit_sha", "comment_commit_sha"):
             expected_value = expected_anchor[key]
             observed_value = anchor[key]

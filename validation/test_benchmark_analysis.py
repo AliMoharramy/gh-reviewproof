@@ -675,6 +675,31 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         self.assertEqual(cohort["successfully_assessed_supported_root_count"], 1)
         self.assertEqual(cohort["correct_definitive_observations"], 1)
 
+    def test_file_rename_without_independent_head_path_state_is_unassessed(self) -> None:
+        case = as_file_anchor(make_case("unverified-file-rename", classification="file_renamed", anchor_type="file"))
+        case["source"]["head_path_status"] = "unavailable"
+        case["source"]["head_path_evidence_sha256"] = None
+        report = make_report([case])
+        self.assertEqual(report["records"][0]["evidence"]["classification"], "file_renamed")
+        self.assertEqual(report["records"][0]["provenance"]["old_blob"], OLD_BLOB)
+        self.assertEqual(report["records"][0]["provenance"]["head_blob"], HEAD_BLOB)
+        run = make_run(
+            self.evidence_root,
+            run_id="unverified-file-rename",
+            cases=[case],
+            stdout=json.dumps(report).encode(),
+            process_exit_code=3,
+        )
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        cohort = summary["cohorts"]["controlled"]
+        self.assertEqual(cohort["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(summary["provenance"]["valid_report_count"], 1)
+        self.assertEqual(cohort["valid_unassessable_report_attempt_count"], 1)
+        self.assertEqual(cohort["successfully_assessed_supported_root_count"], 0)
+        self.assertEqual(cohort["correct_definitive_observations"], 0)
+        self.assertEqual(cohort["unassessed_definitive_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["no_unassessed_definitive_claims"])
+
     def test_missing_endpoint_evidence_remains_unassessable_in_valid_partial_report(self) -> None:
         case = make_case("missing-endpoint-partial")
         case["source"]["head_blob"] = None
