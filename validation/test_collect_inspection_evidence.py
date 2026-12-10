@@ -11,7 +11,9 @@ import sys
 import tempfile
 import threading
 import time
+import textwrap
 import unittest
+from unittest import mock
 
 from validation import collect_inspection_evidence as runner
 
@@ -23,7 +25,7 @@ ARGS = ["inspect", "https://github.com/owner/repo/pull/17", "--format", "json"]
 
 def make_child(directory: pathlib.Path, body: str, name: str = "synthetic-child") -> pathlib.Path:
     path = directory / name
-    path.write_text(f"#!{sys.executable}\n{body}\n", encoding="utf-8")
+    path.write_text(f"#!{sys.executable}\n{textwrap.dedent(body)}\n", encoding="utf-8")
     path.chmod(0o700)
     return path
 
@@ -106,6 +108,13 @@ def pid_is_gone(pid: int, seconds: float = 2.0) -> bool:
             return True
         time.sleep(0.02)
     return False
+
+
+def kill_pid(pid: int) -> None:
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 class EvidenceRunnerTests(unittest.TestCase):
@@ -230,8 +239,11 @@ class EvidenceRunnerTests(unittest.TestCase):
             "timeout-child",
         )
         evidence = self.evidence()
+        started = time.monotonic()
         result = run_runner(child, evidence, timeout=0.35)
+        elapsed = time.monotonic() - started
         manifest = read_manifest(evidence)
+        self.assertLess(elapsed, 2.0, f"timeout cleanup took {elapsed:.3f}s")
         self.assertEqual(result.returncode, 1)
         self.assertEqual(manifest["collection_status"], "interrupted")
         self.assertEqual(manifest["termination_reason"], "timeout")
@@ -406,6 +418,204 @@ class EvidenceRunnerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(evidence.exists())
         self.assertNotIn(canary.encode("ascii"), result.stdout + result.stderr)
+
+    def test_descendant_retaining_pipe_has_bounded_shutdown(self) -> None:
+        pid_path = self.root / "detached-descendant.pid"
+        ready_path = self.root / "detached-descendant.ready"
+        child_code = (
+            "import os,pathlib,time; os.setsid(); "
+            f"pathlib.Path({str(ready_path)!r}).write_text('ready'); time.sleep(30)"
+        )
+        child = make_child(
+            self.root,
+            f"""
+            import pathlib, subprocess, sys, time
+            p = subprocess.Popen([sys.executable, '-c', {child_code!r}])
+            pathlib.Path({str(pid_path)!r}).write_text(str(p.pid))
+            ready = pathlib.Path({str(ready_path)!r})
+            deadline = time.monotonic() + 2
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            raise SystemExit(0)
+            """,
+            "pipe-holding-child",
+        )
+        evidence = self.evidence()
+        started = time.monotonic()
+        try:
+            result = subprocess.run(
+                runner_command(child, evidence, timeout=5.0),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=1.75,
+                check=False,
+            )
+            elapsed = time.monotonic() - started
+            manifest = read_manifest(evidence)
+            self.assertLess(elapsed, 1.25, f"collector shutdown took {elapsed:.3f}s")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(manifest["collection_status"], "interrupted")
+            self.assertEqual(manifest["termination_reason"], "incomplete_stream")
+            self.assertEqual(manifest["process_exit_code"], 0)
+            self.assertTrue(ready_path.exists(), "pipe-holding descendant never started")
+            self.assertFalse(manifest["stdout_stream_complete"])
+            self.assertFalse(manifest["stderr_stream_complete"])
+            self.assertIsNone(manifest["collection_completed_at_utc"])
+        except subprocess.TimeoutExpired:
+            self.fail("collector blocked while shutting down a pipe held by a detached descendant")
+        finally:
+            if pid_path.exists():
+                child_pid = int(pid_path.read_text(encoding="ascii"))
+                kill_pid(child_pid)
+                self.assertTrue(pid_is_gone(child_pid), "synthetic detached descendant was not cleaned up")
+
+    def test_missing_raw_stderr_is_an_integrity_failure(self) -> None:
+        evidence = self.evidence()
+        raw_path = evidence / runner.STDERR_RAW
+        payload = b"inspection setup failed\n"
+        child = make_child(
+            self.root,
+            f"""
+            import pathlib, sys, time
+            raw = pathlib.Path({str(raw_path)!r})
+            payload = {payload!r}
+            sys.stderr.buffer.write(payload)
+            sys.stderr.flush()
+            deadline = time.monotonic() + 2
+            while (not raw.exists() or raw.stat().st_size < len(payload)) and time.monotonic() < deadline:
+                time.sleep(0.005)
+            if raw.exists():
+                raw.unlink()
+            """,
+            "missing-raw-stderr-child",
+        )
+        result = run_runner(child, evidence)
+        manifest = read_manifest(evidence)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertGreater(manifest["stderr_stream_bytes"], 0)
+        self.assertEqual(manifest["stderr_integrity_error"], "raw_missing")
+        self.assertEqual(manifest["collection_status"], "interrupted")
+        self.assertFalse(manifest["stderr_sanitized"])
+        self.assertFalse((evidence / runner.STDERR_FINAL).exists())
+        self.assertNotIn(payload, result.stdout + result.stderr)
+
+    def test_truncated_raw_stderr_is_sanitized_but_retained_and_incomplete(self) -> None:
+        evidence = self.evidence()
+        raw_path = evidence / runner.STDERR_RAW
+        safe = b"inspection setup failed\n"
+        payload = safe + b"private synthetic raw diagnostic canary\n"
+        child = make_child(
+            self.root,
+            f"""
+            import pathlib, sys, time
+            raw = pathlib.Path({str(raw_path)!r})
+            payload = {payload!r}
+            safe = {safe!r}
+            sys.stderr.buffer.write(payload)
+            sys.stderr.flush()
+            deadline = time.monotonic() + 2
+            while (not raw.exists() or raw.stat().st_size < len(payload)) and time.monotonic() < deadline:
+                time.sleep(0.005)
+            raw.write_bytes(safe)
+            """,
+            "truncated-raw-stderr-child",
+        )
+        result = run_runner(child, evidence)
+        manifest = read_manifest(evidence)
+        self.assertEqual(result.returncode, 1)
+        self.assertGreater(manifest["stderr_stream_bytes"], (evidence / runner.STDERR_RAW).stat().st_size)
+        self.assertEqual(manifest["stderr_integrity_error"], "raw_size_mismatch")
+        self.assertEqual(manifest["collection_status"], "interrupted")
+        self.assertEqual((evidence / runner.STDERR_RAW).read_bytes(), safe)
+        self.assertEqual((evidence / runner.STDERR_FINAL).read_bytes(), safe)
+        self.assertFalse(manifest["stderr_raw_removed"])
+        self.assertNotIn(b"private synthetic raw diagnostic canary", result.stdout + result.stderr)
+
+    def test_finalization_failure_preserves_sanitized_stderr(self) -> None:
+        evidence = self.evidence()
+        child = make_child(
+            self.root,
+            "import sys; sys.stderr.write('inspection setup failed\\n'); sys.stderr.flush()",
+            "finalized-stderr-child",
+        )
+        original_write_manifest = runner.write_manifest
+        calls = 0
+
+        def fail_once(directory: pathlib.Path, manifest: dict[str, object]) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise OSError("synthetic failure after stderr sanitization")
+            original_write_manifest(directory, manifest)
+
+        runner._INTERRUPTED.clear()
+        with mock.patch.object(runner, "write_manifest", side_effect=fail_once):
+            code, manifest = runner.run_capture(
+                str(REPO),
+                str(child),
+                str(evidence),
+                ARGS,
+                timeout_seconds=5,
+                kill_grace_seconds=0.05,
+                authorize_execution=True,
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(manifest["collection_status"], "interrupted")
+        self.assertEqual((evidence / runner.STDERR_FINAL).read_bytes(), b"inspection setup failed\n")
+        self.assertTrue(manifest["stderr_sanitized"])
+        self.assertTrue(manifest["stderr_raw_removed"])
+        self.assertIsNone(manifest["stderr_integrity_error"])
+
+    def test_interruption_before_launch_never_starts_child(self) -> None:
+        marker = self.root / "child-launched"
+        child = make_child(
+            self.root,
+            f"import pathlib; pathlib.Path({str(marker)!r}).write_text('launched')",
+            "prelaunch-interrupt-child",
+        )
+        evidence = self.evidence()
+        runner._INTERRUPTED.set()
+        try:
+            code, manifest = runner.run_capture(
+                str(REPO),
+                str(child),
+                str(evidence),
+                ARGS,
+                authorize_execution=True,
+            )
+        finally:
+            runner._INTERRUPTED.clear()
+        self.assertEqual(code, 1)
+        self.assertFalse(marker.exists())
+        self.assertEqual(manifest["collection_status"], "interrupted")
+        self.assertEqual(manifest["termination_reason"], "interrupted_before_launch")
+
+    def test_interruption_before_manifest_publish_downgrades_complete_status(self) -> None:
+        evidence = self.evidence()
+        evidence.mkdir(mode=0o700)
+        manifest = runner._new_manifest("a" * 40, "b" * 64, ARGS, 1024, 1024, 10.0)
+        manifest.update(
+            {
+                "process_status": "completed",
+                "process_exit_code": 0,
+                "collection_status": "complete",
+                "collector_exit_code": 0,
+                "process_started_at_utc": runner.utc_now(),
+                "process_completed_at_utc": runner.utc_now(),
+                "collection_completed_at_utc": runner.utc_now(),
+                "capture_finished_at_utc": runner.utc_now(),
+            }
+        )
+        runner._INTERRUPTED.set()
+        try:
+            runner.write_manifest(evidence, manifest)
+        finally:
+            runner._INTERRUPTED.clear()
+        published = read_manifest(evidence)
+        self.assertEqual(published["collection_status"], "interrupted")
+        self.assertEqual(published["termination_reason"], "interrupted_before_publish")
+        self.assertIsNone(published["collection_completed_at_utc"])
 
 
 if __name__ == "__main__":

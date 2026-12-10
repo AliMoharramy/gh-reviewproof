@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import selectors
 import signal
 import stat
 import subprocess
@@ -18,8 +19,8 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import BinaryIO, Sequence
+from dataclasses import dataclass, field
+from typing import BinaryIO, Callable, Sequence
 
 
 MAX_MANIFEST_BYTES = 65_536
@@ -28,6 +29,8 @@ MAX_STDERR_BYTES = 32 * 1024
 MAX_TIMEOUT_SECONDS = 1_800.0
 DEFAULT_TIMEOUT_SECONDS = 600.0
 DEFAULT_KILL_GRACE_SECONDS = 1.0
+PIPE_DRAIN_GRACE_SECONDS = 0.5
+POST_TERMINATION_DRAIN_SECONDS = 0.1
 ALLOWED_PROCESS_EXIT_CODES = frozenset((0, 1, 2, 3))
 
 STDOUT_PARTIAL = "stdout.partial"
@@ -57,6 +60,7 @@ class StreamState:
     bytes_written: int = 0
     limit_exceeded: bool = False
     failed: bool = False
+    digest: object = field(default_factory=hashlib.sha256, repr=False)
 
 
 def utc_now() -> str:
@@ -381,7 +385,12 @@ def sha256_file(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
-def _atomic_write(path: pathlib.Path, data: bytes) -> None:
+def _atomic_write(
+    path: pathlib.Path,
+    data: bytes,
+    *,
+    before_publish: Callable[[], bytes | None] | None = None,
+) -> None:
     if len(data) > MAX_MANIFEST_BYTES and path.name == MANIFEST_NAME:
         raise RunnerError("manifest_too_large")
     temp_fd, temp_name = tempfile.mkstemp(prefix=".manifest-", dir=path.parent)
@@ -392,6 +401,19 @@ def _atomic_write(path: pathlib.Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None:
+            replacement = before_publish()
+            if replacement is not None:
+                if len(replacement) > MAX_MANIFEST_BYTES and path.name == MANIFEST_NAME:
+                    raise RunnerError("manifest_too_large")
+                fd = os.open(
+                    temp_path,
+                    os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                )
+                with os.fdopen(fd, "wb", closefd=True) as stream:
+                    stream.write(replacement)
+                    stream.flush()
+                    os.fsync(stream.fileno())
         if os.path.lexists(path) and not stat.S_ISREG(path.lstat().st_mode):
             raise RunnerError("manifest_path_unsafe")
         os.replace(temp_path, path)
@@ -410,10 +432,26 @@ def _atomic_write(path: pathlib.Path, data: bytes) -> None:
 
 
 def write_manifest(directory: pathlib.Path, manifest: dict[str, object]) -> None:
-    payload = (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
+    def serialize() -> bytes:
+        return (json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
+
+    def check_interruption_before_publish() -> bytes | None:
+        if manifest.get("collection_status") != "complete" or not _INTERRUPTED.is_set():
+            return None
+        manifest["collection_status"] = "interrupted"
+        manifest["termination_reason"] = "interrupted_before_publish"
+        manifest["collector_exit_code"] = 1
+        manifest["collection_completed_at_utc"] = None
+        manifest["capture_finished_at_utc"] = utc_now()
+        return serialize()
+
+    _atomic_write(
+        directory / MANIFEST_NAME,
+        serialize(),
+        before_publish=check_interruption_before_publish,
     )
-    _atomic_write(directory / MANIFEST_NAME, payload)
 
 
 def _create_private_file(path: pathlib.Path) -> int:
@@ -421,42 +459,61 @@ def _create_private_file(path: pathlib.Path) -> int:
     return os.open(path, flags, 0o600)
 
 
-def _capture_stream(
-    stream: BinaryIO, path: pathlib.Path, maximum_bytes: int, state: StreamState, limit_event: threading.Event
-) -> None:
+def _write_captured_chunk(output: BinaryIO, state: StreamState, chunk: bytes, maximum_bytes: int) -> None:
+    remaining = maximum_bytes - state.bytes_written
+    kept = chunk[: max(remaining, 0)]
+    view = memoryview(kept)
+    while view:
+        written = output.write(view)
+        if written is None or written <= 0:
+            raise OSError("short evidence write")
+        state.digest.update(view[:written])  # type: ignore[attr-defined]
+        state.bytes_written += written
+        view = view[written:]
+    if len(chunk) > max(remaining, 0):
+        state.limit_exceeded = True
+
+
+def _close_pipe(selector: selectors.BaseSelector, fd: int, stream: BinaryIO) -> None:
     try:
-        fd = _create_private_file(path)
-        with os.fdopen(fd, "wb", buffering=0) as output:
-            while True:
-                # read1 returns available pipe data immediately; read() may wait for a full buffer.
-                chunk = stream.read1(65_536)
-                if not chunk:
-                    state.complete = True
-                    break
-                remaining = maximum_bytes - state.bytes_written
-                if remaining > 0:
-                    kept = chunk[:remaining]
-                    view = memoryview(kept)
-                    while view:
-                        written = output.write(view)
-                        if written is None or written <= 0:
-                            raise OSError("short evidence write")
-                        state.bytes_written += written
-                        view = view[written:]
-                if len(chunk) > max(remaining, 0):
-                    state.limit_exceeded = True
-                    limit_event.set()
-            output.flush()
-            os.fsync(output.fileno())
-    except Exception:
-        state.failed = True
-        state.complete = False
-    finally:
+        selector.unregister(fd)
+    except (KeyError, ValueError):
+        pass
+    # The selector loop is the only reader; no other thread holds BufferedReader's lock.
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def _drain_ready_pipes(
+    selector: selectors.BaseSelector,
+    ready_events: Sequence[tuple[selectors.SelectorKey, int]],
+    pipe_objects: dict[str, BinaryIO],
+    output_files: dict[str, BinaryIO],
+    states: dict[str, StreamState],
+    maximums: dict[str, int],
+) -> None:
+    for key, _mask in ready_events:
+        name = str(key.data)
+        state = states[name]
         try:
-            stream.close()
-        except Exception:
+            chunk = os.read(int(key.fd), 65_536)
+        except BlockingIOError:
+            continue
+        except OSError:
             state.failed = True
-            state.complete = False
+            _close_pipe(selector, int(key.fd), pipe_objects[name])
+            continue
+        if not chunk:
+            state.complete = True
+            _close_pipe(selector, int(key.fd), pipe_objects[name])
+            continue
+        try:
+            _write_captured_chunk(output_files[name], state, chunk, maximums[name])
+        except OSError:
+            state.failed = True
+            _close_pipe(selector, int(key.fd), pipe_objects[name])
 
 
 def _signal_group(process: subprocess.Popen[bytes], sig: int) -> None:
@@ -495,6 +552,92 @@ def _hash_or_none(path: pathlib.Path) -> str | None:
         return None
 
 
+def _record_stderr_integrity_error(manifest: dict[str, object], error: str) -> None:
+    if manifest.get("stderr_integrity_error") is None:
+        manifest["stderr_integrity_error"] = error
+
+
+def _read_private_stderr(
+    path: pathlib.Path,
+    expected_bytes: int,
+    expected_sha256: str,
+    maximum_bytes: int,
+) -> tuple[bytes | None, str | None]:
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None, "raw_missing"
+    except OSError:
+        return None, "raw_unreadable"
+    if not stat.S_ISREG(before.st_mode):
+        return None, "raw_not_regular"
+    if stat.S_IMODE(before.st_mode) & 0o077:
+        return None, "raw_unsafe_mode"
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+        )
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+                before.st_dev,
+                before.st_ino,
+            ):
+                return None, "raw_not_regular"
+            if stat.S_IMODE(opened.st_mode) & 0o077:
+                return None, "raw_unsafe_mode"
+            raw = stream.read(maximum_bytes + 1)
+            after = os.fstat(stream.fileno())
+    except OSError:
+        return None, "raw_unreadable"
+    if after.st_size != before.st_size or before.st_size != expected_bytes or len(raw) != expected_bytes:
+        return raw[:maximum_bytes], "raw_size_mismatch"
+    if hashlib.sha256(raw).hexdigest() != expected_sha256:
+        return raw[:maximum_bytes], "raw_hash_mismatch"
+    return raw, None
+
+
+def _read_finalized_stderr(
+    path: pathlib.Path,
+    manifest: dict[str, object],
+    maximum_bytes: int,
+) -> bytes | None:
+    if manifest.get("stderr_sanitized") is not True:
+        return None
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) & 0o077:
+            return None
+        if info.st_size != manifest.get("stderr_bytes") or info.st_size > maximum_bytes:
+            return None
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+        )
+        with os.fdopen(fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (
+                info.st_dev,
+                info.st_ino,
+            ):
+                return None
+            if stat.S_IMODE(opened.st_mode) & 0o077:
+                return None
+            data = stream.read(maximum_bytes + 1)
+            after = os.fstat(stream.fileno())
+    except OSError:
+        return None
+    if (
+        after.st_size != info.st_size
+        or len(data) != info.st_size
+        or hashlib.sha256(data).hexdigest() != manifest.get("stderr_sha256")
+    ):
+        return None
+    sanitized, _omitted = sanitize_stderr(data, maximum_bytes)
+    return data if sanitized == data else None
+
+
 def _finalize_files(
     directory: pathlib.Path,
     manifest: dict[str, object],
@@ -508,6 +651,17 @@ def _finalize_files(
     stderr_raw = directory / STDERR_RAW
     stderr_final = directory / STDERR_FINAL
 
+    manifest["stdout_stream_complete"] = stdout_state.complete and not stdout_state.failed
+    manifest["stderr_stream_complete"] = stderr_state.complete and not stderr_state.failed
+    manifest["stdout_stream_bytes"] = stdout_state.bytes_written
+    manifest["stderr_stream_bytes"] = stderr_state.bytes_written
+    manifest["stdout_stream_sha256"] = stdout_state.digest.hexdigest()  # type: ignore[attr-defined]
+    manifest["stderr_stream_sha256"] = stderr_state.digest.hexdigest()  # type: ignore[attr-defined]
+    manifest["stdout_limit_exceeded"] = stdout_state.limit_exceeded
+    manifest["stderr_limit_exceeded"] = stderr_state.limit_exceeded
+    if manifest.get("stderr_integrity_error") is not None:
+        integrity_ok = False
+
     try:
         if stdout_partial.exists():
             os.replace(stdout_partial, stdout_final)
@@ -518,49 +672,93 @@ def _finalize_files(
         manifest["stdout_bytes"] = stdout_final.stat().st_size
         manifest["stdout_sha256"] = _hash_or_none(stdout_final)
         manifest["finalization_stage"] = "stdout_finalized"
-        if manifest["stdout_sha256"] is None:
+        if (
+            manifest["stdout_sha256"] is None
+            or manifest["stdout_bytes"] != manifest["stdout_stream_bytes"]
+            or manifest["stdout_sha256"] != manifest["stdout_stream_sha256"]
+        ):
             integrity_ok = False
     except OSError:
         manifest["stdout_finalized"] = False
         integrity_ok = False
 
-    raw_bytes = b""
-    try:
-        if stderr_raw.exists():
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(stderr_raw, flags)
-            with os.fdopen(fd, "rb") as stream:
-                raw_bytes = stream.read(maximum_stderr_bytes + 1)
-            if len(raw_bytes) > maximum_stderr_bytes:
-                raw_bytes = raw_bytes[:maximum_stderr_bytes]
-                stderr_state.limit_exceeded = True
-        safe_bytes, omitted = sanitize_stderr(raw_bytes, maximum_stderr_bytes)
-        _atomic_write(stderr_final, safe_bytes)
-        manifest["stderr_sanitized"] = True
-        manifest["stderr_bytes"] = len(safe_bytes)
-        manifest["stderr_sha256"] = hashlib.sha256(safe_bytes).hexdigest()
-        manifest["sanitized_stderr_lines_omitted"] = omitted
-        manifest["finalization_stage"] = "stderr_sanitized"
-        try:
-            stderr_raw.unlink()
-            manifest["stderr_raw_removed"] = True
-        except FileNotFoundError:
-            manifest["stderr_raw_removed"] = True
-        except OSError:
-            manifest["stderr_raw_removed"] = False
-            integrity_ok = False
-        manifest["finalization_stage"] = "stderr_raw_removed"
-    except Exception:
-        manifest["stderr_sanitized"] = False
-        manifest["stderr_raw_removed"] = not stderr_raw.exists()
-        integrity_ok = False
+    finalized_stderr = _read_finalized_stderr(stderr_final, manifest, maximum_stderr_bytes)
+    raw_exists = os.path.lexists(stderr_raw)
+    raw_bytes: bytes | None = None
+    raw_error: str | None = None
+    if raw_exists:
+        raw_bytes, raw_error = _read_private_stderr(
+            stderr_raw,
+            int(manifest["stderr_stream_bytes"]),
+            str(manifest["stderr_stream_sha256"]),
+            maximum_stderr_bytes,
+        )
+    elif not (
+        manifest.get("stderr_raw_verified") is True
+        and manifest.get("stderr_raw_removed") is True
+        and finalized_stderr is not None
+    ):
+        raw_error = "raw_missing"
 
-    manifest["stdout_stream_complete"] = stdout_state.complete and not stdout_state.failed
-    manifest["stderr_stream_complete"] = stderr_state.complete and not stderr_state.failed
-    manifest["stdout_stream_bytes"] = stdout_state.bytes_written
-    manifest["stderr_stream_bytes"] = stderr_state.bytes_written
-    manifest["stdout_limit_exceeded"] = stdout_state.limit_exceeded
-    manifest["stderr_limit_exceeded"] = stderr_state.limit_exceeded
+    if raw_error is not None:
+        _record_stderr_integrity_error(manifest, raw_error)
+        integrity_ok = False
+        if finalized_stderr is not None:
+            # A prior sanitized artifact remains the authoritative diagnostic on retries.
+            manifest["stderr_sanitized"] = True
+        elif raw_bytes is not None:
+            try:
+                safe_bytes, omitted = sanitize_stderr(raw_bytes, maximum_stderr_bytes)
+                _atomic_write(stderr_final, safe_bytes)
+                manifest["stderr_sanitized"] = True
+                manifest["stderr_bytes"] = len(safe_bytes)
+                manifest["stderr_sha256"] = hashlib.sha256(safe_bytes).hexdigest()
+                manifest["sanitized_stderr_lines_omitted"] = omitted
+                manifest["finalization_stage"] = "stderr_sanitized"
+            except Exception:
+                _record_stderr_integrity_error(manifest, "sanitization_failed")
+                manifest["stderr_sanitized"] = False
+        else:
+            manifest["stderr_sanitized"] = False
+        manifest["stderr_raw_removed"] = False
+    elif raw_bytes is None:
+        # A previous successful finalization verified and removed the raw file.
+        # Keep its validated sanitized result intact on a retry.
+        manifest["stderr_raw_verified"] = True
+        manifest["stderr_sanitized"] = True
+        manifest["stderr_raw_removed"] = True
+    else:
+        manifest["stderr_raw_verified"] = True
+        if finalized_stderr is not None:
+            safe_bytes = finalized_stderr
+        else:
+            try:
+                safe_bytes, omitted = sanitize_stderr(raw_bytes, maximum_stderr_bytes)
+                _atomic_write(stderr_final, safe_bytes)
+                manifest["stderr_sanitized"] = True
+                manifest["stderr_bytes"] = len(safe_bytes)
+                manifest["stderr_sha256"] = hashlib.sha256(safe_bytes).hexdigest()
+                manifest["sanitized_stderr_lines_omitted"] = omitted
+                manifest["finalization_stage"] = "stderr_sanitized"
+            except Exception:
+                _record_stderr_integrity_error(manifest, "sanitization_failed")
+                manifest["stderr_sanitized"] = False
+                manifest["stderr_raw_removed"] = False
+                integrity_ok = False
+                safe_bytes = b""
+        if manifest.get("stderr_sanitized") is True:
+            try:
+                stderr_raw.unlink()
+                manifest["stderr_raw_removed"] = True
+            except FileNotFoundError:
+                manifest["stderr_raw_removed"] = True
+            except OSError:
+                manifest["stderr_raw_removed"] = False
+                _record_stderr_integrity_error(manifest, "raw_cleanup_failed")
+                integrity_ok = False
+            manifest["finalization_stage"] = "stderr_raw_removed"
+    if manifest.get("stderr_integrity_error") is not None:
+        integrity_ok = False
     manifest["output_limit_terminated"] = bool(manifest.get("output_limit_terminated", False))
     if not integrity_ok:
         manifest["finalization_stage"] = "pending"
@@ -584,6 +782,8 @@ def validate_completed_capture(directory: pathlib.Path, manifest: dict[str, obje
         or manifest.get("stdout_finalized") is not True
         or manifest.get("stderr_sanitized") is not True
         or manifest.get("stderr_raw_removed") is not True
+        or manifest.get("stderr_raw_verified") is not True
+        or manifest.get("stderr_integrity_error") is not None
     ):
         return False
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(manifest.get("source_sha", ""))):
@@ -640,6 +840,8 @@ def validate_completed_capture(directory: pathlib.Path, manifest: dict[str, obje
             return False
     if manifest.get("stdout_bytes") != manifest.get("stdout_stream_bytes"):
         return False
+    if manifest.get("stdout_sha256") != manifest.get("stdout_stream_sha256"):
+        return False
     return True
 
 
@@ -695,12 +897,16 @@ def _new_manifest(
         "stderr_stream_complete": False,
         "stdout_stream_bytes": 0,
         "stderr_stream_bytes": 0,
+        "stdout_stream_sha256": None,
+        "stderr_stream_sha256": None,
         "stdout_limit_exceeded": False,
         "stderr_limit_exceeded": False,
         "output_limit_terminated": False,
         "stdout_finalized": False,
         "stderr_sanitized": False,
         "stderr_raw_removed": False,
+        "stderr_raw_verified": False,
+        "stderr_integrity_error": None,
         "stdout_sha256": None,
         "stderr_sha256": None,
         "finalization_stage": "pending",
@@ -815,14 +1021,87 @@ def run_capture(
     )
     stdout_state = StreamState()
     stderr_state = StreamState()
-    limit_event = threading.Event()
     process: subprocess.Popen[bytes] | None = None
-    threads: list[threading.Thread] = []
+    selector: selectors.BaseSelector | None = None
+    pipe_objects: dict[str, BinaryIO] = {}
+    output_files: dict[str, BinaryIO] = {}
+    states = {"stdout": stdout_state, "stderr": stderr_state}
     collector_reason: str | None = None
+
+    def close_capture_resources() -> None:
+        nonlocal selector
+        if selector is not None:
+            for key in list(selector.get_map().values()):
+                stream = pipe_objects.get(str(key.data))
+                if stream is not None and not stream.closed:
+                    _close_pipe(selector, int(key.fd), stream)
+            try:
+                selector.close()
+            except Exception:
+                pass
+            selector = None
+        for name, stream in pipe_objects.items():
+            if stream.closed:
+                continue
+            try:
+                stream.close()
+            except OSError:
+                states[name].failed = True
+        for name, stream in output_files.items():
+            if stream.closed:
+                continue
+            try:
+                stream.flush()
+                os.fsync(stream.fileno())
+            except OSError:
+                states[name].failed = True
+            try:
+                stream.close()
+            except OSError:
+                states[name].failed = True
+
+    def finalize_capture() -> tuple[int, dict[str, object]]:
+        files_ok = _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
+        streams_complete = bool(manifest["stdout_stream_complete"]) and bool(
+            manifest["stderr_stream_complete"]
+        )
+        if manifest["collection_status"] == "complete" and (not files_ok or not streams_complete):
+            manifest["collection_status"] = "interrupted"
+            manifest["termination_reason"] = "evidence_integrity_failed"
+            manifest["collector_exit_code"] = 1
+        if manifest["collection_status"] == "complete":
+            manifest["collection_completed_at_utc"] = utc_now()
+            manifest["finalization_stage"] = "complete"
+            manifest["capture_finished_at_utc"] = utc_now()
+            if _INTERRUPTED.is_set() or not validate_completed_capture(evidence, manifest):
+                manifest["collection_status"] = "interrupted"
+                manifest["termination_reason"] = (
+                    "interrupted_before_publish" if _INTERRUPTED.is_set() else "evidence_integrity_failed"
+                )
+                manifest["collector_exit_code"] = 1
+                manifest["collection_completed_at_utc"] = None
+                manifest["finalization_stage"] = "pending"
+        else:
+            manifest["collection_completed_at_utc"] = None
+            manifest["capture_finished_at_utc"] = utc_now()
+        write_manifest(evidence, manifest)
+        return int(manifest["collector_exit_code"]), manifest
+
     try:
         write_manifest(evidence, manifest)
         stdout_partial = evidence / STDOUT_PARTIAL
         stderr_raw = evidence / STDERR_RAW
+        output_files["stdout"] = os.fdopen(_create_private_file(stdout_partial), "wb", buffering=0)
+        output_files["stderr"] = os.fdopen(_create_private_file(stderr_raw), "wb", buffering=0)
+
+        if _INTERRUPTED.is_set():
+            manifest["process_status"] = "unknown"
+            manifest["termination_reason"] = "interrupted_before_launch"
+            manifest["collection_status"] = "interrupted"
+            manifest["collector_exit_code"] = 1
+            close_capture_resources()
+            return finalize_capture()
+
         manifest["process_started_at_utc"] = utc_now()
         try:
             process = subprocess.Popen(
@@ -840,43 +1119,64 @@ def run_capture(
             manifest["termination_reason"] = "launch_failed"
             manifest["collection_status"] = "interrupted"
             manifest["collector_exit_code"] = 1
-            _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
-            manifest["capture_finished_at_utc"] = utc_now()
-            write_manifest(evidence, manifest)
-            return 1, manifest
+            close_capture_resources()
+            return finalize_capture()
 
+        assert process.stdout is not None and process.stderr is not None
+        pipe_objects = {"stdout": process.stdout, "stderr": process.stderr}
         manifest["process_status"] = "running"
         manifest["process_id"] = process.pid
         write_manifest(evidence, manifest)
-        assert process.stdout is not None and process.stderr is not None
-        stdout_thread = threading.Thread(
-            target=_capture_stream,
-            args=(process.stdout, stdout_partial, maximum_stdout_bytes, stdout_state, limit_event),
-            daemon=True,
-        )
-        stderr_thread = threading.Thread(
-            target=_capture_stream,
-            args=(process.stderr, stderr_raw, maximum_stderr_bytes, stderr_state, limit_event),
-            daemon=True,
-        )
-        threads = [stdout_thread, stderr_thread]
-        for thread in threads:
-            thread.start()
+        selector = selectors.DefaultSelector()
+        for name, stream in pipe_objects.items():
+            fd = stream.fileno()
+            os.set_blocking(fd, False)
+            selector.register(fd, selectors.EVENT_READ, name)
 
         deadline = time.monotonic() + timeout_seconds
+        direct_exit_at: float | None = None
         while True:
             if _INTERRUPTED.is_set():
                 collector_reason = "interrupted"
                 break
-            if limit_event.is_set():
+            if stdout_state.limit_exceeded or stderr_state.limit_exceeded:
                 collector_reason = "output_limit"
                 break
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline:
                 collector_reason = "timeout"
                 break
-            if process.poll() is not None and all(not thread.is_alive() for thread in threads):
-                break
-            time.sleep(0.02)
+            process_code_now = process.poll()
+            if process_code_now is not None:
+                if direct_exit_at is None:
+                    direct_exit_at = now
+                if not selector.get_map():
+                    break
+                if now - direct_exit_at >= PIPE_DRAIN_GRACE_SECONDS:
+                    collector_reason = "incomplete_stream"
+                    break
+            wait_seconds = min(0.05, max(0.0, deadline - now))
+            if direct_exit_at is not None:
+                wait_seconds = min(
+                    wait_seconds,
+                    max(0.0, PIPE_DRAIN_GRACE_SECONDS - (now - direct_exit_at)),
+                )
+            if selector.get_map():
+                ready = selector.select(wait_seconds)
+                if ready:
+                    _drain_ready_pipes(
+                        selector,
+                        ready,
+                        pipe_objects,
+                        output_files,
+                        states,
+                        {"stdout": maximum_stdout_bytes, "stderr": maximum_stderr_bytes},
+                    )
+            else:
+                try:
+                    process.wait(timeout=wait_seconds)
+                except subprocess.TimeoutExpired:
+                    pass
 
         if collector_reason is not None:
             _terminate_group(process, kill_grace_seconds)
@@ -887,24 +1187,8 @@ def run_capture(
                 collector_reason = "timeout"
                 _terminate_group(process, kill_grace_seconds)
 
-        join_deadline = time.monotonic() + max(1.0, kill_grace_seconds + 0.5)
-        for thread in threads:
-            thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
-        if any(thread.is_alive() for thread in threads):
-            if collector_reason is None:
-                collector_reason = "incomplete_stream"
-            _terminate_group(process, kill_grace_seconds)
-            try:
-                assert process.stdout is not None and process.stderr is not None
-                process.stdout.close()
-                process.stderr.close()
-            except OSError:
-                pass
-            for thread in threads:
-                thread.join(timeout=0.25)
-
         try:
-            process_code = process.wait(timeout=1.0)
+            process_code = process.wait(timeout=0.1)
         except subprocess.TimeoutExpired:
             _terminate_group(process, kill_grace_seconds)
             try:
@@ -912,70 +1196,30 @@ def run_capture(
             except subprocess.TimeoutExpired:
                 process_code = None
 
+        if collector_reason is not None and selector.get_map():
+            drain_deadline = time.monotonic() + POST_TERMINATION_DRAIN_SECONDS
+            while selector.get_map() and time.monotonic() < drain_deadline:
+                ready = selector.select(max(0.0, drain_deadline - time.monotonic()))
+                if not ready:
+                    break
+                _drain_ready_pipes(
+                    selector,
+                    ready,
+                    pipe_objects,
+                    output_files,
+                    states,
+                    {"stdout": maximum_stdout_bytes, "stderr": maximum_stderr_bytes},
+                )
+
+        close_capture_resources()
         manifest["process_exit_code"] = process_code
         manifest["process_completed_at_utc"] = utc_now() if process_code is not None else None
         manifest.update(_classify_capture(process_code, stdout_state, stderr_state, collector_reason))
-
-        files_ok = _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
-        streams_complete = bool(manifest["stdout_stream_complete"]) and bool(
-            manifest["stderr_stream_complete"]
-        )
-        if manifest["collection_status"] == "complete" and (not files_ok or not streams_complete):
-            manifest["collection_status"] = "interrupted"
-            manifest["termination_reason"] = "evidence_integrity_failed"
-            manifest["collector_exit_code"] = 1
-        if manifest["collection_status"] == "complete":
-            manifest["collection_completed_at_utc"] = utc_now()
-            manifest["finalization_stage"] = "complete"
-            manifest["capture_finished_at_utc"] = utc_now()
-            if not validate_completed_capture(evidence, manifest):
-                manifest["collection_status"] = "interrupted"
-                manifest["termination_reason"] = "evidence_integrity_failed"
-                manifest["collector_exit_code"] = 1
-                manifest["collection_completed_at_utc"] = None
-                manifest["finalization_stage"] = "pending"
-        else:
-            manifest["collection_completed_at_utc"] = None
-            manifest["capture_finished_at_utc"] = utc_now()
-        write_manifest(evidence, manifest)
-        return int(manifest["collector_exit_code"]), manifest
-    except RunnerError:
-        if process is None:
-            raise
-        if process.poll() is None:
-            _terminate_group(process, kill_grace_seconds)
-        for thread in threads:
-            thread.join(timeout=max(0.1, kill_grace_seconds + 0.5))
-        if any(thread.is_alive() for thread in threads):
-            try:
-                assert process.stdout is not None and process.stderr is not None
-                process.stdout.close()
-                process.stderr.close()
-            except OSError:
-                pass
-            for thread in threads:
-                thread.join(timeout=0.25)
-        try:
-            manifest["process_exit_code"] = process.wait(timeout=1.0)
-            manifest["process_completed_at_utc"] = utc_now()
-        except Exception:
-            manifest["process_exit_code"] = None
-            manifest["process_completed_at_utc"] = None
-        manifest["process_status"] = "terminated_by_collector_failure"
-        manifest["termination_reason"] = "collector_failure"
-        manifest["collection_status"] = "interrupted"
-        manifest["collection_completed_at_utc"] = None
-        manifest["collector_exit_code"] = 1
-        _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
-        manifest["capture_finished_at_utc"] = utc_now()
-        try:
-            write_manifest(evidence, manifest)
-        except Exception:
-            pass
-        return 1, manifest
+        return finalize_capture()
     except Exception:
-        if process is not None and process.poll() is None:
+        if process is not None:
             _terminate_group(process, kill_grace_seconds)
+        close_capture_resources()
         manifest["process_status"] = "terminated_by_collector_failure"
         manifest["termination_reason"] = "collector_failure"
         manifest["collection_status"] = "interrupted"
@@ -987,18 +1231,15 @@ def run_capture(
                 manifest["process_completed_at_utc"] = utc_now()
             except Exception:
                 manifest["process_exit_code"] = None
-        for thread in threads:
-            thread.join(timeout=max(0.1, kill_grace_seconds + 0.5))
-        if any(thread.is_alive() for thread in threads) and process is not None:
-            try:
-                assert process.stdout is not None and process.stderr is not None
-                process.stdout.close()
-                process.stderr.close()
-            except OSError:
-                pass
-            for thread in threads:
-                thread.join(timeout=0.25)
-        _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
+        try:
+            _finalize_files(evidence, manifest, stdout_state, stderr_state, maximum_stderr_bytes)
+        except Exception:
+            manifest["stdout_finalized"] = False
+            manifest["stderr_sanitized"] = bool(
+                _read_finalized_stderr(evidence / STDERR_FINAL, manifest, maximum_stderr_bytes)
+                is not None
+            )
+            _record_stderr_integrity_error(manifest, "finalization_failed")
         manifest["capture_finished_at_utc"] = utc_now()
         try:
             write_manifest(evidence, manifest)
