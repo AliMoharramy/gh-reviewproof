@@ -55,5 +55,6 @@ All commands below used synthetic/offline data. Python ran with the existing pin
 - Native Linux CLI build plus `python3 -B validation/check_cli_smoke.py <binary>`: **PASS**, six cases (help/version exit 0; missing/unknown/invalid input exit 2 with stdout/stderr boundaries checked). Go version: `go1.26.12 linux/amd64`; tested executable SHA-256: `bd94aa6d04d1e077cd07d2078ce9b3430a1ca69096e43fc28a113f4e96341bde`.
 - `CGO_ENABLED=0` cross-build and artifact verification: **PASS** for Linux amd64/arm64, macOS amd64/arm64, and Windows amd64. Artifact names and `.exe` suffix were checked. These checks are cross-compilation, not native execution or native compatibility claims.
 - `git diff --check`: **PASS** after the final diff review.
+- Fresh hosted CI run [`48629033358`](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/48629033358) on correction HEAD `72a0465d506a3d17843bb66da5e04b850ca44db3`: **PASS**, all six jobs (verification and five cross-build targets).
 
 Hosted CI evidence is reported in the draft PR check rollup and final handoff. No authenticated inspection, live benchmark, or external label acquisition was performed.
