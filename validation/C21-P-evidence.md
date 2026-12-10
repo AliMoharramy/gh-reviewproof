@@ -18,14 +18,24 @@ Before a future live acceptance run, an authorized environment must pass AT-10a'
 - Aggregate output excludes case IDs, PR URLs, anchor paths, repository pseudonyms, report bodies, diagnostics, and evidence directory paths. It includes deterministic cohort metrics and non-identifying provenance hashes. The output remains subject to independent privacy review before sharing.
 - The only workflow change is one `go mod verify` step in the existing verification job; all existing actions, permissions, and gates are preserved.
 
+## C21-P-R1 validity and readiness corrections
+
+- One invocation may bind multiple roots with distinct original commit SHAs as long as each root retains its own anchor and blob evidence and the PR head is shared. Missing original-commit, anchor, anchor-evidence, or endpoint-blob facts remain explicit `null` values and make structural assessment ineligible when required.
+- Reports enter the valid-report count only after strict Draft 2020-12 validation with explicit format checking and the validation-only `validation/reportcheck` bridge calls `internal/report.Decode` / `Report.Validate`. The Go bridge is compiled into a temporary directory with `GOPROXY=off`; it suppresses raw report diagnostics. The recorded report tool version must match the ledger build.
+- Report validity, source/root binding, and structural assessment are reported separately. The analyzer compares parsed RFC 3339 times, rejects filtered or omitted output for the unfiltered invocation, retains valid partial reports with unavailable recheck/provenance as unassessable, and surfaces known provenance contradictions as readiness blockers.
+- Accuracy uses primary runs once per unique root. Valid bound runtime repeats are scored separately; any false definitive repeat blocks readiness. Attempted, valid bound, and successfully assessed unique roots have separate counts. The 50 held-out requirement is applied to successfully assessed roots as well as the registered supported-root frame.
+- Repository diversity is calculated from case-normalized owner/repository identities in source URLs. Caller-assigned repository pseudonyms cannot increase it. Candidate readiness requires public source visibility for eligible controlled and held-out cases in addition to `live_private` classification, so synthetic sources cannot yield `candidate_ready`.
+- No product packages, schema, report validator, workflow, dependencies, collectors, or golden fixtures changed. The existing `go mod verify` workflow step is preserved.
+- Red-before checks against the original required-base analyzer reproduced `run_original_mismatch` for the multi-root frame, accepted a schema-valid Go-invalid report into `valid_report_count`, accepted a report with a mismatched tool version, and omitted false-definitive findings from runtime repeats.
+
 ## Offline verification results
 
 All commands below used synthetic/offline data. Python ran with the existing pinned `validation/requirements-ci.txt` environment; no repository dependency declaration changed. Go ran with Go 1.26.12, `GOTOOLCHAIN=local`, `GOPROXY=off`, and an isolated cache. `GOFLAGS=-buildvcs=false` was needed locally because the linked worktree metadata layout caused the Go VCS scanner to inspect the parent temporary directory; hosted CI uses a normal checkout and the existing workflow commands.
 
-- `python3 -B -m unittest discover -v -s validation -p 'test_*.py'`: **PASS**, 37 tests (17 benchmark-analysis, 18 Linux evidence-runner, 2 formatting-checker tests).
+- `python3 -B -m unittest discover -v -s validation -p 'test_*.py'`: **PASS**, 48 tests (28 benchmark-analysis, 18 Linux evidence-runner, 2 formatting-checker tests). Includes the multi-root/different-original regression, schema-valid/Go-invalid rejection, file-anchor null-field handling, valid partial unavailable-evidence cases, source/tool-version/filter/provenance blockers, per-predicate numeric gate checks, and false-definitive runtime repeat regression.
 - `python3 -B validation/validate_schema_fixtures.py`: **PASS**; Draft 2020-12 and explicit URI/date-time formats; valid/invalid contract fixtures, six C18 goldens, three F02 reports, and negative schema/format canaries behaved as expected.
-- `python3 -B validation/check_gofmt.py`: **PASS**, all 118 tracked Go files formatted; the synthetic path tests cover spaces and a leading dash.
-- `go test ./...`: **PASS**.
+- `python3 -B validation/check_gofmt.py`: **PASS**, all 118 tracked Go files formatted; direct `gofmt -d validation/reportcheck/main.go` produced no diff. The synthetic path tests cover spaces and a leading dash.
+- `go test ./...`: **PASS**, including `validation/reportcheck` build inclusion.
 - `go vet ./...`: **PASS**.
 - `go test -race ./...`: **PASS**.
 - `go build ./...`: **PASS**.

@@ -13,9 +13,9 @@ import tempfile
 import unittest
 
 try:
-    from .benchmark_analysis import AnalysisError, analyze, summary_json, summary_markdown
+    from .benchmark_analysis import AnalysisError, _gate_status, analyze, summary_json, summary_markdown
 except ImportError:
-    from benchmark_analysis import AnalysisError, analyze, summary_json, summary_markdown
+    from benchmark_analysis import AnalysisError, _gate_status, analyze, summary_json, summary_markdown
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -138,6 +138,14 @@ def make_case(
         facts = expected["facts"]
         known = expected["known"]
         structural_class = classification
+    change_type = {
+        "range_overlap_observed": "overlap",
+        "adjacent_insertion_observed": "adjacent_insertion",
+        "change_elsewhere_in_file": "elsewhere_change",
+        "file_unchanged": "no_change",
+        "file_renamed": "rename",
+        "file_removed": "removal",
+    }.get(classification, "overlap")
     assessment_evidence = [
         sha256(f"label-evidence:{case_id}:assessor-01"),
         sha256(f"label-evidence:{case_id}:assessor-02"),
@@ -193,7 +201,7 @@ def make_case(
         "strata": {
             "anchor_type": anchor_type,
             "structural_class": structural_class,
-            "change_type": "no_change" if classification == "file_unchanged" else "overlap",
+            "change_type": change_type,
         },
         "ground_truth": {
             "state": state,
@@ -233,15 +241,21 @@ def make_report(cases: list[dict[str, object]], *, classification_override: str 
                 "adjacent_insertion": None,
                 "patch_verification": "unavailable",
             }
-            record_coverage = {"reply_enumeration": "partial", "range_evidence": "partial", "reasons": ["incomplete_comments"]}
+            partial_reasons = ["incomplete_comments"]
+            if case_anchor["original_commit_sha"] is None:
+                partial_reasons.append("missing_original_commit")
+            if case_anchor["subject"] == "FILE":
+                partial_reasons.extend(("unsupported_anchor_side", "unsupported_subject", "invalid_anchor_range"))
+            record_coverage = {"reply_enumeration": "partial", "range_evidence": "partial", "reasons": partial_reasons}
             platform = {"resolved": False, "outdated": False, "author_reply_observed": None}
             relation = "unknown"
             compare_coverage = "unknown"
         else:
-            expected = expected_observation(gt["expected_facts"]["classification"])["facts"]
+            expected_class = gt["expected_facts"]["classification"] or "file_unchanged"
+            expected = expected_observation(expected_class)["facts"]
             evidence = dict(expected)
             if classification_override is not None:
-                evidence["classification"] = classification_override
+                evidence = dict(expected_observation(classification_override)["facts"])
             record_coverage = {"reply_enumeration": "complete", "range_evidence": "complete", "reasons": []}
             platform = {"resolved": False, "outdated": False, "author_reply_observed": False}
             relation = "ancestor"
@@ -277,7 +291,7 @@ def make_report(cases: list[dict[str, object]], *, classification_override: str 
                     "head_blob": case_source["head_blob"],
                     "head_sha": case_source["head_sha"],
                     "observed_at": TIMESTAMP,
-                    "sources": ["rest_pr", "rest_comments", "graphql_threads", "rest_compare"],
+                    "sources": ["rest_pr", "rest_comments", "graphql_threads", "rest_compare", "rest_git_commit", "rest_git_tree", "rest_git_blob"],
                 },
                 "semantic_verification": "unknown",
                 "requires_human_review": True,
@@ -549,6 +563,7 @@ class BenchmarkAnalysisTests(unittest.TestCase):
 
     def test_correct_and_incorrect_definitive_and_false_definitive(self) -> None:
         cases = [make_case("correct"), make_case("false", pr_number=15101)]
+        cases[1]["source"]["head_blob"] = HEAD_BLOB
         good_report = make_report([cases[0]])
         bad_report = make_report([cases[1]], classification_override="range_overlap_observed")
         good_run = make_run(self.evidence_root, run_id="run-good", cases=[cases[0]], stdout=json.dumps(good_report).encode())
@@ -561,6 +576,330 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         self.assertEqual(control["false_definitive_count"], 1)
         self.assertEqual(control["definitive_coverage"], 1.0)
         self.assertEqual(summary["numeric_benchmark_gate"]["status"], "not_met")
+        self.assertEqual(summary["provenance"]["valid_report_count"], 2)
+
+    def test_multiple_roots_from_one_pr_keep_independent_original_commits(self) -> None:
+        first = make_case("multi-root-a")
+        second = make_case("multi-root-b")
+        second["source"]["original_sha"] = "f" * 40
+        second["source"]["anchor"]["original_commit_sha"] = "f" * 40
+        self.assertEqual(first["source"]["reference"], second["source"]["reference"])
+        self.assertEqual(first["source"]["head_sha"], second["source"]["head_sha"])
+        self.assertNotEqual(first["source"]["original_sha"], second["source"]["original_sha"])
+        report = make_report([first, second])
+        run = make_run(self.evidence_root, run_id="multi-root", cases=[first, second], stdout=json.dumps(report).encode())
+        summary = self.analyze_ledger(make_ledger([first, second], [run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(control["successfully_assessed_case_count"], 2)
+        self.assertEqual(control["correct_definitive_observations"], 2)
+
+    def test_valid_partial_report_with_unavailable_anchor_and_provenance_is_retained(self) -> None:
+        case = make_case("partial-unavailable")
+        case["source"]["original_sha"] = None
+        case["source"]["anchor_evidence_sha256"] = None
+        case["source"]["old_blob"] = None
+        case["source"]["head_blob"] = None
+        case["source"]["anchor"]["original_commit_sha"] = None
+        report = make_report([case], partial_unknown=True)
+        report["coverage"]["head_consistency"] = "unverified"
+        report["rechecked_head_sha"] = None
+        report["coverage"]["reasons"].append("head_recheck_failed")
+        report["records"][0]["coverage"]["reasons"].append("head_recheck_failed")
+        run = make_run(
+            self.evidence_root,
+            run_id="partial-unavailable",
+            cases=[case],
+            stdout=json.dumps(report).encode(),
+            process_exit_code=3,
+        )
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(summary["provenance"]["valid_report_count"], 1)
+        self.assertEqual(control["valid_unassessable_report_attempt_count"], 1)
+        self.assertEqual(control["successfully_assessed_case_count"], 0)
+        self.assertEqual(control["incorrect_abstentions"], 1)
+        self.assertEqual(control["cases_without_valid_observation"], 0)
+
+    def test_file_anchor_null_line_fields_are_not_treated_as_missing_evidence(self) -> None:
+        case = make_case("file-anchor", anchor_type="file")
+        anchor = case["source"]["anchor"]
+        anchor["side"] = None
+        anchor["start_side"] = None
+        anchor["subject"] = "FILE"
+        anchor["start"] = None
+        anchor["end"] = None
+        report = make_report([case], partial_unknown=True)
+        run = make_run(
+            self.evidence_root,
+            run_id="file-anchor",
+            cases=[case],
+            stdout=json.dumps(report).encode(),
+            process_exit_code=3,
+        )
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(control["successfully_assessed_case_count"], 1)
+        self.assertEqual(control["valid_unassessable_report_attempt_count"], 0)
+
+    def test_schema_valid_but_go_invalid_report_is_rejected(self) -> None:
+        case = make_case("go-invalid")
+        report = make_report([case])
+        report["records"][0]["evidence"]["classification"] = "range_overlap_observed"
+        from jsonschema import Draft202012Validator, FormatChecker
+
+        schema_validator = Draft202012Validator(json.loads(SCHEMA_BYTES), format_checker=FormatChecker())
+        self.assertTrue(schema_validator.is_valid(report))
+        run = make_run(self.evidence_root, run_id="go-invalid", cases=[case], stdout=json.dumps(report).encode())
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"], {"report_invalid": 1})
+        self.assertEqual(control["attempt_failure_codes"], {"report_go_invalid": 1})
+        self.assertEqual(control["invalid_report_attempt_count"], 1)
+        self.assertEqual(summary["provenance"]["valid_report_count"], 0)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["no_invalid_reports"])
+
+    def test_valid_but_contextually_contradictory_and_unbound_reports_are_blockers(self) -> None:
+        version_case = make_case("version-mismatch")
+        version_report = make_report([version_case])
+        version_report["tool_version"] = "0.1.0-beta"
+        version_run = make_run(self.evidence_root, run_id="version-mismatch", cases=[version_case], stdout=json.dumps(version_report).encode())
+        version_summary = self.analyze_ledger(make_ledger([version_case], [version_run]))
+        version_metrics = version_summary["cohorts"]["controlled"]
+        self.assertEqual(version_metrics["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(version_metrics["known_binding_contradiction_count"], 1)
+        self.assertEqual(version_metrics["binding_issue_counts"], {"report_tool_version_mismatch": 1})
+        self.assertEqual(version_metrics["valid_bound_observation_case_count"], 0)
+        self.assertEqual(version_metrics["successfully_assessed_case_count"], 0)
+        self.assertFalse(version_summary["numeric_benchmark_gate"]["checks"]["no_known_evidence_contradictions"])
+
+        source_case = make_case("wrong-source")
+        source_report = make_report([source_case])
+        source_report["source_url"] = "https://github.com/elsewhere/project/pull/18101"
+        source_report["repository"] = "elsewhere/project"
+        source_report["pull_request"] = 18101
+        for record in source_report["records"]:
+            record["source_url"] = "https://github.com/elsewhere/project/pull/18101#discussion_r1"
+        source_run = make_run(self.evidence_root, run_id="wrong-source", cases=[source_case], stdout=json.dumps(source_report).encode())
+        source_summary = self.analyze_ledger(make_ledger([source_case], [source_run]))
+        source_metrics = source_summary["cohorts"]["controlled"]
+        self.assertEqual(source_metrics["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(source_metrics["valid_unbound_report_attempt_count"], 1)
+        self.assertEqual(source_metrics["valid_bound_observation_case_count"], 0)
+        self.assertFalse(source_summary["numeric_benchmark_gate"]["checks"]["no_unbound_or_contradictory_reports"])
+
+        provenance_case = make_case("provenance-contradiction")
+        provenance_report = make_report([provenance_case], partial_unknown=True)
+        provenance_report["records"][0]["provenance"]["head_blob"] = "3" * 40
+        provenance_run = make_run(
+            self.evidence_root,
+            run_id="provenance-contradiction",
+            cases=[provenance_case],
+            stdout=json.dumps(provenance_report).encode(),
+            process_exit_code=3,
+        )
+        provenance_summary = self.analyze_ledger(make_ledger([provenance_case], [provenance_run]))
+        provenance_metrics = provenance_summary["cohorts"]["controlled"]
+        self.assertEqual(provenance_metrics["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(provenance_metrics["binding_issue_counts"], {"report_provenance_mismatch": 1})
+        self.assertEqual(provenance_metrics["known_binding_contradiction_count"], 1)
+        self.assertFalse(provenance_summary["numeric_benchmark_gate"]["checks"]["no_known_evidence_contradictions"])
+
+    def test_unfiltered_invocation_cannot_accept_filtered_partial_report(self) -> None:
+        case = make_case("filtered-context")
+        report = make_report([case], partial_unknown=True)
+        report["coverage"]["observed_record_count"] = 2
+        report["coverage"]["omitted_record_count"] = 1
+        report["coverage"]["unresolved_filter"] = True
+        run = make_run(
+            self.evidence_root,
+            run_id="filtered-context",
+            cases=[case],
+            stdout=json.dumps(report).encode(),
+            process_exit_code=3,
+        )
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"], {"product_report_valid": 1})
+        self.assertEqual(control["binding_issue_counts"], {"report_filter_contradiction": 1})
+        self.assertEqual(control["valid_bound_observation_case_count"], 0)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["no_known_evidence_contradictions"])
+
+    def test_report_timestamps_are_compared_as_instants(self) -> None:
+        case = make_case("timestamp-offset")
+        report = make_report([case])
+        report["capture_started_at"] = "2026-11-26T01:00:01+01:00"
+        report["capture_finished_at"] = "2026-11-26T00:00:02Z"
+        run = make_run(self.evidence_root, run_id="timestamp-offset", cases=[case], stdout=json.dumps(report).encode())
+        summary = self.analyze_ledger(make_ledger([case], [run]))
+        self.assertEqual(summary["cohorts"]["controlled"]["attempt_outcomes"], {"product_report_valid": 1})
+
+    def test_repository_diversity_uses_normalized_source_identity(self) -> None:
+        cases = []
+        for index in range(5):
+            case = make_case(f"repo-alias-{index}", cohort="held_out", pr_number=16000 + index, repository_id=f"alias-{index}")
+            case["source"]["reference"] = f"https://github.com/Owner/Repository/pull/{16000 + index}"
+            case["source"]["visibility"] = "public"
+            cases.append(case)
+        summary = self.analyze_ledger(make_ledger(cases, []))
+        heldout = summary["cohorts"]["held_out"]
+        self.assertEqual(heldout["distinct_repository_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["held_out_spans_five_repositories"])
+
+    def test_numeric_readiness_predicates_fail_independently_and_synthetic_never_ready(self) -> None:
+        cases: dict[str, dict[str, object]] = {}
+        for index in range(30):
+            case = make_case(f"gate-control-{index}", cohort="controlled", pr_number=17000 + index)
+            case["source"]["visibility"] = "public"
+            cases[case["case_id"]] = case
+        classes = [
+            "range_overlap_observed",
+            "adjacent_insertion_observed",
+            "change_elsewhere_in_file",
+            "file_unchanged",
+            "file_renamed",
+            "file_removed",
+        ]
+        anchors = ["line_old", "line_new", "file"]
+        change_types = ["overlap", "adjacent_insertion", "elsewhere_change", "no_change", "rename", "removal", "boundary"]
+        for index in range(50):
+            repo = index % 5
+            case = make_case(
+                f"gate-heldout-{index}",
+                cohort="held_out",
+                classification=classes[index % len(classes)],
+                pr_number=18000 + index,
+                repository_id="reusable-pseudonym",
+                anchor_type=anchors[index % len(anchors)],
+            )
+            case["source"]["reference"] = f"https://github.com/org-{repo}/repository/pull/{18000 + index}"
+            case["source"]["visibility"] = "public"
+            case["strata"]["change_type"] = change_types[index % len(change_types)]
+            cases[case["case_id"]] = case
+
+        repeat_zero = {
+            "false_definitive_count": 0,
+            "unverifiable_definitive_count": 0,
+            "unassessed_definitive_count": 0,
+        }
+        common = {
+            "correct_definitive_observations": 1,
+            "false_definitive_count": 0,
+            "supported_unverifiable_definitive_observations": 0,
+            "unverifiable_definitive_observations": 0,
+            "unassessed_definitive_count": 0,
+            "invalid_report_attempt_count": 0,
+            "integrity_failure_attempt_count": 0,
+            "valid_unbound_report_attempt_count": 0,
+            "known_binding_contradiction_count": 0,
+            "unlabeled_case_count": 0,
+            "unresolved_label_disagreements": 0,
+            "not_attempted_case_count": 0,
+            "runtime_repeat_findings": dict(repeat_zero),
+        }
+        control = {
+            **common,
+            "supported_denominator": 1,
+            "unsupported_case_count": 1,
+            "ambiguous_case_count": 1,
+            "strata": {"change_types": {"boundary": 1}},
+        }
+        heldout = {
+            **common,
+            "supported_denominator": 50,
+            "successfully_assessed_case_count": 50,
+            "strata": {
+                "anchor_types": {key: 1 for key in anchors},
+                "change_types": {key: 1 for key in change_types[:4]},
+            },
+            "runtime_ms": {
+                "failure_inclusive": {
+                    "sample_count": 20,
+                    "missing_count": 0,
+                    "p95_nearest_rank": 100,
+                }
+            },
+        }
+        summaries = {"controlled": control, "held_out": heldout}
+        runs = [{"cohort": "held_out", "purpose": "primary"} for _ in range(20)]
+        base = _gate_status(cases, summaries, runs, "synthetic")
+        self.assertEqual(base["status"], "not_met")
+        self.assertEqual(
+            {name for name, result in base["checks"].items() if not result},
+            {"live_private_independent_evidence_required"},
+        )
+
+        def all_control_scenarios_removed(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            for case in inputs[0].values():
+                if case["cohort"] == "controlled":
+                    case["scenario_id"] = None
+
+        def fewer_heldout_prs(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            for case in inputs[0].values():
+                if case["cohort"] == "held_out":
+                    case["source"]["reference"] = case["source"]["reference"].rsplit("/", 1)[0] + "/1"
+
+        def fewer_heldout_repositories(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            for case in inputs[0].values():
+                if case["cohort"] == "held_out":
+                    pr = case["source"]["reference"].rsplit("/", 1)[1]
+                    case["source"]["reference"] = f"https://github.com/one/repository/pull/{pr}"
+
+        def fewer_heldout_classes(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            for case in inputs[0].values():
+                if case["cohort"] == "held_out":
+                    case["ground_truth"]["expected_facts"]["classification"] = "file_unchanged"
+
+        def remove_anchor_type(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            inputs[1]["held_out"]["strata"]["anchor_types"] = {"line_new": 1}
+
+        def remove_change_type(inputs: tuple[dict[str, object], dict[str, object], list[dict[str, object]]]) -> None:
+            inputs[1]["held_out"]["strata"]["change_types"] = {"overlap": 1, "adjacent_insertion": 1, "elsewhere_change": 1}
+
+        mutators = {
+            "live_private_independent_evidence_required": lambda inputs: None,
+            "candidate_cohort_sources_are_public": lambda inputs: next(
+                case for case in inputs[0].values() if case["cohort"] == "controlled"
+            )["source"].update(visibility="synthetic"),
+            "controlled_scenarios_at_least_30": all_control_scenarios_removed,
+            "held_out_public_prs_at_least_20": fewer_heldout_prs,
+            "held_out_supported_roots_at_least_50": lambda inputs: inputs[1]["held_out"].update(supported_denominator=49),
+            "held_out_independently_assessed_roots_at_least_50": lambda inputs: inputs[1]["held_out"].update(successfully_assessed_case_count=49),
+            "held_out_spans_five_repositories": fewer_heldout_repositories,
+            "held_out_spans_all_anchor_types": remove_anchor_type,
+            "held_out_spans_all_supported_classes": fewer_heldout_classes,
+            "controlled_includes_unsupported_and_ambiguous_cases": lambda inputs: inputs[1]["controlled"].update(unsupported_case_count=0),
+            "controlled_includes_boundary_cases": lambda inputs: inputs[1]["controlled"]["strata"].update(change_types={}),
+            "held_out_spans_at_least_four_change_types": remove_change_type,
+            "controlled_has_useful_definitives": lambda inputs: inputs[1]["controlled"].update(correct_definitive_observations=0),
+            "held_out_has_useful_definitives": lambda inputs: inputs[1]["held_out"].update(correct_definitive_observations=0),
+            "no_controlled_false_definitives": lambda inputs: inputs[1]["controlled"].update(false_definitive_count=1),
+            "no_held_out_false_definitives": lambda inputs: inputs[1]["held_out"].update(false_definitive_count=1),
+            "no_runtime_repeat_false_definitives": lambda inputs: inputs[1]["held_out"]["runtime_repeat_findings"].update(false_definitive_count=1),
+            "no_unverifiable_supported_definitives": lambda inputs: inputs[1]["controlled"].update(supported_unverifiable_definitive_observations=1),
+            "no_unverifiable_unsupported_or_ambiguous_definitives": lambda inputs: inputs[1]["held_out"].update(unverifiable_definitive_observations=1),
+            "no_unassessed_definitive_claims": lambda inputs: inputs[1]["held_out"].update(unassessed_definitive_count=1),
+            "no_invalid_reports": lambda inputs: inputs[1]["held_out"].update(invalid_report_attempt_count=1),
+            "no_capture_integrity_failures": lambda inputs: inputs[1]["held_out"].update(integrity_failure_attempt_count=1),
+            "no_unbound_or_contradictory_reports": lambda inputs: inputs[1]["held_out"].update(valid_unbound_report_attempt_count=1),
+            "no_known_evidence_contradictions": lambda inputs: inputs[1]["held_out"].update(known_binding_contradiction_count=1),
+            "no_unlabeled_eligible_cases": lambda inputs: inputs[1]["held_out"].update(unlabeled_case_count=1),
+            "no_unresolved_label_disagreements": lambda inputs: inputs[1]["held_out"].update(unresolved_label_disagreements=1),
+            "all_eligible_cases_attempted": lambda inputs: inputs[1]["controlled"].update(not_attempted_case_count=1),
+            "at_least_20_measured_held_out_attempts": lambda inputs: inputs[2].pop(),
+            "held_out_failure_inclusive_p95_at_most_15000_ms": lambda inputs: inputs[1]["held_out"]["runtime_ms"]["failure_inclusive"].update(p95_nearest_rank=15001),
+        }
+        for check_name, mutate in mutators.items():
+            case_copy = copy.deepcopy(cases)
+            summary_copy = copy.deepcopy(summaries)
+            run_copy = copy.deepcopy(runs)
+            inputs = (case_copy, summary_copy, run_copy)
+            mutate(inputs)
+            result = _gate_status(*inputs, "synthetic")
+            failed = {name for name, passed in result["checks"].items() if not passed}
+            self.assertEqual(failed, {"live_private_independent_evidence_required", check_name}, check_name)
 
     def test_all_unknown_never_counts_as_success(self) -> None:
         case = make_case("unknown-case")
@@ -581,6 +920,7 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         ]
         runs: list[dict[str, object]] = []
         for case in cases:
+            case["source"]["head_blob"] = HEAD_BLOB
             report = make_report([case], classification_override="range_overlap_observed")
             runs.append(make_run(self.evidence_root, run_id=f"run-{case['case_id']}", cases=[case], stdout=json.dumps(report).encode()))
         summary = self.analyze_ledger(make_ledger(cases, runs))
@@ -855,6 +1195,36 @@ class BenchmarkAnalysisTests(unittest.TestCase):
         self.assertEqual(runtime["failure_inclusive"]["median"], 20)
         self.assertEqual(runtime["success_only"]["sample_count"], 2)
 
+    def test_false_definitive_in_runtime_repeat_blocks_readiness_without_primary_double_count(self) -> None:
+        case = make_case("repeat-false", classification="change_elsewhere_in_file")
+        case["source"]["head_blob"] = HEAD_BLOB
+        primary_report = make_report([case])
+        repeat_report = make_report([case], classification_override="range_overlap_observed")
+        primary = make_run(self.evidence_root, run_id="repeat-primary", cases=[case], stdout=json.dumps(primary_report).encode())
+        repeat = make_run(self.evidence_root, run_id="repeat-bad", cases=[case], stdout=json.dumps(repeat_report).encode())
+        repeat["purpose"] = "runtime_repeat"
+        summary = self.analyze_ledger(make_ledger([case], [primary, repeat]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["supported_denominator"], 1)
+        self.assertEqual(control["correct_definitive_observations"], 1)
+        self.assertEqual(control["false_definitive_count"], 0)
+        self.assertEqual(control["runtime_repeat_findings"]["false_definitive_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["no_runtime_repeat_false_definitives"])
+
+    def test_invalid_runtime_repeat_is_visible_and_blocks_readiness(self) -> None:
+        case = make_case("repeat-invalid")
+        report = make_report([case])
+        primary = make_run(self.evidence_root, run_id="repeat-valid-primary", cases=[case], stdout=json.dumps(report).encode())
+        invalid_report = make_report([case])
+        invalid_report["coverage"]["thread_state_atomic"] = True
+        repeat = make_run(self.evidence_root, run_id="repeat-invalid", cases=[case], stdout=json.dumps(invalid_report).encode())
+        repeat["purpose"] = "runtime_repeat"
+        summary = self.analyze_ledger(make_ledger([case], [primary, repeat]))
+        control = summary["cohorts"]["controlled"]
+        self.assertEqual(control["attempt_outcomes"]["report_invalid"], 1)
+        self.assertEqual(control["invalid_report_attempt_count"], 1)
+        self.assertFalse(summary["numeric_benchmark_gate"]["checks"]["no_invalid_reports"])
+
     def test_windows_v2_and_linux_formats_keep_distinct_contracts(self) -> None:
         linux_case = make_case("linux-format")
         linux_report = json.dumps(make_report([linux_case])).encode()
@@ -1008,7 +1378,7 @@ class BenchmarkAnalysisTests(unittest.TestCase):
             "--markdown-out",
             str(markdown_path),
         ]
-        clean_env = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+        clean_env = {"PATH": os.environ.get("PATH", os.defpath), "LANG": "C.UTF-8"}
         first = subprocess.run(command, env=clean_env, capture_output=True, timeout=10, check=False)
         self.assertEqual(first.returncode, 0, first.stderr.decode("utf-8", errors="replace"))
         first_json = json_path.read_bytes()

@@ -8,6 +8,7 @@ uses strict, bounded JSON/file handling because all evidence is untrusted.
 
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import hashlib
 import json
@@ -15,7 +16,10 @@ import math
 import os
 import pathlib
 import re
+import shutil
 import stat
+import subprocess
+import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -191,6 +195,10 @@ class CapturedRun:
     output_sha256: str | None
     failure_code: str | None
     manifest_sha256: str | None = None
+    binding_status: str = "unavailable"
+    binding_failure_codes: tuple[str, ...] = ()
+    bound_record_ids: tuple[str, ...] = ()
+    assessable_record_ids: tuple[str, ...] = ()
 
 
 def _fail(code: str) -> None:
@@ -243,6 +251,19 @@ def _timestamp(value: Any) -> dt.datetime:
         _fail("timestamp_invalid")
     if parsed.tzinfo is None or parsed.utcoffset() != dt.timedelta(0):
         _fail("timestamp_invalid")
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _report_timestamp(value: Any) -> dt.datetime:
+    """Parse an RFC3339 report time and compare its instant, regardless of offset."""
+    if not isinstance(value, str) or len(value) > 40:
+        _fail("report_timestamp_invalid")
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        _fail("report_timestamp_invalid")
+    if parsed.tzinfo is None:
+        _fail("report_timestamp_invalid")
     return parsed.astimezone(dt.timezone.utc)
 
 
@@ -405,7 +426,77 @@ def _validate_report_schema(report_bytes: bytes, validator: Any) -> dict[str, An
         _fail("schema_validation_unavailable")
     if not _is_mapping(report):
         _fail("report_schema_invalid")
+    _validate_report_go(report_bytes)
     return report
+
+
+_REPORTCHECK_BINARY: pathlib.Path | None = None
+_REPORTCHECK_TEMP: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _remove_reportcheck_temp() -> None:
+    global _REPORTCHECK_TEMP
+    if _REPORTCHECK_TEMP is not None:
+        _REPORTCHECK_TEMP.cleanup()
+        _REPORTCHECK_TEMP = None
+
+
+def _reportcheck_binary() -> pathlib.Path:
+    global _REPORTCHECK_BINARY, _REPORTCHECK_TEMP
+    if _REPORTCHECK_BINARY is not None:
+        return _REPORTCHECK_BINARY
+    go = shutil.which("go")
+    if go is None:
+        _fail("authoritative_validation_unavailable")
+    root = pathlib.Path(__file__).resolve().parents[1]
+    _REPORTCHECK_TEMP = tempfile.TemporaryDirectory(prefix="reviewproof-reportcheck-")
+    temporary_root = pathlib.Path(_REPORTCHECK_TEMP.name)
+    binary = temporary_root / ("reportcheck.exe" if os.name == "nt" else "reportcheck")
+    environment = os.environ.copy()
+    environment.update({
+        "GOTOOLCHAIN": "local",
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOCACHE": str(temporary_root / "go-cache"),
+    })
+    try:
+        built = subprocess.run(
+            [go, "build", "-trimpath", "-buildvcs=false", "-o", str(binary), "./validation/reportcheck"],
+            cwd=root,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        _remove_reportcheck_temp()
+        _fail("authoritative_validation_unavailable")
+    if built.returncode != 0 or not binary.is_file():
+        _remove_reportcheck_temp()
+        _fail("authoritative_validation_unavailable")
+    _REPORTCHECK_BINARY = binary
+    atexit.register(_remove_reportcheck_temp)
+    return binary
+
+
+def _validate_report_go(report_bytes: bytes) -> None:
+    binary = _reportcheck_binary()
+    try:
+        result = subprocess.run(
+            [str(binary)],
+            input=report_bytes,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        _fail("authoritative_validation_unavailable")
+    if result.returncode != 0:
+        _fail("report_go_invalid")
+
 
 def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
     _keys(
@@ -456,14 +547,16 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
         ),
     )
     _public_pr_key(source["reference"])
-    _hash(source["original_sha"], sha256=False)
+    if source["original_sha"] is not None:
+        _hash(source["original_sha"], sha256=False)
     _hash(source["head_sha"], sha256=False)
     _hash(source["root_reference_sha256"])
     if source["old_blob"] is not None:
         _hash(source["old_blob"], sha256=False)
     if source["head_blob"] is not None:
         _hash(source["head_blob"], sha256=False)
-    _hash(source["anchor_evidence_sha256"])
+    if source["anchor_evidence_sha256"] is not None:
+        _hash(source["anchor_evidence_sha256"])
     if source["visibility"] not in ("public", "synthetic"):
         _fail("source_visibility_invalid")
     _hash(source["visibility_evidence_sha256"])
@@ -478,9 +571,15 @@ def _case_shape(case: Any, labels_frozen_at: dt.datetime) -> None:
             _fail("ledger_value_invalid")
     if anchor["subject"] not in (None, "LINE", "FILE"):
         _fail("ledger_value_invalid")
-    _hash(anchor["original_commit_sha"], sha256=False)
-    _hash(anchor["comment_commit_sha"], sha256=False)
-    if anchor["original_commit_sha"] != source["original_sha"]:
+    if anchor["original_commit_sha"] is not None:
+        _hash(anchor["original_commit_sha"], sha256=False)
+    if anchor["comment_commit_sha"] is not None:
+        _hash(anchor["comment_commit_sha"], sha256=False)
+    if (
+        anchor["original_commit_sha"] is not None
+        and source["original_sha"] is not None
+        and anchor["original_commit_sha"] != source["original_sha"]
+    ):
         _fail("ledger_contradiction")
     for key in ("start", "end"):
         if anchor[key] is not None:
@@ -827,8 +926,6 @@ def _validate_ledger(ledger: Any) -> tuple[dict[str, Any], dict[str, dict[str, A
             _fail("run_source_mismatch")
         if any(case["source"]["head_sha"] != linked[0]["source"]["head_sha"] for case in linked):
             _fail("run_head_mismatch")
-        if any(case["source"]["original_sha"] != linked[0]["source"]["original_sha"] for case in linked):
-            _fail("run_original_mismatch")
         group_key = (_public_pr_key(linked[0]["source"]["reference"]), run["cohort"])
         linked_ids = set(case_ids)
         if linked_ids != cases_by_pr_and_cohort[group_key]:
@@ -1125,17 +1222,28 @@ def _validate_windows_capture(
         return False, None, None, "manifest_invalid"
 
 
-def _report_cross_checks(report: dict[str, Any], run: dict[str, Any], cases: dict[str, dict[str, Any]]) -> None:
+def _report_cross_checks(
+    report: dict[str, Any], build: dict[str, Any], run: dict[str, Any], cases: dict[str, dict[str, Any]]
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    """Return bound records, independently assessable records, and fixed issue codes.
+
+    Schema and Go decoding establish whether this is a valid product report. These
+    checks separately establish whether its observations can be tied to the
+    registered invocation and immutable per-root evidence.
+    """
     args = run["arguments"]
     match = PUBLIC_PR_RE.fullmatch(args[1])
     if match is None:
         _fail("arguments_invalid")
     owner, repository, number = match.groups()
     expected_repository = f"{owner}/{repository}"
+    issues: set[str] = set()
     if report.get("source_url") != args[1] or report.get("repository") != expected_repository or report.get("pull_request") != int(number):
-        _fail("report_source_mismatch")
-    if report.get("capture_finished_at") < report.get("capture_started_at"):
-        _fail("report_timestamp_order_invalid")
+        return (), (), ("unbound", "report_source_mismatch")
+    if report.get("tool_version") != build["tool_version"]:
+        issues.add("report_tool_version_mismatch")
+    if _report_timestamp(report["capture_finished_at"]) < _report_timestamp(report["capture_started_at"]):
+        issues.add("report_timestamp_order_invalid")
     records = report.get("records")
     if not isinstance(records, list):
         _fail("report_schema_invalid")
@@ -1143,68 +1251,122 @@ def _report_cross_checks(report: dict[str, Any], run: dict[str, Any], cases: dic
     if coverage["selected_record_count"] != len(records) or (
         coverage["selected_record_count"] + coverage["omitted_record_count"] != coverage["observed_record_count"]
     ):
-        _fail("report_counts_contradict")
-    if coverage["head_consistency"] != "matched_on_recheck" or report.get("rechecked_head_sha") != report.get("head_sha"):
-        _fail("report_head_mismatch")
-    if coverage["report_status"] == "complete":
-        if (
-            coverage["rest_comments"] != "complete"
-            or coverage["thread_enumeration"] != "complete"
-            or coverage["head_consistency"] != "matched_on_recheck"
-            or coverage["reasons"]
-        ):
-            _fail("report_complete_invariant_failed")
-    elif coverage["report_status"] == "partial":
-        if not coverage["reasons"] and not any(record.get("coverage", {}).get("reasons") for record in records):
-            _fail("report_partial_invariant_failed")
+        issues.add("report_counts_contradict")
+    if coverage["unresolved_filter"] or coverage["omitted_record_count"] != 0:
+        issues.add("report_filter_contradiction")
+    hard_context_issues = {
+        "report_tool_version_mismatch",
+        "report_filter_contradiction",
+        "report_counts_contradict",
+        "report_timestamp_order_invalid",
+    }
+    if issues & hard_context_issues:
+        return (), (), ("contradictory", *sorted(issues))
+    recheck_verified = (
+        coverage["head_consistency"] == "matched_on_recheck"
+        and report.get("rechecked_head_sha") == report.get("head_sha")
+    )
+    if not recheck_verified:
+        issues.add("report_head_unverified")
     record_ids: set[str] = set()
     for record in records:
         if record["record_id"] in record_ids:
-            _fail("report_duplicate_record")
+            issues.add("report_duplicate_record")
         record_ids.add(record["record_id"])
-        if coverage["report_status"] == "complete":
-            if (
-                record["coverage"]["reply_enumeration"] != "complete"
-                or record["coverage"]["range_evidence"] != "complete"
-                or record["coverage"]["reasons"]
-                or record["evidence"]["classification"] in ("unknown", "file_renamed", "file_removed")
-                or any(record["platform_state"][key] is None for key in ("resolved", "outdated", "author_reply_observed"))
-            ):
-                _fail("report_complete_invariant_failed")
     binding_by_id: dict[str, dict[str, Any]] = {}
     for binding in run["bindings"]:
         binding_by_id[binding["record_id"]] = binding
     if record_ids != set(binding_by_id):
-        _fail("report_binding_mismatch")
-    root_seen: set[str] = set()
+        issues.add("report_binding_mismatch")
     case_ids = set(run["case_ids"])
     case_by_root = {
         cases[case_id]["source"]["root_reference_sha256"]: cases[case_id]
         for case_id in case_ids
     }
-    for binding in run["bindings"]:
+    bound: set[str] = set()
+    assessable: set[str] = set()
+    for record in records:
+        binding = binding_by_id.get(record["record_id"])
+        if binding is None:
+            continue
         case = case_by_root.get(binding["root_reference_sha256"])
         if case is None:
-            _fail("report_binding_mismatch")
-        if binding["root_reference_sha256"] in root_seen:
-            _fail("duplicate_report_binding")
-        root_seen.add(binding["root_reference_sha256"])
-    for record in records:
-        binding = binding_by_id[record["record_id"]]
-        case = case_by_root[binding["root_reference_sha256"]]
+            issues.add("report_binding_mismatch")
+            continue
+        if record["source_url"].split("#", 1)[0] != args[1]:
+            issues.add("report_record_source_mismatch")
+            continue
+        bound.add(record["record_id"])
         source = case["source"]
         if report["head_sha"] != source["head_sha"]:
-            _fail("report_head_mismatch")
+            issues.add("report_head_mismatch")
+            continue
         anchor = record["anchor"]
         expected_anchor = source["anchor"]
+        file_anchor_without_line_range = (
+            case["strata"]["anchor_type"] == "file"
+            and expected_anchor["subject"] == "FILE"
+        )
+        record_assessable = recheck_verified
         for key in ("path", "side", "start_side", "subject", "start", "end", "original_commit_sha", "comment_commit_sha"):
-            if anchor[key] != expected_anchor[key]:
-                _fail("report_anchor_mismatch")
+            expected_value = expected_anchor[key]
+            observed_value = anchor[key]
+            if file_anchor_without_line_range and key in ("side", "start_side", "start", "end") and expected_value is None:
+                if observed_value is not None:
+                    record_assessable = False
+                    issues.add("report_anchor_mismatch")
+                continue
+            if expected_value is None:
+                record_assessable = False
+                issues.add("root_anchor_unavailable")
+            elif observed_value is None:
+                record_assessable = False
+                issues.add("report_anchor_unavailable")
+            elif observed_value != expected_value:
+                record_assessable = False
+                issues.add("report_anchor_mismatch")
         provenance = record["provenance"]
-        if provenance["head_sha"] != source["head_sha"] or provenance["old_blob"] != source["old_blob"] or provenance["head_blob"] != source["head_blob"]:
-            _fail("report_provenance_mismatch")
-        if record["source_url"].split("#", 1)[0] != args[1]:
-            _fail("report_source_mismatch")
+        if provenance["head_sha"] != source["head_sha"]:
+            record_assessable = False
+            issues.add("report_provenance_mismatch")
+        for key in ("old_blob", "head_blob"):
+            expected_value = source[key]
+            observed_value = provenance[key]
+            if expected_value is None:
+                record_assessable = False
+                issues.add("root_provenance_unavailable")
+            elif observed_value is None:
+                record_assessable = False
+                issues.add("report_provenance_unavailable")
+            elif observed_value != expected_value:
+                record_assessable = False
+                issues.add("report_provenance_mismatch")
+        anchor = source["anchor"]
+        required_anchor_fields = {"path", "subject", "original_commit_sha", "comment_commit_sha"}
+        if case["strata"]["anchor_type"] in ("line_old", "line_new"):
+            required_anchor_fields.update(("side", "start_side", "start", "end"))
+        if (
+            source["original_sha"] is None
+            or source["anchor_evidence_sha256"] is None
+            or any(anchor[key] is None for key in required_anchor_fields)
+            or source["old_blob"] is None
+            or source["head_blob"] is None
+        ):
+            record_assessable = False
+            issues.add("root_immutable_evidence_unavailable")
+        if record_assessable:
+            assessable.add(record["record_id"])
+    if record_ids != set(binding_by_id) or any(root not in case_by_root for root in (item["root_reference_sha256"] for item in run["bindings"])):
+        issues.add("report_binding_mismatch")
+    if any(code in issues for code in ("report_tool_version_mismatch", "report_filter_contradiction", "report_head_mismatch", "report_anchor_mismatch", "report_provenance_mismatch", "report_timestamp_order_invalid", "report_counts_contradict")):
+        status = "contradictory"
+    elif any(code in issues for code in ("report_source_mismatch", "report_binding_mismatch", "report_record_source_mismatch", "report_duplicate_record")):
+        status = "unbound"
+    elif issues:
+        status = "incomplete"
+    else:
+        status = "bound"
+    return tuple(sorted(bound)), tuple(sorted(assessable)), (status, *sorted(issues))
 
 
 def _ingest_run(
@@ -1248,14 +1410,27 @@ def _ingest_run(
         expected_status = "complete" if process_exit == 0 else "partial"
         if report["coverage"]["report_status"] != expected_status:
             _fail("process_report_status_mismatch")
-        report_started = _timestamp(report["capture_started_at"])
-        report_finished = _timestamp(report["capture_finished_at"])
+        report_started = _report_timestamp(report["capture_started_at"])
+        report_finished = _report_timestamp(report["capture_finished_at"])
         if not (process_started <= report_started <= report_finished <= process_finished):
             _fail("report_timestamp_mismatch")
-        _report_cross_checks(report, run, cases)
-        return CapturedRun(**initial, status="product_report_valid", process_exit_code=process_exit, report=report, output_sha256=hashlib.sha256(stdout).hexdigest(), failure_code=None, manifest_sha256=verified_manifest_sha)
+        bound_ids, assessable_ids, binding_result = _report_cross_checks(report, build, run, cases)
+        binding_status, *binding_codes = binding_result
+        return CapturedRun(
+            **initial,
+            status="product_report_valid",
+            process_exit_code=process_exit,
+            report=report,
+            output_sha256=hashlib.sha256(stdout).hexdigest(),
+            failure_code=None,
+            manifest_sha256=verified_manifest_sha,
+            binding_status=binding_status,
+            binding_failure_codes=tuple(binding_codes),
+            bound_record_ids=bound_ids,
+            assessable_record_ids=assessable_ids,
+        )
     except AnalysisError as error:
-        status = "integrity_failure" if error.code.startswith(("evidence_", "manifest_", "stdout_", "stderr_", "collector_", "build_", "process_exit_", "process_timestamp_", "output_hash_", "path_", "unsafe_path")) else "report_invalid"
+        status = "integrity_failure" if error.code.startswith(("evidence_", "manifest_", "stdout_", "stderr_", "collector_", "build_", "process_exit_", "process_timestamp_", "output_hash_", "path_", "unsafe_path", "authoritative_validation_")) else "report_invalid"
         return CapturedRun(**initial, status=status, process_exit_code=process_exit, report=None, output_sha256=None, failure_code=error.code, manifest_sha256=verified_manifest_sha)
     except (TypeError, ValueError, KeyError, OSError, OverflowError):
         return CapturedRun(**initial, status="integrity_failure", process_exit_code=process_exit, report=None, output_sha256=None, failure_code="evidence_invalid", manifest_sha256=verified_manifest_sha)
@@ -1334,96 +1509,111 @@ def _cohort_metrics(
     eligible = {case_id: case for case_id, case in members.items() if case["eligible"]}
     primary_run_for_case: dict[str, CapturedRun] = {}
     for run in runs:
-        if run["cohort"] != cohort or run["purpose"] != "primary":
-            continue
-        captured = captured_runs[run["run_id"]]
-        for case_id in run["case_ids"]:
-            if case_id in eligible:
-                primary_run_for_case[case_id] = captured
-    observed_record_by_case: dict[str, dict[str, Any]] = {}
+        if run["cohort"] == cohort and run["purpose"] == "primary":
+            for case_id in run["case_ids"]:
+                if case_id in eligible:
+                    primary_run_for_case[case_id] = captured_runs[run["run_id"]]
+
+    candidate_record_by_case: dict[str, dict[str, Any]] = {}
     for captured in captured_runs.values():
         if captured.cohort != cohort or captured.purpose != "primary" or captured.status != "product_report_valid":
             continue
         for (case_id, _record_id), record in _case_bindings(captured, runs_by_id[captured.run_id], cases).items():
             if case_id in eligible:
-                observed_record_by_case[case_id] = record
+                candidate_record_by_case[case_id] = record
+
     state_counts = Counter(case["ground_truth"]["state"] for case in eligible.values())
-    observation_counts = Counter(
-        {
-            "correct_definitive": 0,
-            "incorrect_definitive": 0,
-            "unverifiable_definitive": 0,
-            "supported_unverifiable_definitive": 0,
-            "correct_abstention": 0,
-            "incorrect_abstention": 0,
-            "unlabeled_abstention": 0,
-            "unreported_case": 0,
-            "no_valid_observation": 0,
-        }
-    )
-    classification_observed = Counter()
+    observations = Counter()
+    class_observed = Counter()
     class_denominators = Counter()
     strata = {"repositories": Counter(), "anchor_types": Counter(), "structural_classes": Counter(), "change_types": Counter()}
     unresolved_disagreements = 0
+    successful_assessments: set[str] = set()
+    bound_observations: set[str] = set()
+    unassessed_valid_observations = 0
+    unbound_observations = 0
+
     for case_id, case in eligible.items():
         gt = case["ground_truth"]
         if gt["state"] == "supported":
             class_denominators[gt["expected_facts"]["classification"]] += 1
         if gt["disagreement"]["present"] and gt["adjudication"]["status"] != "resolved":
             unresolved_disagreements += 1
-        strata["repositories"][case["repository_id"]] += 1
+        strata["repositories"][_public_pr_key(case["source"]["reference"])[:2]] += 1
         strata["anchor_types"][case["strata"]["anchor_type"]] += 1
         strata["structural_classes"][case["strata"]["structural_class"]] += 1
         strata["change_types"][case["strata"]["change_type"]] += 1
+
         captured = primary_run_for_case.get(case_id)
         if captured is None or captured.status != "product_report_valid" or captured.report is None:
-            observation_counts["no_valid_observation"] += 1
+            observations["no_valid_observation"] += 1
             continue
-        record = observed_record_by_case.get(case_id)
+        record = candidate_record_by_case.get(case_id)
         if record is None:
-            observation_counts["unreported_case"] += 1
+            observations["unreported_case"] += 1
             continue
-        outcome, _, _ = _score_observation(case, record)
+        record_id = record["__record_id"]
+        if record_id not in captured.bound_record_ids:
+            unbound_observations += 1
+            continue
+        bound_observations.add(case_id)
+        assessable = record_id in captured.assessable_record_ids
+        claims = _claims(record)
+        if assessable:
+            successful_assessments.add(case_id)
+        elif claims:
+            unassessed_valid_observations += 1
+
+        outcome = _score_observation(case, record)[0] if assessable or not claims else "unverifiable"
         if outcome == "correct_definitive":
-            observation_counts["correct_definitive"] += 1
+            observations["correct_definitive"] += 1
         elif outcome == "incorrect_definitive":
-            observation_counts["incorrect_definitive"] += 1
+            observations["incorrect_definitive"] += 1
         elif outcome == "unverifiable":
-            observation_counts["unverifiable_definitive"] += 1
+            observations["unverifiable_definitive"] += 1
             if gt["state"] == "supported":
-                observation_counts["supported_unverifiable_definitive"] += 1
+                observations["supported_unverifiable_definitive"] += 1
+        elif gt["state"] == "supported":
+            observations["incorrect_abstention"] += 1
+        elif gt["state"] in ("unsupported", "ambiguous"):
+            observations["correct_abstention"] += 1
         else:
-            if gt["state"] == "supported":
-                observation_counts["incorrect_abstention"] += 1
-            elif gt["state"] in ("unsupported", "ambiguous"):
-                observation_counts["correct_abstention"] += 1
-            else:
-                observation_counts["unlabeled_abstention"] += 1
+            observations["unlabeled_abstention"] += 1
+
         classification = record["evidence"]["classification"]
-        if gt["state"] == "supported" and classification != "unknown":
-            classification_observed[gt["expected_facts"]["classification"]] += int(classification == gt["expected_facts"]["classification"])
+        if assessable and gt["state"] == "supported" and classification != "unknown":
+            class_observed[gt["expected_facts"]["classification"]] += int(
+                classification == gt["expected_facts"]["classification"]
+            )
+
     supported_denominator = state_counts["supported"]
-    definitive = observation_counts["correct_definitive"] + observation_counts["incorrect_definitive"] + observation_counts["unverifiable_definitive"]
+    definitive = observations["correct_definitive"] + observations["incorrect_definitive"] + observations["unverifiable_definitive"]
     covered_supported = 0
     for case_id, case in eligible.items():
         if case["ground_truth"]["state"] != "supported":
             continue
+        record = candidate_record_by_case.get(case_id)
         captured = primary_run_for_case.get(case_id)
-        if captured is None or captured.status != "product_report_valid" or captured.report is None:
-            continue
-        record = observed_record_by_case.get(case_id)
-        if record is not None and _claims(record):
+        if (
+            record is not None
+            and captured is not None
+            and record["__record_id"] in captured.bound_record_ids
+            and record["__record_id"] in captured.assessable_record_ids
+            and _claims(record)
+        ):
             covered_supported += 1
-    coverage = (covered_supported / supported_denominator) if supported_denominator else None
+    coverage = covered_supported / supported_denominator if supported_denominator else None
+
     class_agreement: dict[str, Any] = {}
     for structural_class in STRUCTURAL_CLASSES[:-1]:
         denominator = class_denominators[structural_class]
-        numerator = classification_observed[structural_class]
+        numerator = class_observed[structural_class]
         class_agreement[structural_class] = {
             "agreements": numerator,
             "supported_roots": denominator,
-            "rate": (numerator / denominator) if denominator else None,
+            "rate": numerator / denominator if denominator else None,
         }
+
     cohort_runs = [run for run in runs if run["cohort"] == cohort]
     attempt_counts = Counter(captured_runs[run["run_id"]].status for run in cohort_runs)
     process_exit_counts = Counter(
@@ -1443,13 +1633,75 @@ def _cohort_metrics(
     )
     measured = [run["elapsed_ms"] for run in cohort_runs if run["elapsed_ms"] is not None]
     success = [
-        run["elapsed_ms"]
-        for run in cohort_runs
-        if run["elapsed_ms"] is not None and captured_runs[run["run_id"]].status == "product_report_valid"
+        run["elapsed_ms"] for run in cohort_runs
+        if run["elapsed_ms"] is not None
+        and captured_runs[run["run_id"]].status == "product_report_valid"
+        and captured_runs[run["run_id"]].binding_status == "bound"
     ]
-    attempted_cases = set(primary_run_for_case)
+    invalid_report_count = sum(captured_runs[run["run_id"]].status == "report_invalid" for run in cohort_runs)
+    integrity_failure_count = sum(
+        captured_runs[run["run_id"]].status in ("integrity_failure", "incomplete_capture", "missing_manifest")
+        for run in cohort_runs
+    )
+    valid_unbound_report_count = sum(
+        captured_runs[run["run_id"]].status == "product_report_valid"
+        and captured_runs[run["run_id"]].binding_status in ("unbound", "contradictory")
+        for run in cohort_runs
+    )
+    valid_unassessable_report_count = sum(
+        captured_runs[run["run_id"]].status == "product_report_valid"
+        and captured_runs[run["run_id"]].binding_status == "incomplete"
+        for run in cohort_runs
+    )
+    contradiction_count = sum(
+        captured_runs[run["run_id"]].binding_status == "contradictory" for run in cohort_runs
+    )
+    binding_issue_counts = Counter(
+        code
+        for run in cohort_runs
+        for code in captured_runs[run["run_id"]].binding_failure_codes
+    )
+
+    repeat_counts = Counter()
+    repeat_false_definitive = 0
+    repeat_unassessed_definitive = 0
+    repeat_unverifiable_definitive = 0
+    for run in cohort_runs:
+        if run["purpose"] != "runtime_repeat":
+            continue
+        captured = captured_runs[run["run_id"]]
+        if captured.status != "product_report_valid":
+            continue
+        for (case_id, record_id), record in _case_bindings(captured, run, cases).items():
+            if case_id not in eligible or record_id not in captured.bound_record_ids:
+                continue
+            case = eligible[case_id]
+            claims = _claims(record)
+            if not claims:
+                state = case["ground_truth"]["state"]
+                repeat_counts["incorrect_abstentions" if state == "supported" else "correct_abstentions" if state in ("unsupported", "ambiguous") else "unlabeled_abstentions"] += 1
+                continue
+            if record_id not in captured.assessable_record_ids:
+                repeat_unassessed_definitive += 1
+                repeat_unverifiable_definitive += 1
+                repeat_counts["unassessed_definitive"] += 1
+                continue
+            outcome = _score_observation(case, record)[0]
+            if outcome == "incorrect_definitive":
+                repeat_false_definitive += 1
+                repeat_counts["incorrect_definitive"] += 1
+            elif outcome == "correct_definitive":
+                repeat_counts["correct_definitive"] += 1
+            elif outcome == "unverifiable":
+                repeat_unverifiable_definitive += 1
+                repeat_counts["unverifiable_definitive"] += 1
+
     scenario_count = len({case["scenario_id"] for case in eligible.values() if case["scenario_id"] is not None})
-    distinct_pr_count = len({_public_pr_key(case["source"]["reference"]) for case in eligible.values() if case["source"]["visibility"] == "public"})
+    distinct_pr_count = len({
+        _public_pr_key(case["source"]["reference"])
+        for case in eligible.values()
+        if case["source"]["visibility"] == "public"
+    })
     return {
         "eligible_case_count": len(eligible),
         "excluded_case_count": len(members) - len(eligible),
@@ -1462,20 +1714,27 @@ def _cohort_metrics(
         "unsupported_case_count": state_counts["unsupported"],
         "ambiguous_case_count": state_counts["ambiguous"],
         "unlabeled_case_count": state_counts["unlabeled"],
-        "not_attempted_case_count": len(eligible) - len(attempted_cases),
+        "not_attempted_case_count": len(eligible) - len(set(primary_run_for_case)),
+        "attempted_case_count": len(primary_run_for_case),
+        "successfully_assessed_case_count": len(successful_assessments),
+        "valid_bound_observation_case_count": len(bound_observations),
+        "insufficient_assessment_case_count": len(eligible) - len(successful_assessments),
+        "unassessed_valid_observation_count": unassessed_valid_observations,
+        "unbound_observation_case_count": unbound_observations,
+        "unassessed_definitive_count": unassessed_valid_observations,
         "definitive_observations": definitive,
-        "correct_definitive_observations": observation_counts["correct_definitive"],
-        "incorrect_definitive_observations": observation_counts["incorrect_definitive"],
-        "false_definitive_count": observation_counts["incorrect_definitive"],
-        "unverifiable_definitive_observations": observation_counts["unverifiable_definitive"],
-        "supported_unverifiable_definitive_observations": observation_counts["supported_unverifiable_definitive"],
+        "correct_definitive_observations": observations["correct_definitive"],
+        "incorrect_definitive_observations": observations["incorrect_definitive"],
+        "false_definitive_count": observations["incorrect_definitive"],
+        "unverifiable_definitive_observations": observations["unverifiable_definitive"],
+        "supported_unverifiable_definitive_observations": observations["supported_unverifiable_definitive"],
         "definitive_coverage": coverage,
-        "abstentions": observation_counts["correct_abstention"] + observation_counts["incorrect_abstention"] + observation_counts["unlabeled_abstention"],
-        "correct_abstentions": observation_counts["correct_abstention"],
-        "incorrect_abstentions": observation_counts["incorrect_abstention"],
-        "unlabeled_abstentions": observation_counts["unlabeled_abstention"],
-        "unreported_cases": observation_counts["unreported_case"],
-        "cases_without_valid_observation": observation_counts["no_valid_observation"],
+        "abstentions": observations["correct_abstention"] + observations["incorrect_abstention"] + observations["unlabeled_abstention"],
+        "correct_abstentions": observations["correct_abstention"],
+        "incorrect_abstentions": observations["incorrect_abstention"],
+        "unlabeled_abstentions": observations["unlabeled_abstention"],
+        "unreported_cases": observations["unreported_case"],
+        "cases_without_valid_observation": observations["no_valid_observation"],
         "per_class_agreement": class_agreement,
         "strata": {
             "repositories": {"distinct_count": len(strata["repositories"]), "eligible_case_count": sum(strata["repositories"].values())},
@@ -1486,6 +1745,23 @@ def _cohort_metrics(
         "unresolved_label_disagreements": unresolved_disagreements,
         "attempt_outcomes": {key: attempt_counts[key] for key in sorted(attempt_counts)},
         "attempt_failure_codes": {key: failure_codes[key] for key in sorted(failure_codes)},
+        "invalid_report_attempt_count": invalid_report_count,
+        "integrity_failure_attempt_count": integrity_failure_count,
+        "valid_unbound_report_attempt_count": valid_unbound_report_count,
+        "valid_unassessable_report_attempt_count": valid_unassessable_report_count,
+        "known_binding_contradiction_count": contradiction_count,
+        "binding_issue_counts": dict(sorted(binding_issue_counts.items())),
+        "runtime_repeat_findings": {
+            "valid_definitive_observations": repeat_counts["correct_definitive"] + repeat_counts["incorrect_definitive"],
+            "correct_definitive_observations": repeat_counts["correct_definitive"],
+            "false_definitive_count": repeat_false_definitive,
+            "unverifiable_definitive_count": repeat_unverifiable_definitive,
+            "unassessed_definitive_count": repeat_unassessed_definitive,
+            "correct_abstentions": repeat_counts["correct_abstentions"],
+            "incorrect_abstentions": repeat_counts["incorrect_abstentions"],
+            "unlabeled_abstentions": repeat_counts["unlabeled_abstentions"],
+            "outcomes": {key: repeat_counts[key] for key in sorted(repeat_counts)},
+        },
         "collector_exit_codes": {key: collector_exit_counts[key] for key in sorted(collector_exit_counts)},
         "product_process_exit_codes": {key: process_exit_counts[key] for key in sorted(process_exit_counts)},
         "runtime_ms": {
@@ -1498,7 +1774,12 @@ def _cohort_metrics(
             },
             "success_only": {
                 "sample_count": len(success),
-                "missing_count": sum(1 for run in cohort_runs if captured_runs[run["run_id"]].status == "product_report_valid" and run["elapsed_ms"] is None),
+                "missing_count": sum(
+                    1 for run in cohort_runs
+                    if captured_runs[run["run_id"]].status == "product_report_valid"
+                    and captured_runs[run["run_id"]].binding_status == "bound"
+                    and run["elapsed_ms"] is None
+                ),
                 "median": _median(success),
                 "p95_nearest_rank": _percentile_nearest_rank(success, 0.95),
                 "samples_sorted": sorted(success),
@@ -1514,8 +1795,11 @@ def _case_bindings(captured: CapturedRun, run: dict[str, Any], cases: dict[str, 
     case_by_root = {cases[case_id]["source"]["root_reference_sha256"]: cases[case_id] for case_id in run["case_ids"]}
     result: dict[tuple[str, str], dict[str, Any]] = {}
     for binding in run["bindings"]:
-        case = case_by_root[binding["root_reference_sha256"]]
-        record = dict(record_by_id[binding["record_id"]])
+        case = case_by_root.get(binding["root_reference_sha256"])
+        source_record = record_by_id.get(binding["record_id"])
+        if case is None or source_record is None:
+            continue
+        record = dict(source_record)
         record["__record_id"] = binding["record_id"]
         result[(case["case_id"], binding["record_id"])] = record
     return result
@@ -1543,17 +1827,24 @@ def _gate_status(
         if case["cohort"] == "controlled" and case["eligible"] and case["scenario_id"] is not None
     }
     heldout_repositories = {
-        case["repository_id"]
+        _public_pr_key(case["source"]["reference"])[:2]
         for case in cases.values()
-        if case["cohort"] == "held_out" and case["eligible"]
+        if case["cohort"] == "held_out" and case["eligible"] and case["source"]["visibility"] == "public"
     }
     heldout_runs = [run for run in runs if run["cohort"] == "held_out" and run["purpose"] == "primary"]
     heldout_runtime = heldout["runtime_ms"]["failure_inclusive"]
+    candidate_sources_public = all(
+        case["source"]["visibility"] == "public"
+        for case in cases.values()
+        if case["cohort"] in ("controlled", "held_out") and case["eligible"]
+    )
     checks = {
         "live_private_independent_evidence_required": dataset_classification == "live_private",
+        "candidate_cohort_sources_are_public": candidate_sources_public,
         "controlled_scenarios_at_least_30": len(control_scenarios) >= 30,
         "held_out_public_prs_at_least_20": len(heldout_prs) >= 20,
         "held_out_supported_roots_at_least_50": heldout["supported_denominator"] >= 50,
+        "held_out_independently_assessed_roots_at_least_50": heldout["successfully_assessed_case_count"] >= 50,
         "held_out_spans_five_repositories": len(heldout_repositories) >= 5,
         "held_out_spans_all_anchor_types": all(anchor in heldout["strata"]["anchor_types"] for anchor in ANCHOR_TYPES),
         "held_out_spans_all_supported_classes": all(name in heldout_classes for name in STRUCTURAL_CLASSES[:-1]),
@@ -1564,15 +1855,22 @@ def _gate_status(
         "held_out_has_useful_definitives": heldout["supported_denominator"] > 0 and heldout["correct_definitive_observations"] > 0,
         "no_controlled_false_definitives": control["false_definitive_count"] == 0,
         "no_held_out_false_definitives": heldout["false_definitive_count"] == 0,
+        "no_runtime_repeat_false_definitives": control["runtime_repeat_findings"]["false_definitive_count"] == 0 and heldout["runtime_repeat_findings"]["false_definitive_count"] == 0,
         "no_unverifiable_supported_definitives": control["supported_unverifiable_definitive_observations"] == 0 and heldout["supported_unverifiable_definitive_observations"] == 0,
+        "no_unverifiable_unsupported_or_ambiguous_definitives": control["unverifiable_definitive_observations"] == 0 and heldout["unverifiable_definitive_observations"] == 0 and control["runtime_repeat_findings"]["unverifiable_definitive_count"] == 0 and heldout["runtime_repeat_findings"]["unverifiable_definitive_count"] == 0,
+        "no_unassessed_definitive_claims": control["unassessed_definitive_count"] == 0 and heldout["unassessed_definitive_count"] == 0 and control["runtime_repeat_findings"]["unassessed_definitive_count"] == 0 and heldout["runtime_repeat_findings"]["unassessed_definitive_count"] == 0,
+        "no_invalid_reports": control["invalid_report_attempt_count"] == 0 and heldout["invalid_report_attempt_count"] == 0,
+        "no_capture_integrity_failures": control["integrity_failure_attempt_count"] == 0 and heldout["integrity_failure_attempt_count"] == 0,
+        "no_unbound_or_contradictory_reports": control["valid_unbound_report_attempt_count"] == 0 and heldout["valid_unbound_report_attempt_count"] == 0,
+        "no_known_evidence_contradictions": control["known_binding_contradiction_count"] == 0 and heldout["known_binding_contradiction_count"] == 0,
         "no_unlabeled_eligible_cases": control["unlabeled_case_count"] == 0 and heldout["unlabeled_case_count"] == 0,
         "no_unresolved_label_disagreements": control["unresolved_label_disagreements"] == 0 and heldout["unresolved_label_disagreements"] == 0,
         "all_eligible_cases_attempted": control["not_attempted_case_count"] == 0 and heldout["not_attempted_case_count"] == 0,
         "at_least_20_measured_held_out_attempts": len(heldout_runs) >= 20 and heldout_runtime["missing_count"] == 0 and heldout_runtime["sample_count"] >= 20,
         "held_out_failure_inclusive_p95_at_most_15000_ms": heldout_runtime["p95_nearest_rank"] is not None and heldout_runtime["p95_nearest_rank"] <= 15_000,
     }
-    # Runtime repeats are included in latency distributions, but the live cohort
-    # count is based on primary attempts and failed runs remain in p95.
+    # Runtime repeats are evaluated independently and remain outside unique-root
+    # accuracy counts. Failed runs remain in the failure-inclusive p95.
     return {"status": "candidate_ready" if all(checks.values()) else "not_met", "checks": checks}
 
 
@@ -1635,6 +1933,18 @@ def analyze(
             "evidence_manifest_hash_set_sha256": manifest_hash_set,
             "verified_stdout_count": len(verified_output_hashes),
             "valid_report_count": sum(captured.status == "product_report_valid" for captured in captured_runs.values()),
+            "bound_report_count": sum(
+                captured.status == "product_report_valid" and captured.binding_status == "bound"
+                for captured in captured_runs.values()
+            ),
+            "unassessable_report_count": sum(
+                captured.status == "product_report_valid" and captured.binding_status == "incomplete"
+                for captured in captured_runs.values()
+            ),
+            "unbound_or_contradictory_report_count": sum(
+                captured.status == "product_report_valid" and captured.binding_status in ("unbound", "contradictory")
+                for captured in captured_runs.values()
+            ),
             "validated_output_hash_set_sha256": output_hash_set,
         },
         "cohorts": cohorts,
