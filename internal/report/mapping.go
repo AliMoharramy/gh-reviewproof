@@ -111,13 +111,16 @@ func mapRecord(source app.AttemptRecord, identity ports.PRIdentity, head domain.
 		reasons.add(reason)
 	}
 	deferParentUnknown := canDeferParentUnknown(review, evidence, consistency, rangeCoverage, recordEvidence)
+	deferIndependentRecordLimitation := canDeferIndependentStructuralEvidence(
+		review, evidence, consistency, rangeCoverage, recordEvidence)
 	for _, limitation := range review.Limitations {
 		reason, ok := reconciliationIssueReason(limitation)
 		if ok {
-			// Keep the limitation origin until after deduplication: only this
-			// independently proven parent-relationship reason may move to report
-			// scope. A same-valued reason from another source remains record-local.
-			if shouldDeferReconciliationIssue(limitation, deferParentUnknown) {
+			// Keep the limitation origin until after deduplication. Only typed
+			// reply-observation origins may move to report scope, and only when
+			// the selected root, anchor, and immutable structural evidence are
+			// independently trusted. Structural conflicts remain record-local.
+			if shouldDeferReconciliationIssue(limitation, deferParentUnknown, deferIndependentRecordLimitation) {
 				result.deferredReasons = append(result.deferredReasons, reason)
 				continue
 			}
@@ -818,7 +821,8 @@ func reconciliationIssueReason(code app.IssueCode) (Reason, bool) {
 		app.IssueParentUnknown, app.IssueCrossThreadParent:
 		return ReasonUnmatchedComment, true
 	case app.IssueIdentityConflict, app.IssueObservationConflict, app.IssueAnchorConflict,
-		app.IssueParentConflict, app.IssueParentCycle, app.IssueGraphQLPRIdentityConflict,
+		app.IssueParentConflict, app.IssueReplyIdentityConflict, app.IssueReplyParentConflict,
+		app.IssueReplyIdentityEvidenceUnknown, app.IssueParentCycle, app.IssueGraphQLPRIdentityConflict,
 		app.IssueIdentityEvidenceUnknown:
 		return ReasonIdentityConflict, true
 	case app.IssueResourceAdmission, app.IssueCombinedAdmissionDeferred, app.IssueInputLimitExceeded,
@@ -834,11 +838,25 @@ func reconciliationIssueReason(code app.IssueCode) (Reason, bool) {
 	}
 }
 
-func shouldDeferReconciliationIssue(code app.IssueCode, independentlyTrusted bool) bool {
-	return code == app.IssueParentUnknown && independentlyTrusted
+func shouldDeferReconciliationIssue(code app.IssueCode, parentUnknownTrusted, evidenceIndependent bool) bool {
+	switch code {
+	case app.IssueParentUnknown:
+		return parentUnknownTrusted
+	case app.IssueObservationConflict, app.IssueReplyIdentityConflict, app.IssueReplyParentConflict,
+		app.IssueReplyIdentityEvidenceUnknown:
+		return evidenceIndependent
+	default:
+		return false
+	}
 }
 
 func canDeferParentUnknown(review app.LogicalReviewRecord, evidence domain.Evidence,
+	consistency app.HeadConsistency, rangeCoverage CoverageState, mapped Evidence) bool {
+	return review.Coverage.ReplyRelationships == domain.CoveragePartial &&
+		canDeferIndependentStructuralEvidence(review, evidence, consistency, rangeCoverage, mapped)
+}
+
+func canDeferIndependentStructuralEvidence(review app.LogicalReviewRecord, evidence domain.Evidence,
 	consistency app.HeadConsistency, rangeCoverage CoverageState, mapped Evidence) bool {
 	definitiveClassification := false
 	switch evidence.Classification() {
@@ -847,9 +865,8 @@ func canDeferParentUnknown(review app.LogicalReviewRecord, evidence domain.Evide
 		definitiveClassification = true
 	}
 	return review.Identity.Kind == app.RecordMatched && review.Coverage.RootIdentityKnown &&
-		review.Coverage.HeadConsistent && review.Coverage.ReplyRelationships == domain.CoveragePartial &&
-		consistency == app.ConsistencyMatchedOnRecheck && review.Anchor.IdentityTrusted &&
-		review.Anchor.ProvenanceConsistent && review.Anchor.StructuralEligible &&
+		review.Coverage.HeadConsistent && consistency == app.ConsistencyMatchedOnRecheck &&
+		review.Anchor.IdentityTrusted && review.Anchor.ProvenanceConsistent && review.Anchor.StructuralEligible &&
 		rangeCoverage == CoverageComplete && definitiveClassification && mapped.Classification != ClassificationUnknown &&
 		(mapped.PatchVerification == PatchLineReconstructionVerified ||
 			mapped.PatchVerification == PatchIdenticalBytesVerified) && evidence.PatchVerification().Verified()

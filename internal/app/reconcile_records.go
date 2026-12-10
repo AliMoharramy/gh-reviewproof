@@ -159,15 +159,13 @@ func buildRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restR
 		(graphGroup.threadIdentityConflict || graphGroup.rootConflict || graphGroup.rootIdentityConflict) {
 		record.addLimitation(IssueIdentityConflict)
 	}
-	if restRoot != nil && restRoot.identityUnknown || graphGroup != nil &&
-		(graphGroup.identityUnknown || graphGroup.rootIdentityUnknown) {
+	if restRoot != nil && restRoot.identityUnknown || graphGroup != nil && graphGroup.rootIdentityUnknown {
 		record.addLimitation(IssueIdentityEvidenceUnknown)
 	}
-	if restRoot != nil && restRoot.observationConflict || graphGroup != nil && graphGroup.observationConflict {
+	if restRoot != nil && restRoot.observationConflict || graphGroup != nil && graphGroup.rootObservationConflict {
 		record.addLimitation(IssueObservationConflict)
 	}
-	if restRoot != nil && restRoot.relationshipConflict || graphGroup != nil &&
-		(graphGroup.relationshipConflict || graphGroup.rootRelationshipConflict) {
+	if restRoot != nil && restRoot.relationshipConflict || graphGroup != nil && graphGroup.rootRelationshipConflict {
 		record.addLimitation(IssueParentConflict)
 	}
 	if restRoot != nil && restRoot.matched && graphGroup != nil && graphGroup.matched && !record.Anchor.StructuralEligible {
@@ -189,18 +187,34 @@ func buildRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restR
 				continue
 			}
 			if graphEntries[index].identityConflict {
-				record.addLimitation(IssueIdentityConflict)
+				limitation := IssueIdentityConflict
+				if index != graphGroup.rootIndex {
+					limitation = IssueReplyIdentityConflict
+				}
+				record.addLimitation(limitation)
 			} else if graphEntries[index].identityBad {
-				record.addLimitation(IssueIdentityEvidenceUnknown)
+				limitation := IssueIdentityEvidenceUnknown
+				if index != graphGroup.rootIndex && rootIdentityTrusted && graphEntries[index].parentValid {
+					limitation = IssueReplyIdentityEvidenceUnknown
+				}
+				record.addLimitation(limitation)
 			}
 			if graphEntries[index].relationshipConflict {
-				record.addLimitation(IssueParentConflict)
+				limitation := IssueParentConflict
+				if index != graphGroup.rootIndex {
+					limitation = IssueReplyParentConflict
+				}
+				record.addLimitation(limitation)
 			}
 			if graphEntries[index].observationConflict || graphEntries[index].authorChronologyConflict {
 				record.addLimitation(IssueObservationConflict)
 			}
 			if graphProofs[index].issue != 0 {
-				record.addLimitation(graphProofs[index].issue)
+				limitation := graphProofs[index].issue
+				if index != graphGroup.rootIndex && limitation == IssueParentConflict {
+					limitation = IssueReplyParentConflict
+				}
+				record.addLimitation(limitation)
 			}
 		}
 	}

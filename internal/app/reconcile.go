@@ -75,6 +75,9 @@ const (
 	IssueDeadline
 	IssueSourceCountInconsistent
 	IssueIdentityEvidenceUnknown
+	IssueReplyIdentityConflict
+	IssueReplyParentConflict
+	IssueReplyIdentityEvidenceUnknown
 )
 
 type Issue struct {
@@ -998,6 +1001,7 @@ func accountRecordLimitations(result *Result, record LogicalReviewRecord) {
 	for _, limitation := range record.Limitations {
 		switch limitation {
 		case IssueIdentityConflict, IssueIdentityEvidenceUnknown, IssueObservationConflict, IssueAnchorConflict, IssueParentConflict,
+			IssueReplyIdentityConflict, IssueReplyParentConflict, IssueReplyIdentityEvidenceUnknown,
 			IssueHeadInconsistent, IssueProvenanceMissing, IssueProvenanceMismatch:
 			result.addIssue(limitation, 1)
 		}

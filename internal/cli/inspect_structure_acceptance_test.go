@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -915,6 +917,382 @@ func TestStructuralCLIParentUnknownPreservesVerifiedEvidenceAcrossFormats(t *tes
 	}
 }
 
+func TestStructuralCLIUnavailableReplyIdentityPreservesVerifiedEvidence(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/reply-identity.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+
+	for _, test := range []struct {
+		name  string
+		state domain.Observation[string]
+	}{
+		{name: "missing", state: domain.MissingObservation[string]()},
+		{name: "null", state: domain.NullObservation[string]()},
+		{name: "invalid", state: domain.KnownObservation("\x00")},
+		{name: "limited", state: domain.LimitedObservation[string]()},
+		{name: "error affected", state: domain.ErrorAffectedObservation[string]()},
+		{name: "unsupported", state: domain.UnsupportedObservation[string]()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runtime, counters := syntheticInspectRuntime(t)
+			row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+			row.hasAuthorReply = true
+			row.useReplyNodeID = true
+			row.replyNodeID = test.state
+			counters.rows = []syntheticReviewRow{row}
+			stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+			if code != 3 || stderr != "" || stdout == "" {
+				t.Fatalf("unavailable reply identity: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+			}
+			if len(counters.reconciled) != 1 {
+				t.Fatalf("Inspector/ConsistencyCoordinator produced %d records, want 1", len(counters.reconciled))
+			}
+			review := counters.reconciled[0]
+			if review.Identity.Kind != app.RecordMatched || !review.Coverage.RootIdentityKnown ||
+				!review.Coverage.HeadConsistent || !review.Anchor.IdentityTrusted ||
+				!review.Anchor.ProvenanceConsistent || !review.Anchor.StructuralEligible ||
+				!containsAppIssue(review.Limitations, app.IssueReplyIdentityEvidenceUnknown) ||
+				containsAppIssue(review.Limitations, app.IssueIdentityEvidenceUnknown) {
+				t.Fatalf("reply identity origin escaped the trusted-root case: %#v", review)
+			}
+			value := onlyBuiltReport(t, counters)
+			if value.Coverage.ReportStatus != report.ReportPartial || len(value.Records) != 1 ||
+				!containsReportReason(value.Coverage.Reasons, report.ReasonIdentityConflict) ||
+				!containsReportReason(value.Coverage.Reasons, report.ReasonUnmatchedComment) {
+				t.Fatalf("identity uncertainty lost global limitations or partial status: %#v", value.Coverage)
+			}
+			record := value.Records[0]
+			if record.Evidence.Classification != report.ClassificationRangeOverlap ||
+				record.Evidence.DirectOverlap != report.Some(true) ||
+				record.Evidence.PatchVerification != report.PatchLineReconstructionVerified ||
+				record.Coverage.RangeEvidence != report.CoverageComplete ||
+				record.PlatformState.AuthorReplyObserved.Known ||
+				containsReportReason(record.Coverage.Reasons, report.ReasonIdentityConflict) ||
+				!record.Provenance.OldBlob.Known || !record.Provenance.HeadBlob.Known ||
+				!hasReportSource(record.Provenance.Sources, report.SourceRESTCompare) ||
+				!hasReportSource(record.Provenance.Sources, report.SourceRESTGitBlob) {
+				t.Fatalf("unavailable reply identity damaged or overclaimed independent evidence: %#v", record)
+			}
+			decoded, err := report.Decode([]byte(stdout))
+			if err != nil || !reflect.DeepEqual(decoded, value) {
+				t.Fatalf("CLI JSON failed strict decode: err=%v", err)
+			}
+			assertSyntheticOwnershipReleased(t, counters, true)
+		})
+	}
+}
+
+func TestStructuralCLIUnavailableReplyOriginDoesNotDeferIdentityUncertainty(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/reply-origin.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	runtime, counters := syntheticInspectRuntime(t)
+	row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+	row.hasAuthorReply = true
+	row.useReplyNodeID = true
+	row.replyNodeID = domain.MissingObservation[string]()
+	row.useReplyParent = true
+	row.replyParent = domain.ErrorAffectedObservation[string]()
+	counters.rows = []syntheticReviewRow{row}
+	stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+	want := "inspection report could not be prepared\n" +
+		"diagnostic stage=report_validation invariant=record_definitive_reason_incompatible record=1 class=range_overlap_observed reason=identity_conflict\n"
+	if code != 1 || stdout != "" || stderr != want {
+		t.Fatalf("unverified reply origin was deferred: exit=%d stdout=%q stderr=%q want=%q", code, stdout, stderr, want)
+	}
+	if len(counters.reconciled) != 1 ||
+		!containsAppIssue(counters.reconciled[0].Limitations, app.IssueIdentityEvidenceUnknown) ||
+		containsAppIssue(counters.reconciled[0].Limitations, app.IssueReplyIdentityEvidenceUnknown) {
+		t.Fatalf("identity uncertainty was not kept structural: %#v", counters.reconciled)
+	}
+	assertSyntheticOwnershipReleased(t, counters, true)
+}
+
+func TestStructuralCLIReplyAndRootObservationConflictsKeepTheirOrigins(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/f02-conflicts.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	owner, _ := ports.NewAuthorLogin("owner")
+	reviewer, _ := ports.NewAuthorLogin("reviewer")
+	rootNode := "COMMENT_NODE_42"
+	threadID := "THREAD_42"
+	identityConflictTime := time.Date(2026, 12, 3, 10, 4, 0, 0, time.UTC)
+
+	tests := []struct {
+		name           string
+		row            syntheticReviewRow
+		wantIssue      app.IssueCode
+		wantStructural bool
+		wantGlobal     bool
+	}{
+		{name: "root author conflict", row: syntheticReviewRow{graphRootAuthor: "different-bot"},
+			wantIssue: app.IssueObservationConflict, wantStructural: true, wantGlobal: true},
+		{name: "reply author conflict", row: syntheticReviewRow{hasAuthorReply: true,
+			extraGraphComments: []ports.ReviewThreadCommentObservation{{ThreadID: domain.KnownObservation(threadID),
+				NodeID: domain.KnownObservation("REPLY_NODE_42"), DatabaseID: domain.KnownObservation("942"),
+				Author: domain.KnownObservation(reviewer), CreatedAt: domain.KnownObservation(identityConflictTime),
+				ReplyToNodeID: domain.KnownObservation(rootNode)}}},
+			wantIssue: app.IssueObservationConflict, wantStructural: true, wantGlobal: true},
+		{name: "reply chronology conflict", row: syntheticReviewRow{hasAuthorReply: true,
+			extraGraphComments: []ports.ReviewThreadCommentObservation{{ThreadID: domain.KnownObservation(threadID),
+				NodeID: domain.KnownObservation("REPLY_NODE_42"), DatabaseID: domain.KnownObservation("942"),
+				Author: domain.KnownObservation(owner), CreatedAt: domain.KnownObservation(identityConflictTime),
+				ReplyToNodeID: domain.KnownObservation(rootNode)}}},
+			wantIssue: app.IssueObservationConflict, wantStructural: true, wantGlobal: true},
+		{name: "reply numeric identity conflict", row: syntheticReviewRow{hasAuthorReply: true,
+			extraGraphComments: []ports.ReviewThreadCommentObservation{{ThreadID: domain.KnownObservation(threadID),
+				NodeID: domain.KnownObservation("REPLY_NODE_42"), DatabaseID: domain.KnownObservation("842"),
+				Author: domain.KnownObservation(owner), CreatedAt: domain.KnownObservation(identityConflictTime),
+				ReplyToNodeID: domain.KnownObservation(rootNode)}}},
+			wantIssue: app.IssueReplyIdentityConflict, wantStructural: true, wantGlobal: true},
+		{name: "reply parent conflict", row: syntheticReviewRow{hasAuthorReply: true,
+			extraGraphComments: []ports.ReviewThreadCommentObservation{{ThreadID: domain.KnownObservation(threadID),
+				NodeID: domain.KnownObservation("REPLY_NODE_42"), DatabaseID: domain.KnownObservation("942"),
+				Author: domain.KnownObservation(owner), CreatedAt: domain.KnownObservation(identityConflictTime),
+				ReplyToNodeID: domain.KnownObservation("COMMENT_NODE_OTHER")}}},
+			wantIssue: app.IssueReplyParentConflict, wantStructural: true, wantGlobal: true},
+		{name: "root identity conflict", row: syntheticReviewRow{rootIdentityConflict: true},
+			wantIssue: app.IssueIdentityConflict},
+		{name: "root identity unavailable", row: syntheticReviewRow{useRootNodeID: true,
+			rootNodeID: domain.MissingObservation[string]()}, wantIssue: app.IssueIdentityEvidenceUnknown},
+		{name: "anchor conflict", row: syntheticReviewRow{useGraphAnchorLine: true, graphAnchorLine: 3},
+			wantIssue: app.IssueAnchorConflict},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runtime, counters := syntheticInspectRuntime(t)
+			row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+			row.hasAuthorReply = test.row.hasAuthorReply
+			row.graphRootAuthor = test.row.graphRootAuthor
+			row.rootIdentityConflict = test.row.rootIdentityConflict
+			row.useRootNodeID = test.row.useRootNodeID
+			row.rootNodeID = test.row.rootNodeID
+			row.useGraphAnchorLine = test.row.useGraphAnchorLine
+			row.graphAnchorLine = test.row.graphAnchorLine
+			row.extraGraphComments = test.row.extraGraphComments
+			counters.rows = []syntheticReviewRow{row}
+			stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+			if code != 3 || stderr != "" || stdout == "" {
+				t.Fatalf("synthetic conflict: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+			}
+			var issueFound bool
+			for _, review := range counters.reconciled {
+				issueFound = issueFound || containsAppIssue(review.Limitations, test.wantIssue)
+			}
+			if !issueFound {
+				var limitations [][]app.IssueCode
+				for _, review := range counters.reconciled {
+					limitations = append(limitations, review.Limitations)
+				}
+				t.Fatalf("expected source-specific issue %d, reconciled limitations=%v", test.wantIssue, limitations)
+			}
+			value := onlyBuiltReport(t, counters)
+			if value.Coverage.ReportStatus != report.ReportPartial ||
+				test.wantGlobal && !containsReportReason(value.Coverage.Reasons, report.ReasonIdentityConflict) {
+				t.Fatalf("conflict lost its global limitation or partial status: %#v", value.Coverage)
+			}
+			if test.wantStructural {
+				var record *report.Record
+				for index := range value.Records {
+					if value.Records[index].Evidence.Classification == report.ClassificationRangeOverlap {
+						record = &value.Records[index]
+						break
+					}
+				}
+				if record == nil {
+					t.Fatalf("trusted structural evidence was not preserved: %#v", value.Records)
+				}
+				if record.Evidence.PatchVerification != report.PatchLineReconstructionVerified ||
+					containsReportReason(record.Coverage.Reasons, report.ReasonIdentityConflict) {
+					t.Fatalf("scoped reply/root observation conflict damaged trusted evidence: %#v", record)
+				}
+			} else {
+				var localReasonFound bool
+				for _, record := range value.Records {
+					if record.Evidence.Classification == report.ClassificationUnknown &&
+						containsReportReason(record.Coverage.Reasons, report.ReasonIdentityConflict) {
+						localReasonFound = true
+					}
+				}
+				if !localReasonFound {
+					t.Fatalf("structural identity or anchor conflict was deferred: %#v", value.Records)
+				}
+			}
+			if test.name == "root identity unavailable" {
+				for _, review := range counters.reconciled {
+					if containsAppIssue(review.Limitations, app.IssueIdentityEvidenceUnknown) && review.Coverage.RootIdentityKnown {
+						t.Fatal("root identity uncertainty was promoted to trusted")
+					}
+				}
+			}
+			if test.name == "anchor conflict" {
+				for _, review := range counters.reconciled {
+					if review.Anchor.StructuralEligible {
+						t.Fatal("conflicted anchor was promoted to structurally eligible")
+					}
+				}
+			}
+			if err := value.Validate(); err != nil {
+				t.Fatalf("synthetic conflict report failed validation: %v", err)
+			}
+			if _, err := report.Decode([]byte(stdout)); err != nil {
+				t.Fatalf("synthetic conflict JSON failed strict decoding: %v", err)
+			}
+			assertSyntheticOwnershipReleased(t, counters, true)
+		})
+	}
+}
+
+func TestStructuralCLIMixedReplyAndStructuralReasonOrigins(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/f02-mixed.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	runtime, counters := syntheticInspectRuntime(t)
+	unknownReply := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+	unknownReply.hasAuthorReply = true
+	unknownReply.useReplyNodeID = true
+	unknownReply.replyNodeID = domain.MissingObservation[string]()
+	anchorConflict := structuralReviewRow("43", domain.KnownObservation(false), fixture)
+	anchorConflict.useGraphAnchorLine = true
+	anchorConflict.graphAnchorLine = 3
+	counters.rows = []syntheticReviewRow{unknownReply, anchorConflict}
+	stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+	if code != 3 || stderr != "" || stdout == "" {
+		t.Fatalf("mixed-origin report: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+	}
+	value := onlyBuiltReport(t, counters)
+	if value.Coverage.ReportStatus != report.ReportPartial ||
+		!containsReportReason(value.Coverage.Reasons, report.ReasonIdentityConflict) ||
+		!containsReportReason(value.Coverage.Reasons, report.ReasonUnmatchedComment) || len(value.Records) != 2 {
+		t.Fatalf("mixed-origin report lost global reasons: %#v", value.Coverage)
+	}
+	byCommentID := make(map[string]report.Record, len(value.Records))
+	for _, record := range value.Records {
+		byCommentID[record.CommentID.Value] = record
+	}
+	if preserved := byCommentID["42"]; preserved.Evidence.Classification != report.ClassificationRangeOverlap ||
+		containsReportReason(preserved.Coverage.Reasons, report.ReasonIdentityConflict) ||
+		!hasReportSource(preserved.Provenance.Sources, report.SourceRESTGitBlob) {
+		t.Fatalf("reply-specific reason was not deferred for independently verified evidence: %#v", preserved)
+	}
+	if structural := byCommentID["43"]; structural.Evidence.Classification != report.ClassificationUnknown ||
+		!containsReportReason(structural.Coverage.Reasons, report.ReasonIdentityConflict) {
+		t.Fatalf("anchor conflict did not remain record-local: %#v", structural)
+	}
+	if err := value.Validate(); err != nil {
+		t.Fatalf("mixed-origin report failed validation: %v", err)
+	}
+	if _, err := report.Decode([]byte(stdout)); err != nil {
+		t.Fatalf("mixed-origin JSON failed strict decoding: %v", err)
+	}
+	assertSyntheticOwnershipReleased(t, counters, true)
+}
+
+func TestStructuralCLICyclicReplyBoundaryRemainsNondefinitive(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/f02-cycle.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	owner, _ := ports.NewAuthorLogin("owner")
+	cycleTime := time.Date(2026, 12, 3, 10, 4, 0, 0, time.UTC)
+	runtime, counters := syntheticInspectRuntime(t)
+	row := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+	row.extraGraphComments = []ports.ReviewThreadCommentObservation{
+		{ThreadID: domain.KnownObservation("THREAD_42"), NodeID: domain.KnownObservation("REPLY_A"),
+			DatabaseID: domain.KnownObservation("942"), Author: domain.KnownObservation(owner),
+			CreatedAt: domain.KnownObservation(cycleTime), ReplyToNodeID: domain.KnownObservation("REPLY_B")},
+		{ThreadID: domain.KnownObservation("THREAD_42"), NodeID: domain.KnownObservation("REPLY_B"),
+			DatabaseID: domain.KnownObservation("943"), Author: domain.KnownObservation(owner),
+			CreatedAt: domain.KnownObservation(cycleTime.Add(time.Second)), ReplyToNodeID: domain.KnownObservation("REPLY_A")},
+	}
+	counters.rows = []syntheticReviewRow{row}
+	stdout, stderr, code := runStructuralCLI(t, runtime, formatJSON)
+	want := "inspection report could not be prepared\n" +
+		"diagnostic stage=report_validation invariant=record_definitive_reason_incompatible record=1 class=range_overlap_observed reason=identity_conflict\n"
+	if code != 1 || stdout != "" || stderr != want {
+		t.Fatalf("reply cycle crossed the structural boundary: exit=%d stdout=%q stderr=%q want=%q", code, stdout, stderr, want)
+	}
+	if len(counters.reconciled) != 1 || !containsAppIssue(counters.reconciled[0].Limitations, app.IssueParentCycle) {
+		t.Fatalf("synthetic cycle did not reach reconciliation: %#v", counters.reconciled)
+	}
+	assertSyntheticOwnershipReleased(t, counters, true)
+}
+
+func TestF02SyntheticJSONReports(t *testing.T) {
+	original := syntheticSHA(t, strings.Repeat("a", 40))
+	head := syntheticSHAFromConstant(syntheticInitialHead)
+	fixture := newSyntheticModifiedEvidence(t, original, head, "src/f02-report.go", 2, 2,
+		[]byte("before\nold\nafter\n"), []byte("before\nnew\nafter\n"),
+		"@@ -2 +2 @@\n-old\n+new\n", 1, 1)
+	unknownReply := structuralReviewRow("42", domain.KnownObservation(false), fixture)
+	unknownReply.hasAuthorReply = true
+	unknownReply.useReplyNodeID = true
+	unknownReply.replyNodeID = domain.MissingObservation[string]()
+	anchorConflict := structuralReviewRow("43", domain.KnownObservation(false), fixture)
+	anchorConflict.useGraphAnchorLine = true
+	anchorConflict.graphAnchorLine = 3
+	resolvedReply := structuralReviewRow("44", domain.KnownObservation(true), fixture)
+	resolvedReply.hasAuthorReply = true
+	resolvedReply.hasUnknownParentReply = true
+	selected := structuralReviewRow("45", domain.KnownObservation(false), fixture)
+
+	cases := []struct {
+		name string
+		rows []syntheticReviewRow
+		args []string
+	}{
+		{name: "reply-identity-unavailable.json", rows: []syntheticReviewRow{unknownReply}},
+		{name: "mixed-reason-origins.json", rows: []syntheticReviewRow{unknownReply, anchorConflict}},
+		{name: "unresolved-filter-global-limitation.json", rows: []syntheticReviewRow{resolvedReply, selected},
+			args: []string{"--unresolved"}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			runtime, counters := syntheticInspectRuntime(t)
+			counters.rows = test.rows
+			stdout, stderr, code := runStructuralCLIArgs(t, runtime, formatJSON, test.args...)
+			if code != 3 || stderr != "" || stdout == "" {
+				t.Fatalf("synthetic JSON report: exit=%d stderr=%q stdout bytes=%d", code, stderr, len(stdout))
+			}
+			value := onlyBuiltReport(t, counters)
+			if value.Coverage.ReportStatus != report.ReportPartial || value.Validate() != nil {
+				t.Fatalf("synthetic F02 report was not partial and valid: coverage=%#v err=%v", value.Coverage, value.Validate())
+			}
+			decoded, err := report.Decode([]byte(stdout))
+			if err != nil || !reflect.DeepEqual(decoded, value) {
+				t.Fatalf("synthetic CLI output failed strict round trip: err=%v", err)
+			}
+			path := filepath.Join("testdata", "f02", test.name)
+			if os.Getenv("UPDATE_F02_REPORTS") == "1" {
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(stdout), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				want, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("read synthetic report fixture %s: %v; regenerate with UPDATE_F02_REPORTS=1", path, err)
+				}
+				if string(want) != stdout {
+					t.Fatalf("synthetic report %s changed; regenerate only after reviewing the diff", path)
+				}
+			}
+			assertSyntheticOwnershipReleased(t, counters, true)
+		})
+	}
+}
+
 func TestStructuralCLILargeRESTIdentityWithErrorAffectedGraphQLID(t *testing.T) {
 	largeID := "900719925474099312345678901234567890123456789"
 	original := syntheticSHA(t, strings.Repeat("a", 40))
@@ -1192,6 +1570,15 @@ func isComparisonFailure(err error, want ports.ComparisonFailureKind) bool {
 func isBlobFailure(err error, want ports.BlobFailureKind) bool {
 	kind, ok := ports.BlobErrorOf(err)
 	return ok && kind.Kind() == want
+}
+
+func containsAppIssue(issues []app.IssueCode, want app.IssueCode) bool {
+	for _, issue := range issues {
+		if issue == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestStructuralCLIFatalProviderPathsKeepStdoutEmptyAndRelease(t *testing.T) {

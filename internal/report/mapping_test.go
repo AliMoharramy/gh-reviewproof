@@ -195,31 +195,55 @@ func TestMapIdentityObservationsPreservesNullAndConflictStates(t *testing.T) {
 	}
 }
 
-func TestParentRelationshipDeferralRemainsSpecificToIndependentlyTrustedUnknown(t *testing.T) {
+func TestReconciliationDeferralPreservesOriginAndRequiresIndependentEvidence(t *testing.T) {
 	for _, test := range []struct {
-		name         string
-		code         app.IssueCode
-		wantReason   Reason
-		trusted      bool
-		wantDeferred bool
+		name                 string
+		code                 app.IssueCode
+		wantReason           Reason
+		parentUnknownTrusted bool
+		evidenceIndependent  bool
+		wantDeferred         bool
 	}{
 		{name: "parent unknown with independent evidence", code: app.IssueParentUnknown,
-			wantReason: ReasonUnmatchedComment, trusted: true, wantDeferred: true},
+			wantReason: ReasonUnmatchedComment, parentUnknownTrusted: true, evidenceIndependent: true, wantDeferred: true},
 		{name: "parent unknown without independent evidence", code: app.IssueParentUnknown,
-			wantReason: ReasonUnmatchedComment},
-		{name: "parent conflict", code: app.IssueParentConflict, wantReason: ReasonIdentityConflict, trusted: true},
-		{name: "parent cycle", code: app.IssueParentCycle, wantReason: ReasonIdentityConflict, trusted: true},
-		{name: "cross-thread parent", code: app.IssueCrossThreadParent, wantReason: ReasonUnmatchedComment, trusted: true},
+			wantReason: ReasonUnmatchedComment, evidenceIndependent: true},
+		{name: "root parent conflict remains structural", code: app.IssueParentConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true},
+		{name: "root identity conflict remains structural", code: app.IssueIdentityConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true},
+		{name: "anchor conflict remains structural", code: app.IssueAnchorConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true},
+		{name: "author or chronology observation conflict", code: app.IssueObservationConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true, wantDeferred: true},
+		{name: "observation conflict without independent evidence", code: app.IssueObservationConflict,
+			wantReason: ReasonIdentityConflict},
+		{name: "reply identity conflict", code: app.IssueReplyIdentityConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true, wantDeferred: true},
+		{name: "unavailable reply identity with independent evidence", code: app.IssueReplyIdentityEvidenceUnknown,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true, wantDeferred: true},
+		{name: "unavailable reply identity without independent evidence", code: app.IssueReplyIdentityEvidenceUnknown,
+			wantReason: ReasonIdentityConflict},
+		{name: "unavailable root identity remains structural", code: app.IssueIdentityEvidenceUnknown,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true},
+		{name: "reply parent conflict", code: app.IssueReplyParentConflict,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true, wantDeferred: true},
+		{name: "parent cycle", code: app.IssueParentCycle,
+			wantReason: ReasonIdentityConflict, evidenceIndependent: true},
+		{name: "cross-thread parent", code: app.IssueCrossThreadParent,
+			wantReason: ReasonUnmatchedComment, evidenceIndependent: true},
+		{name: "unmatched root remains record identity issue", code: app.IssueUnmatchedRESTRoot,
+			wantReason: ReasonUnmatchedComment, evidenceIndependent: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reason, ok := reconciliationIssueReason(test.code)
 			if !ok || reason != test.wantReason {
 				t.Fatalf("issue mapping = (%q,%v), want (%q,true)", reason, ok, test.wantReason)
 			}
-			if got := shouldDeferReconciliationIssue(test.code, test.trusted); got != test.wantDeferred {
-				t.Fatalf("trusted-evidence deferral = %v, want %v", got, test.wantDeferred)
+			if got := shouldDeferReconciliationIssue(test.code, test.parentUnknownTrusted, test.evidenceIndependent); got != test.wantDeferred {
+				t.Fatalf("origin/evidence deferral = %v, want %v", got, test.wantDeferred)
 			}
-			if shouldDeferReconciliationIssue(test.code, false) {
+			if shouldDeferReconciliationIssue(test.code, false, false) {
 				t.Fatal("an ineligible record deferred a reconciliation reason")
 			}
 		})

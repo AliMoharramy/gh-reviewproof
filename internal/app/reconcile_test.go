@@ -921,12 +921,14 @@ func TestGraphQLUnavailableReplyIdentityCannotProveAuthorReply(t *testing.T) {
 				t.Fatalf("unavailable reply identity produced a definitive author reply: %#v", result.Records())
 			}
 			if testCase.identityConflict {
-				if !containsIssueCode(result.Records()[0].Limitations, IssueIdentityConflict) ||
-					!containsIssueCode(result.Records()[0].Limitations, IssueParentConflict) {
+				if !containsIssueCode(result.Records()[0].Limitations, IssueReplyIdentityConflict) ||
+					!containsIssueCode(result.Records()[0].Limitations, IssueReplyParentConflict) {
 					t.Fatalf("explicit identity contradiction was not reported as a conflict: %#v", result.Records()[0].Limitations)
 				}
-			} else if result.HasIssue(IssueIdentityConflict) || result.HasIssue(IssueParentConflict) ||
-				!containsIssueCode(result.Records()[0].Limitations, IssueIdentityEvidenceUnknown) ||
+			} else if result.HasIssue(IssueIdentityConflict) || result.HasIssue(IssueReplyIdentityConflict) ||
+				result.HasIssue(IssueParentConflict) || result.HasIssue(IssueReplyParentConflict) ||
+				!containsIssueCode(result.Records()[0].Limitations, IssueReplyIdentityEvidenceUnknown) ||
+				containsIssueCode(result.Records()[0].Limitations, IssueIdentityEvidenceUnknown) ||
 				!containsIssueCode(result.Records()[0].Limitations, IssueParentUnknown) {
 				t.Fatalf("unavailable identity was fabricated as a contradiction: %#v issues=%#v",
 					result.Records()[0].Limitations, result.Issues())
@@ -1010,7 +1012,7 @@ func TestGraphQLMultiHopAuthorReplyRequiresEveryParentEdge(t *testing.T) {
 		}
 		result := Reconcile(context.Background(), identity, nil, nil, threads, nil, &fakeAdmission{})
 		defer result.Release()
-		if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() || !result.HasIssue(IssueParentConflict) {
+		if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() || !result.HasIssue(IssueReplyParentConflict) {
 			t.Fatalf("reply through relationship-conflicted parent became definitive: records=%#v issues=%#v",
 				result.Records(), result.Issues())
 		}
@@ -1068,7 +1070,7 @@ func TestCrossSourceParentDisagreementBlocksAuthorReplyProof(t *testing.T) {
 	}
 	result := Reconcile(context.Background(), identity, rest, nil, threads, nil, &fakeAdmission{})
 	defer result.Release()
-	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() || !result.HasIssue(IssueParentConflict) {
+	if len(result.Records()) != 1 || result.Records()[0].Platform.AuthorReplyObserved.Known() || !result.HasIssue(IssueReplyParentConflict) {
 		t.Fatalf("cross-source parent disagreement did not remain unknown: records=%#v issues=%#v",
 			result.Records(), result.Issues())
 	}
@@ -1225,7 +1227,9 @@ func TestConflictedReplyGroupDoesNotSuppressIndependentThreadProof(t *testing.T)
 			}
 		case "thread:conflicted":
 			conflictedFound = true
-			if record.Platform.AuthorReplyObserved.Known() || !containsIssueCode(record.Limitations, IssueParentConflict) {
+			if record.Platform.AuthorReplyObserved.Known() ||
+				!containsIssueCode(record.Limitations, IssueReplyIdentityConflict) ||
+				!containsIssueCode(record.Limitations, IssueReplyParentConflict) {
 				t.Fatalf("conflicted thread lacked its local limitation: %#v", record)
 			}
 		}
@@ -1759,7 +1763,7 @@ func TestCrossSourceMissingFirstGraphVersionCannotHideContradiction(t *testing.T
 		},
 		{
 			name:  "parent",
-			issue: IssueParentConflict,
+			issue: IssueReplyParentConflict,
 			setup: func(rest *fakeCommentsView, threads *fakeThreadsView) {
 				rest.items = []ports.ReviewCommentObservation{
 					restRoot("12", "opaque:other-parent", "root-author", 9),
