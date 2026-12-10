@@ -927,7 +927,8 @@ func TestGraphQLUnavailableReplyIdentityCannotProveAuthorReply(t *testing.T) {
 				}
 			} else if result.HasIssue(IssueIdentityConflict) || result.HasIssue(IssueReplyIdentityConflict) ||
 				result.HasIssue(IssueParentConflict) || result.HasIssue(IssueReplyParentConflict) ||
-				!containsIssueCode(result.Records()[0].Limitations, IssueIdentityEvidenceUnknown) ||
+				!containsIssueCode(result.Records()[0].Limitations, IssueReplyIdentityEvidenceUnknown) ||
+				containsIssueCode(result.Records()[0].Limitations, IssueIdentityEvidenceUnknown) ||
 				!containsIssueCode(result.Records()[0].Limitations, IssueParentUnknown) {
 				t.Fatalf("unavailable identity was fabricated as a contradiction: %#v issues=%#v",
 					result.Records()[0].Limitations, result.Issues())

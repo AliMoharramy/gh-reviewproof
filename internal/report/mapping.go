@@ -822,7 +822,7 @@ func reconciliationIssueReason(code app.IssueCode) (Reason, bool) {
 		return ReasonUnmatchedComment, true
 	case app.IssueIdentityConflict, app.IssueObservationConflict, app.IssueAnchorConflict,
 		app.IssueParentConflict, app.IssueReplyIdentityConflict, app.IssueReplyParentConflict,
-		app.IssueParentCycle, app.IssueGraphQLPRIdentityConflict,
+		app.IssueReplyIdentityEvidenceUnknown, app.IssueParentCycle, app.IssueGraphQLPRIdentityConflict,
 		app.IssueIdentityEvidenceUnknown:
 		return ReasonIdentityConflict, true
 	case app.IssueResourceAdmission, app.IssueCombinedAdmissionDeferred, app.IssueInputLimitExceeded,
@@ -842,7 +842,8 @@ func shouldDeferReconciliationIssue(code app.IssueCode, parentUnknownTrusted, ev
 	switch code {
 	case app.IssueParentUnknown:
 		return parentUnknownTrusted
-	case app.IssueObservationConflict, app.IssueReplyIdentityConflict, app.IssueReplyParentConflict:
+	case app.IssueObservationConflict, app.IssueReplyIdentityConflict, app.IssueReplyParentConflict,
+		app.IssueReplyIdentityEvidenceUnknown:
 		return evidenceIndependent
 	default:
 		return false

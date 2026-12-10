@@ -159,8 +159,7 @@ func buildRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restR
 		(graphGroup.threadIdentityConflict || graphGroup.rootConflict || graphGroup.rootIdentityConflict) {
 		record.addLimitation(IssueIdentityConflict)
 	}
-	if restRoot != nil && restRoot.identityUnknown || graphGroup != nil &&
-		(graphGroup.identityUnknown || graphGroup.rootIdentityUnknown) {
+	if restRoot != nil && restRoot.identityUnknown || graphGroup != nil && graphGroup.rootIdentityUnknown {
 		record.addLimitation(IssueIdentityEvidenceUnknown)
 	}
 	if restRoot != nil && restRoot.observationConflict || graphGroup != nil && graphGroup.rootObservationConflict {
@@ -194,7 +193,11 @@ func buildRecord(ctx context.Context, identity ports.PRIdentity, restRoot *restR
 				}
 				record.addLimitation(limitation)
 			} else if graphEntries[index].identityBad {
-				record.addLimitation(IssueIdentityEvidenceUnknown)
+				limitation := IssueIdentityEvidenceUnknown
+				if index != graphGroup.rootIndex && rootIdentityTrusted && graphEntries[index].parentValid {
+					limitation = IssueReplyIdentityEvidenceUnknown
+				}
+				record.addLimitation(limitation)
 			}
 			if graphEntries[index].relationshipConflict {
 				limitation := IssueParentConflict

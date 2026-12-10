@@ -782,6 +782,7 @@ type syntheticInspectCounters struct {
 	budgetCreated                  atomic.Int32
 	budgetReleased                 atomic.Int32
 	built                          []report.Report
+	reconciled                     []app.LogicalReviewRecord
 	finalized                      *app.FinalizedResult
 	attemptCount                   int
 	restartPerformed               bool
@@ -816,6 +817,17 @@ type syntheticReviewRow struct {
 	hasMissingParentReply  bool
 	hasUnknownAuthorReply  bool
 	replyParentNodeID      string
+	useReplyNodeID         bool
+	replyNodeID            domain.Observation[string]
+	useReplyParent         bool
+	replyParent            domain.Observation[string]
+	rootIdentityConflict   bool
+	useRootNodeID          bool
+	rootNodeID             domain.Observation[string]
+	graphRootAuthor        string
+	useGraphAnchorLine     bool
+	graphAnchorLine        int64
+	extraGraphComments     []ports.ReviewThreadCommentObservation
 	graphDBIDErrorAffected bool
 	evidence               *syntheticEvidenceFixture
 }
@@ -905,6 +917,13 @@ func syntheticInspectRuntime(t *testing.T) (inspectRuntime, *syntheticInspectCou
 	runtime.build = func(result *app.FinalizedResult, version string, unresolved bool) (report.Report, error) {
 		counters.build.Add(1)
 		counters.finalized = result
+		for index := 0; index < result.RecordCount(); index++ {
+			attemptRecord, exists := result.RecordAt(index)
+			if !exists {
+				return report.Report{}, errors.New("synthetic result record is unavailable")
+			}
+			counters.reconciled = append(counters.reconciled, attemptRecord.Review())
+		}
 		value, err := report.Build(result, version, unresolved)
 		if err == nil {
 			counters.built = append(counters.built, value)
@@ -1162,9 +1181,12 @@ func (provider *syntheticProvider) ListReviewThreadsWithAdmissions(_ context.Con
 			return view, ports.NewReviewCollectionError(ports.CollectionFailureResourceLimit, "", false)
 		}
 		provider.expectedThreadAdmissions.Add(1)
-		commentCount := 1
-		if row.hasAuthorReply {
-			commentCount++
+		commentCount := 1 + len(row.extraGraphComments)
+		for _, included := range []bool{row.hasAuthorReply, row.hasUnknownParentReply, row.hasMissingParentReply,
+			row.hasUnknownAuthorReply, row.replyParentNodeID != "", row.rootIdentityConflict} {
+			if included {
+				commentCount++
+			}
 		}
 		for range commentCount {
 			if commentAdmission.Admit() != ports.ReviewCommentAdmissionAdmitted {
@@ -1220,6 +1242,13 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*synt
 		fields := anchor.Fields
 		threadID := "THREAD_" + row.commentID
 		rootNodeID := "COMMENT_NODE_" + row.commentID
+		if row.useRootNodeID && row.rootNodeID.Known() {
+			rootNodeID = row.rootNodeID.Value
+		}
+		rootNodeObservation := domain.KnownObservation(rootNodeID)
+		if row.useRootNodeID {
+			rootNodeObservation = row.rootNodeID
+		}
 		threads = append(threads, ports.ReviewThreadObservation{
 			NodeID:            domain.KnownObservation(threadID),
 			Resolved:          row.resolved,
@@ -1231,26 +1260,51 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*synt
 			OriginalLine:      fields.OriginalLine,
 			OriginalStartLine: fields.OriginalStartLine,
 		})
+		if row.useGraphAnchorLine {
+			threads[len(threads)-1].OriginalLine = domain.KnownObservation(row.graphAnchorLine)
+			threads[len(threads)-1].OriginalStartLine = domain.KnownObservation(row.graphAnchorLine)
+		}
 		createdAt := identity.ObservedAt().Add(time.Duration(index+1) * time.Minute)
+		rootAuthor := reviewer
+		if row.graphRootAuthor != "" {
+			var err error
+			rootAuthor, err = ports.NewAuthorLogin(row.graphRootAuthor)
+			if err != nil {
+				return nil, ports.NewReviewCollectionError(ports.CollectionFailureInvalidResponse, "", false)
+			}
+		}
 		comments = append(comments, ports.ReviewThreadCommentObservation{
 			ThreadID:      domain.KnownObservation(threadID),
-			NodeID:        domain.KnownObservation(rootNodeID),
+			NodeID:        rootNodeObservation,
 			DatabaseID:    domain.KnownObservation(row.commentID),
-			Author:        domain.KnownObservation(reviewer),
+			Author:        domain.KnownObservation(rootAuthor),
 			CreatedAt:     domain.KnownObservation(createdAt),
 			ReplyToNodeID: domain.NullObservation[string](),
 		})
 		if row.graphDBIDErrorAffected {
 			comments[len(comments)-1].DatabaseID = domain.ErrorAffectedObservation[string]()
 		}
+		if row.rootIdentityConflict {
+			conflict := comments[len(comments)-1]
+			conflict.DatabaseID = domain.KnownObservation("8" + row.commentID)
+			comments = append(comments, conflict)
+		}
 		if row.hasAuthorReply {
+			replyNodeID := domain.KnownObservation("REPLY_NODE_" + row.commentID)
+			replyParent := domain.KnownObservation(rootNodeID)
+			if row.useReplyNodeID {
+				replyNodeID = row.replyNodeID
+			}
+			if row.useReplyParent {
+				replyParent = row.replyParent
+			}
 			comments = append(comments, ports.ReviewThreadCommentObservation{
 				ThreadID:      domain.KnownObservation(threadID),
-				NodeID:        domain.KnownObservation("REPLY_NODE_" + row.commentID),
+				NodeID:        replyNodeID,
 				DatabaseID:    domain.KnownObservation("9" + row.commentID),
 				Author:        domain.KnownObservation(owner),
 				CreatedAt:     domain.KnownObservation(createdAt.Add(time.Second)),
-				ReplyToNodeID: domain.KnownObservation(rootNodeID),
+				ReplyToNodeID: replyParent,
 			})
 		}
 		if row.hasUnknownParentReply {
@@ -1293,6 +1347,7 @@ func (provider *syntheticProvider) threadsView(identity ports.PRIdentity) (*synt
 				ReplyToNodeID: domain.KnownObservation(row.replyParentNodeID),
 			})
 		}
+		comments = append(comments, row.extraGraphComments...)
 	}
 	lease, err := provider.reserveSyntheticView(int64(128 + len(threads)*256 + len(comments)*192))
 	if err != nil {
