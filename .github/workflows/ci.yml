@@ -20,15 +20,13 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
         with:
-          go-version: '1.26.x'
+          go-version: '1.26.12'
           cache: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12.14'
       - name: Verify formatting
-        run: |
-          unformatted="$(gofmt -l $(git ls-files '*.go'))"
-          if [ -n "$unformatted" ]; then
-            printf '%s\n' "$unformatted"
-            exit 1
-          fi
+        run: python3 validation/check_gofmt.py
       - name: Test
         run: go test ./...
       - name: Vet
@@ -37,3 +35,60 @@ jobs:
         run: go test -race ./...
       - name: Build
         run: go build ./...
+      - name: Install pinned schema validation tooling
+        run: python3 -m pip install --disable-pip-version-check -r validation/requirements-ci.txt
+      - name: Test offline validation tooling
+        run: python3 -B -m unittest discover -v -s validation -p 'test_*.py'
+      - name: Validate report fixtures and schema formats
+        run: python3 -B validation/validate_schema_fixtures.py
+      - name: Build and smoke test CLI executable
+        run: |
+          set -euo pipefail
+          build_dir="$(mktemp -d)"
+          trap 'rm -rf "$build_dir"' EXIT
+          go build -trimpath -o "$build_dir/gh-reviewproof" .
+          python3 -B validation/check_cli_smoke.py "$build_dir/gh-reviewproof"
+
+  cross-build:
+    name: Cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12.14'
+      - name: Cross-compile and verify artifact
+        run: |
+          set -euo pipefail
+          build_dir="$(mktemp -d)"
+          trap 'rm -rf "$build_dir"' EXIT
+          artifact_name="gh-reviewproof-${GOOS}-${GOARCH}"
+          if [ "$GOOS" = windows ]; then artifact_name="${artifact_name}.exe"; fi
+          go build -trimpath -o "$build_dir/$artifact_name" .
+          python3 -B validation/verify_cross_build_artifact.py \
+            --path "$build_dir/$artifact_name" --goos "$GOOS" --goarch "$GOARCH"
