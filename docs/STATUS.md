@@ -1,45 +1,30 @@
 # Current implementation and validation status
 
-Status snapshot: 2026-12-04 UTC. This page supersedes historical *status statements* in the baseline and specification documents; it does not change their normative requirements or release gates.
-
-## Verified implementation baseline
+Status snapshot: 2026-12-12. This page supersedes historical status statements in the baseline and specification documents. The normative requirements and release gates still apply.
 
 | Item | Status |
 | --- | --- |
 | Repository | Public, MIT |
-| C01–C19 | Merged; integrated development CLI |
-| C19 | [PR #22](https://github.com/AliMoharramy/gh-reviewproof/pull/22) merged |
-| AT10A-F01 | [PR #23](https://github.com/AliMoharramy/gh-reviewproof/pull/23) merged |
-| Reviewed code baseline | `c233f05c3debf5827580bb2517d648dada490e43` |
-| Post-merge CI | [Run #87](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/47420920165), successful for the code baseline |
-| Tool version | 0.1.0-alpha (development) |
-| Public JSON schema | 0.1.0 |
-| AT-10a | FAILED on the earlier baseline; corrected-code rerun pending |
-| C20–C24 | Pending |
-| Distribution | No verified installable release |
-| Developer Program | Registration not established; support email and terms review pending |
+| C01–C19 | Merged, including the integrated development CLI |
+| AT10A-F01 and F02 | Report-integrity corrections merged in [PR #23](https://github.com/AliMoharramy/gh-reviewproof/pull/23) and [PR #24](https://github.com/AliMoharramy/gh-reviewproof/pull/24) |
+| C22-P source baseline | `12b401cc63d64919703cb0c3b4234059d43daa0c`. [Post-merge CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/48638172266) succeeded. |
+| Tool and schema | Tool `0.1.0-alpha (development)`, report schema `0.1.0` |
+| AT-10a and C20 evidence | The Product Owner's C22-P brief identifies the later AT-10a and C20 evidence as accepted. This status records that decision. C22-P did not rerun or independently review the underlying private acceptance material. |
+| C20-P | Merged and accepted as offline preparation. The tracked record describes the offline validation performed at that stage. [PR #26](https://github.com/AliMoharramy/gh-reviewproof/pull/26), [C20-P verification evidence](../validation/C20-P-evidence.md). |
+| C21 | Incomplete and explicitly deferred for the C22-P exception. C21-P tooling is merged. The last owner-supplied status is `C21_A3_REGISTRATION_BLOCKED`. Preserve the C21-A, C21-A2, and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
+| C22-P | `C22_P_CONFIRMED_SECURITY_FINDINGS`. See the [offline audit](C22-P-security-distribution-audit.md). |
+| Formal C22, C23, and release | Open. Native compatibility, published-release installation, checksums, security review, maintainer contacts, and owner release approval are outstanding. |
+| Developer Program | Registration remains unresolved. The support contact, private reporting route, and applicable terms review still need confirmation. |
 
-## What has been implemented
+## Validation history
 
-Strict CLI parsing, non-refreshing gh authentication, bounded GitHub transport, REST/GraphQL review acquisition, stable identity reconciliation, immutable comparison/file acquisition, verified patch replay, deterministic structural correlation, consistency and visibility rechecks, a validated report builder, and terminal/JSON/Markdown output. C19 integration tests cover the seven classifications across the three formats using synthetic provider observations.
+The earlier AT-10a walking-skeleton attempt failed during report preparation. The later owner acceptance record supersedes that historical project status. The offline report-mapping regressions establish the behavior of synthetic cases at the tested revisions. The accepted live evidence and offline CI cover different checks. C21 independent controlled and held-out correctness and runtime acceptance remains incomplete.
 
-AT10A-F01 corrects an independently reproduced report-mapping defect under trusted-root reply-parent uncertainty. Its regression tests preserve structural facts and report limitations without weakening the schema or validator. It also introduces safe typed diagnostics and a Windows evidence collector for bounded, recoverable local test captures.
+## Remaining gates
 
-## Live validation record
+1. Preserve and finish the C21 evidence and review process under separate owner authorization.
+2. Review and disposition the C22-P findings. Execute formal C22 with separately authorized native and credential verification for the supported patched minimum and current GitHub CLI versions.
+3. Exercise actual candidate packaging, source revision and checksums, and clean published-release installation when authorized. Verify the supported Go builder and current advisories, upstream fixture provenance, and owner-approved support and vulnerability reporting contacts.
+4. Obtain owner approval before release. Developer Program registration remains a separate decision.
 
-The first live walking-skeleton attempt was blocked by the local checkout and an older gh version lacking the required flag. After environment recovery (Windows x64, Go 1.26.0, gh 2.106.1), an authenticated run against [cli/cli#15100](https://github.com/cli/cli/pull/15100) on the earlier merged C19 baseline `10e79cc1da844a9c48f900972510fc99f6ee73e1` failed during report preparation (reported exit 1, empty stdout, 24.118 seconds). Subsequent diagnosis localized a reproduced failure to record coverage validation; the specific live root cause remains unconfirmed. One later diagnostic capture was interrupted and its outcome is unknown.
-
-No successful live report or independent live accuracy result is available yet. The hotfix addresses a confirmed synthetic defect, not a proven explanation of the live failure. Do not use CI success as a substitute for AT-10a acceptance.
-
-## Next gates
-
-1. Rebuild the corrected code and execute a separately authorized bounded public-PR AT-10a rerun with fresh V2 local evidence.
-2. Validate actual reports, schema and formats, and independently inspect selected structural facts; document all failures and limitations.
-3. Complete C20–C24 and applicable acceptance suites, including empirical correctness, resource/security checks, native installation and compatibility.
-4. Confirm maintainer support email and private security-reporting route, review applicable GitHub Developer Program terms, and obtain owner approval for registration and any release.
-
-Developer Program membership and alpha release readiness are distinct decisions. This document does not declare any full acceptance suite passed or authorize release, publication of a tag, or registration.
-
-## Historical records
-
-See [BASELINE-STATUS.md](BASELINE-STATUS.md) for the M0.1/M0.4 decisions, [PRD.md](PRD.md) for product requirements, [TDD.md](TDD.md) for technical contracts, and [ACCEPTANCE-TESTS.md](ACCEPTANCE-TESTS.md) for the acceptance gates. Earlier task-specific stubs and pending labels are historical snapshots rather than current implementation status.
+See the [historical baseline decisions](BASELINE-STATUS.md), [product requirements](PRD.md), [technical design](TDD.md), [acceptance tests](ACCEPTANCE-TESTS.md), and [quality gates](QUALITY-GATES.md).
