@@ -55,6 +55,8 @@ Go toolchain and release-builder policy:
 - **Historical design-environment observation:** Go `1.23.2` was recorded in the original design environment on 2026-11-26. That historical observation is not the selected builder and is not evidence for the later hosted builds.
 - **Build boundary:** Hosted CI has verified source builds, native Linux CLI smoke, and five cross-builds. It has not produced or published release packages. Cross-compilation does not establish native execution or release-artifact integrity.
 - **Patch maintenance:** Pin exact Go toolchain versions. Before producing each release candidate, recheck official support, security releases and the Go vulnerability database; prefer the same supported patched version for CI and release. Any future version change requires explicit review and regression verification.
+- **GitHub CLI compatibility:** ADR-020 documents GitHub CLI `v2.103.0` as the feature floor for `gh auth token --no-refresh`. This records flag capability; it does not set a security minimum. Verify the supported patched minimum and current version with native compatibility checks before release, and raise the supported minimum if those checks require it.
+- **Dependencies and module identity:** Do not introduce an additional dependency without ADR review. The confirmed module and repository identity is `github.com/AliMoharramy/gh-reviewproof`.
 
 ## 2. Interface contracts
 
