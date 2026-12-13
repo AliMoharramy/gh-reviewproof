@@ -36,6 +36,7 @@ $script:lockHandle = $null
 $script:captureClock = $null
 $script:terminationDeadlineMilliseconds = $null
 $script:drainDeadlineMilliseconds = $null
+$script:collectorLifecycleFailed = $false
 $collectorTerminatedProcess = $false
 
 $runnerTypeName = 'ReviewProofEvidence.CapturedProcess'
@@ -300,13 +301,25 @@ function Test-PumpsComplete([object]$Capture) {
 
 function Wait-PumpsUntil([object]$Capture, [System.Diagnostics.Stopwatch]$Clock, [long]$DeadlineMilliseconds) {
 	$pumps = [System.Threading.Tasks.Task[]]@($Capture.StandardOutputPump, $Capture.StandardErrorPump)
-	while (-not (Test-PumpsComplete $Capture)) {
+	while ($true) {
 		$remaining = $DeadlineMilliseconds - $Clock.ElapsedMilliseconds
-		if ($remaining -le 0) { break }
+		if ($remaining -le 0) { return $false }
+		if (Test-PumpsComplete $Capture) { return ($Clock.ElapsedMilliseconds -lt $DeadlineMilliseconds) }
 		$waitMilliseconds = [int][Math]::Min(100, [Math]::Max(1, $remaining))
-		try { [void][System.Threading.Tasks.Task]::WaitAll($pumps, $waitMilliseconds) } catch { break }
+		try { [void][System.Threading.Tasks.Task]::WaitAll($pumps, $waitMilliseconds) } catch { return $false }
 	}
-	return (Test-PumpsComplete $Capture)
+}
+
+function Set-CollectorLifecycleFailure([object]$Manifest) {
+	$script:collectorLifecycleFailed = $true
+	if ($null -ne $Manifest -and $Manifest.PSObject.Properties['collector_lifecycle_failed']) {
+		$Manifest.collector_lifecycle_failed = $true
+	}
+}
+
+function Test-CollectorLifecycleFailure([object]$Manifest) {
+	$property = $Manifest.PSObject.Properties['collector_lifecycle_failed']
+	return $null -ne $property -and $property.Value -is [bool] -and $property.Value
 }
 
 function Limit-File([string]$Path, [long]$MaximumBytes) {
@@ -534,7 +547,8 @@ function Complete-EvidenceDirectory([string]$Directory, [object]$Manifest) {
 		Write-Manifest $Directory $Manifest
 	}
 
-	$complete = $Manifest.process_status -eq 'completed' -and $null -ne $Manifest.process_exit_code -and
+	$complete = -not (Test-CollectorLifecycleFailure $Manifest) -and
+		$Manifest.process_status -eq 'completed' -and $null -ne $Manifest.process_exit_code -and
 		$Manifest.stdout_stream_complete -and $Manifest.stderr_stream_complete -and
 		-not $Manifest.stdout_limit_exceeded -and -not $Manifest.stderr_limit_exceeded -and
 		-not $Manifest.output_limit_terminated -and $Manifest.stdout_finalized -and $stderrSafe -and
@@ -585,6 +599,8 @@ function Test-ValidManifest([object]$Manifest) {
 	if ($version -eq 2) {
 		$allowed += $v2
 		foreach ($name in $v2) { if ($names -cnotcontains $name) { return $false } }
+		$allowed += 'collector_lifecycle_failed'
+		if ($names -ccontains 'collector_lifecycle_failed' -and $Manifest.collector_lifecycle_failed -isnot [bool]) { return $false }
 	}
 	foreach ($name in $names) { if ($allowed -cnotcontains $name) { return $false } }
 	if ($Manifest.stdout_partial_file -cne $script:stdoutPartialName -or $Manifest.stdout_file -cne $script:stdoutFinalName -or
@@ -646,7 +662,7 @@ function New-EvidenceManifest([object]$SourceSHA, [object]$ExecutableHash, [stri
 		stdout_stream_complete = $false; stderr_stream_complete = $false; stdout_stream_bytes = 0; stderr_stream_bytes = 0
 		stdout_limit_exceeded = $false; stderr_limit_exceeded = $false; output_limit_terminated = $false
 		stdout_finalized = $false; stderr_sanitized = $false; stderr_raw_removed = $false
-		stdout_sha256 = $null; stderr_sha256 = $null; finalization_stage = 'pending'
+		stdout_sha256 = $null; stderr_sha256 = $null; finalization_stage = 'pending'; collector_lifecycle_failed = $false
 	}
 }
 
@@ -657,7 +673,7 @@ function Convert-LegacyManifest([object]$Manifest) {
 		stdout_limit_exceeded = $false; stderr_limit_exceeded = $false
 		output_limit_terminated = ($Manifest.collection_status -eq 'output_limit' -or $Manifest.process_status -eq 'terminated_by_output_limit')
 		stdout_finalized = $false; stderr_sanitized = $false; stderr_raw_removed = $false
-		stdout_sha256 = $null; stderr_sha256 = $null; finalization_stage = 'pending'
+		stdout_sha256 = $null; stderr_sha256 = $null; finalization_stage = 'pending'; collector_lifecycle_failed = $false
 	}
 	foreach ($name in $defaults.Keys) {
 		$Manifest | Add-Member -MemberType NoteProperty -Name $name -Value $defaults[$name] -Force
@@ -891,11 +907,15 @@ try {
 	while ($true) {
 		if ($process.HasExited) {
 			$processExited = $true
-			if ($script:captureClock.ElapsedMilliseconds -ge $CaptureTimeoutMilliseconds) { $collectorFailed = $true }
+			if ($script:captureClock.ElapsedMilliseconds -ge $CaptureTimeoutMilliseconds) {
+				$collectorFailed = $true
+				Set-CollectorLifecycleFailure $manifest
+			}
 			break
 		}
 		if ([System.Threading.Interlocked]::CompareExchange([ref]$capture.PumpFailed, 0, 0) -ne 0) {
 			$collectorFailed = $true
+			Set-CollectorLifecycleFailure $manifest
 			try {
 				if (-not $process.HasExited) { $process.Kill(); $collectorTerminatedProcess = $true }
 			} catch { }
@@ -912,6 +932,7 @@ try {
 		$remainingCaptureMilliseconds = [long]$CaptureTimeoutMilliseconds - $script:captureClock.ElapsedMilliseconds
 		if ($remainingCaptureMilliseconds -le 0) {
 			$collectorFailed = $true
+			Set-CollectorLifecycleFailure $manifest
 			try {
 				if (-not $process.HasExited) { $process.Kill(); $collectorTerminatedProcess = $true }
 			} catch { }
@@ -920,10 +941,14 @@ try {
 		$waitMilliseconds = [int][Math]::Min(100, [Math]::Max(1, $remainingCaptureMilliseconds))
 		if ($process.WaitForExit($waitMilliseconds)) {
 			$processExited = $true
-			if ($script:captureClock.ElapsedMilliseconds -ge $CaptureTimeoutMilliseconds) { $collectorFailed = $true }
+			if ($script:captureClock.ElapsedMilliseconds -ge $CaptureTimeoutMilliseconds) {
+				$collectorFailed = $true
+				Set-CollectorLifecycleFailure $manifest
+			}
 			break
 		}
 	}
+	if ($collectorFailed) { Set-CollectorLifecycleFailure $manifest }
 	if (-not $processExited -and ($collectorFailed -or $outputLimitTerminated -or $stdoutLimitExceeded -or $stderrLimitExceeded)) {
 		if ($null -eq $script:terminationDeadlineMilliseconds) {
 			$script:terminationDeadlineMilliseconds = $script:captureClock.ElapsedMilliseconds + $TerminationGraceMilliseconds
@@ -938,6 +963,7 @@ try {
 		$processExited = $false
 		$processStillRunning = $false
 		$collectorFailed = $true
+		Set-CollectorLifecycleFailure $manifest
 	}
 	if ($processExited) {
 		if ($null -eq $script:drainDeadlineMilliseconds) {
@@ -946,10 +972,17 @@ try {
 		$pumpsCompleted = Wait-PumpsUntil $capture $script:captureClock $script:drainDeadlineMilliseconds
 	} else {
 		$collectorFailed = $true
+		Set-CollectorLifecycleFailure $manifest
+	}
+	if (-not $pumpsCompleted) {
+		$collectorFailed = $true
+		Set-CollectorLifecycleFailure $manifest
 	}
 	$capture.AbandonPumps()
-	if (-not $pumpsCompleted) { $collectorFailed = $true }
-	if ([System.Threading.Interlocked]::CompareExchange([ref]$capture.PumpFailed, 0, 0) -ne 0) { $collectorFailed = $true }
+	if ([System.Threading.Interlocked]::CompareExchange([ref]$capture.PumpFailed, 0, 0) -ne 0) {
+		$collectorFailed = $true
+		Set-CollectorLifecycleFailure $manifest
+	}
 	$stdoutLimitExceeded = [System.Threading.Interlocked]::CompareExchange([ref]$capture.StdoutLimitExceeded, 0, 0) -ne 0
 	$stderrLimitExceeded = [System.Threading.Interlocked]::CompareExchange([ref]$capture.StderrLimitExceeded, 0, 0) -ne 0
 	if ($processExited) {
@@ -973,6 +1006,7 @@ try {
 	$manifest.stdout_limit_exceeded = $stdoutLimitExceeded
 	$manifest.stderr_limit_exceeded = $stderrLimitExceeded
 	$manifest.output_limit_terminated = $outputLimitTerminated
+	$manifest.collector_lifecycle_failed = $script:collectorLifecycleFailed
 	Write-Manifest $evidence $manifest
 
 	$script:stage = 'finalize_files'
@@ -985,6 +1019,9 @@ try {
 	}
 } catch {
 	$failureRecord = $_
+	if ($script:stage -eq 'process_wait' -or ($null -ne $capture -and $manifest.process_status -in @('running','unknown')) -or $script:collectorLifecycleFailed) {
+		Set-CollectorLifecycleFailure $manifest
+	}
 	if ($null -ne $manifest -and $null -ne $evidence -and [System.IO.Directory]::Exists($evidence)) {
 		try {
 			if ($null -ne $capture) {
@@ -993,6 +1030,7 @@ try {
 				$failedProcessStillRunning = $false
 				try {
 					if (-not $failedProcess.HasExited) {
+						Set-CollectorLifecycleFailure $manifest
 						if ($null -eq $script:captureClock) { $script:captureClock = [System.Diagnostics.Stopwatch]::StartNew() }
 						if ($null -eq $script:terminationDeadlineMilliseconds) {
 							$script:terminationDeadlineMilliseconds = $script:captureClock.ElapsedMilliseconds + $TerminationGraceMilliseconds
@@ -1038,6 +1076,7 @@ try {
 			} else {
 				$manifest.collection_status = 'interrupted'
 			}
+			if ($script:collectorLifecycleFailed) { $manifest.collector_lifecycle_failed = $true }
 			Write-Manifest $evidence $manifest
 			Complete-EvidenceDirectory $evidence $manifest
 		} catch {

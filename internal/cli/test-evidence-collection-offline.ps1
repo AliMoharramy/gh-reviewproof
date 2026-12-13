@@ -160,7 +160,7 @@ function Stop-SyntheticProcess([int]$ProcessId, [string]$ExpectedExecutable) {
 	} finally { $process.Dispose() }
 }
 
-function Assert-IncompleteWindowsCaptureRejected([string]$Directory) {
+function Assert-IncompleteWindowsCaptureRejected([string]$Directory, [string]$ExpectedFailure = 'any') {
 	$manifestPath = Join-Path $Directory 'manifest.json'
 	$pythonScriptPath = Join-Path $testRoot 'check-incomplete-windows-capture.py'
 	$pythonCode = @'
@@ -172,13 +172,36 @@ manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 build = {"source_sha": manifest["source_sha"], "executable_sha256": manifest["executable_sha256"]}
 run = {"collector_exit_code": 1, "manifest_sha256": None, "stdout_sha256": None, "stderr_sha256": None}
 valid, process_exit, stdout, failure = benchmark_analysis._validate_windows_capture(manifest, pathlib.Path(sys.argv[3]), run, build)
-if valid or stdout is not None or not isinstance(failure, str):
-    raise SystemExit("incomplete_windows_capture_was_not_rejected")
+expected_failure = sys.argv[4]
+if valid or stdout is not None or not isinstance(failure, str) or (expected_failure != "any" and failure != expected_failure):
+    raise SystemExit("incomplete_windows_capture_failure_unexpected_" + str(failure))
 print("incomplete Windows V2 capture rejected; failure=" + failure)
 '@
 	[System.IO.File]::WriteAllText($pythonScriptPath, $pythonCode, [System.Text.UTF8Encoding]::new($false))
-	& python.exe -B $pythonScriptPath (Join-Path $source 'validation') $manifestPath $Directory
+	& python.exe -B $pythonScriptPath (Join-Path $source 'validation') $manifestPath $Directory $ExpectedFailure
 	if ($LASTEXITCODE -ne 0) { throw 'offline_incomplete_windows_capture_accepted' }
+}
+
+function Assert-CompleteWindowsCaptureAdmitted([string]$Directory, [int]$CollectorExit = 0) {
+	$pythonScriptPath = Join-Path $testRoot 'check-complete-windows-capture.py'
+	$pythonCode = @'
+import hashlib, json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import benchmark_analysis
+directory = pathlib.Path(sys.argv[2])
+manifest_bytes = (directory / "manifest.json").read_bytes()
+manifest = json.loads(manifest_bytes)
+build = {"source_sha": manifest["source_sha"], "executable_sha256": manifest["executable_sha256"]}
+run = {"collector_exit_code": int(sys.argv[3]), "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+       "stdout_sha256": manifest["stdout_sha256"], "stderr_sha256": manifest["stderr_sha256"]}
+valid, process_exit, stdout, failure = benchmark_analysis._validate_windows_capture(manifest, directory, run, build)
+if not valid or stdout is None:
+    raise SystemExit("complete_windows_capture_not_admitted_" + str(failure))
+print("complete Windows V2 capture accepted; process_exit=%s stdout_bytes=%s" % (process_exit, len(stdout)))
+'@
+	[System.IO.File]::WriteAllText($pythonScriptPath, $pythonCode, [System.Text.UTF8Encoding]::new($false))
+	& python.exe -B $pythonScriptPath (Join-Path $source 'validation') $Directory $CollectorExit
+	if ($LASTEXITCODE -ne 0) { throw 'offline_complete_windows_capture_rejected' }
 }
 
 function New-V2Manifest([string]$SourceSHA, [string]$ExecutableHash, [string]$ProcessStatus = 'unknown',
@@ -194,7 +217,7 @@ function New-V2Manifest([string]$SourceSHA, [string]$ExecutableHash, [string]$Pr
 		stdout_bytes = 0; stderr_bytes = 0; sanitized_stderr_lines_omitted = 0
 		stdout_stream_complete = $false; stderr_stream_complete = $false; stdout_stream_bytes = 0; stderr_stream_bytes = 0
 		stdout_limit_exceeded = ($CollectionStatus -eq 'output_limit'); stderr_limit_exceeded = $false
-		output_limit_terminated = ($CollectionStatus -eq 'output_limit'); stdout_finalized = $false
+		output_limit_terminated = ($CollectionStatus -eq 'output_limit'); collector_lifecycle_failed = $false; stdout_finalized = $false
 		stderr_sanitized = $false; stderr_raw_removed = $false; stdout_sha256 = $null; stderr_sha256 = $null
 		finalization_stage = 'pending'
 	}
@@ -243,6 +266,7 @@ try {
 	$versionErrors = [System.IO.File]::ReadAllText((Join-Path $versionDirectory 'stderr.txt'))
 	if ($versionCode -ne 0 -or $versionManifest.process_status -ne 'completed' -or
 		$versionManifest.collection_status -ne 'complete' -or $versionManifest.process_exit_code -ne 0 -or
+		$versionManifest.collector_lifecycle_failed -ne $false -or
 		$versionManifest.evidence_version -ne 2 -or -not $versionManifest.stdout_stream_complete -or
 		-not $versionManifest.stderr_stream_complete -or -not $versionManifest.stdout_finalized -or
 		-not $versionManifest.stderr_sanitized -or -not $versionManifest.stderr_raw_removed -or
@@ -250,6 +274,15 @@ try {
 		$versionOutput -notmatch '^gh-reviewproof .+ \(development\)\r?\n$' -or $versionErrors -ne '') {
 		throw ('offline_version_capture_failed_' + $script:lastCollectorStage)
 	}
+	Assert-CompleteWindowsCaptureAdmitted $versionDirectory $versionCode
+	$historicalV2Directory = Join-Path $testRoot 'historical-v2-markerless-complete'
+	[void][System.IO.Directory]::CreateDirectory($historicalV2Directory)
+	$historicalManifest = Get-Content -LiteralPath (Join-Path $versionDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$historicalManifest.PSObject.Properties.Remove('collector_lifecycle_failed')
+	Write-TestManifest $historicalV2Directory $historicalManifest
+	[System.IO.File]::Copy((Join-Path $versionDirectory 'stdout.bin'), (Join-Path $historicalV2Directory 'stdout.bin'))
+	[System.IO.File]::Copy((Join-Path $versionDirectory 'stderr.txt'), (Join-Path $historicalV2Directory 'stderr.txt'))
+	Assert-CompleteWindowsCaptureAdmitted $historicalV2Directory $versionCode
 	if (-not [System.IO.File]::Exists((Join-Path $versionDirectory 'manifest.json.prev'))) { throw 'offline_atomic_manifest_backup_missing' }
 	$manifestText = Get-Content -LiteralPath (Join-Path $versionDirectory 'manifest.json') -Raw
 	if ($manifestText.Contains($source) -or $manifestText.Contains($script:binary)) { throw 'manifest_contains_local_path' }
@@ -344,6 +377,14 @@ func main() {
 		time.Sleep(8 * time.Second)
 		return
 	}
+	if mode == "recover-later" {
+		time.Sleep(4000 * time.Millisecond)
+		return
+	}
+	if mode == "hold-boundary" {
+		time.Sleep(400 * time.Millisecond)
+		return
+	}
 	if mode == "hang" {
 		fmt.Fprintln(os.Stdout, "synthetic timeout stdout")
 		fmt.Fprintln(os.Stderr, "inspection deadline exceeded")
@@ -364,10 +405,12 @@ func main() {
 		}
 		os.Exit(5)
 	}
-	if mode == "descendant-stdout" || mode == "descendant-stderr" {
-		child := exec.Command(os.Args[0], "hold")
+	if mode == "descendant-stdout" || mode == "descendant-stderr" || mode == "boundary-stdout" {
+		childMode := "hold"
+		if mode == "boundary-stdout" { childMode = "hold-boundary" }
+		child := exec.Command(os.Args[0], childMode)
 		child.Stdin = nil
-		if mode == "descendant-stdout" { child.Stdout = os.Stdout } else { child.Stdout = io.Discard }
+		if mode == "descendant-stdout" || mode == "boundary-stdout" { child.Stdout = os.Stdout } else { child.Stdout = io.Discard }
 		if mode == "descendant-stderr" { child.Stderr = os.Stderr } else { child.Stderr = io.Discard }
 		if err := child.Start(); err != nil { os.Exit(3) }
 		if pidFile := os.Getenv("C22P_F01_DESCENDANT_PID_FILE"); pidFile != "" {
@@ -400,7 +443,173 @@ func main() {
 	$processFailureStderr = [System.IO.File]::ReadAllText((Join-Path $processFailureDirectory 'stderr.txt'))
 	$processFailureStdout = [System.IO.File]::ReadAllText((Join-Path $processFailureDirectory 'stdout.bin'))
 	$syntheticHash = (Get-FileHash -LiteralPath $syntheticBinary -Algorithm SHA256).Hash.ToLowerInvariant()
-	if ($processFailureCode -ne 0 -or $processFailureManifest.process_status -ne 'completed' -or
+	Set-OfflineStage 'lifecycle_failure_v2_ingestion_rejection'
+	$lifecycleFailureDirectory = Join-Path $testRoot 'lifecycle-failure-v2-rejection'
+	[void][System.IO.Directory]::CreateDirectory($lifecycleFailureDirectory)
+	$lifecycleFailureManifest = New-V2Manifest $versionManifest.source_sha $syntheticHash 'completed' 'interrupted'
+	$lifecycleFailureManifest.collector_lifecycle_failed = $true
+	$lifecycleFailureNow = [DateTimeOffset]::UtcNow
+	$lifecycleFailureManifest.collection_started_at_utc = $lifecycleFailureNow.AddSeconds(-2).ToString('o')
+	$lifecycleFailureManifest.process_started_at_utc = $lifecycleFailureNow.AddSeconds(-1).ToString('o')
+	$lifecycleFailureManifest.process_completed_at_utc = $lifecycleFailureNow.ToString('o')
+	$lifecycleFailureManifest.process_exit_code = 0
+	$lifecycleFailureManifest.stdout_stream_complete = $true
+	$lifecycleFailureManifest.stderr_stream_complete = $true
+	$lifecycleFailureStdout = [System.Text.Encoding]::UTF8.GetBytes('synthetic stdout')
+	$lifecycleFailureStderr = "inspection canceled`ncredential-canary`n"
+	$lifecycleFailureManifest.stdout_stream_bytes = $lifecycleFailureStdout.Length
+	$lifecycleFailureManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($lifecycleFailureStderr)
+	[System.IO.File]::WriteAllBytes((Join-Path $lifecycleFailureDirectory 'stdout.partial'), $lifecycleFailureStdout)
+	[System.IO.File]::WriteAllText((Join-Path $lifecycleFailureDirectory 'stderr.raw.partial'), $lifecycleFailureStderr, [System.Text.UTF8Encoding]::new($false))
+	Write-TestManifest $lifecycleFailureDirectory $lifecycleFailureManifest
+	Assert-IncompleteWindowsCaptureRejected $lifecycleFailureDirectory 'collector_lifecycle_failed'
+	$lifecycleFailureManifest.collector_lifecycle_failed = 'true'
+	Write-TestManifest $lifecycleFailureDirectory $lifecycleFailureManifest
+	Assert-IncompleteWindowsCaptureRejected $lifecycleFailureDirectory 'manifest_type_invalid'
+	$lifecycleFailureManifest.collector_lifecycle_failed = $true
+	Write-TestManifest $lifecycleFailureDirectory $lifecycleFailureManifest
+	$lifecycleFailureRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lifecycleFailureDirectory -Recover
+	$lifecycleFailureRecovered = Get-Content -LiteralPath (Join-Path $lifecycleFailureDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	$lifecycleFailureStderrFinal = [System.IO.File]::ReadAllText((Join-Path $lifecycleFailureDirectory 'stderr.txt'))
+	if ($lifecycleFailureRecoveryCode -ne 1 -or $lifecycleFailureRecovered.collector_lifecycle_failed -ne $true -or
+		$lifecycleFailureRecovered.process_status -ne 'completed' -or $lifecycleFailureRecovered.process_exit_code -ne 0 -or
+		$lifecycleFailureRecovered.collection_status -ne 'interrupted' -or
+		$lifecycleFailureRecovered.stdout_stream_complete -ne $true -or $lifecycleFailureRecovered.stderr_stream_complete -ne $true -or
+		$lifecycleFailureRecovered.collection_completed_at_utc -ne $null -or
+		-not $lifecycleFailureRecovered.stdout_finalized -or -not $lifecycleFailureRecovered.stderr_raw_removed -or
+		$lifecycleFailureStderrFinal -ne "inspection canceled`n" -or $lifecycleFailureStderrFinal.Contains('credential-canary') -or
+		[System.IO.File]::Exists((Join-Path $lifecycleFailureDirectory 'stderr.raw.partial'))) {
+		throw 'offline_lifecycle_failure_promoted_during_recovery'
+	}
+	Assert-IncompleteWindowsCaptureRejected $lifecycleFailureDirectory 'collector_lifecycle_failed'
+	$lifecycleFailureRepeatedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lifecycleFailureDirectory -Recover
+	$lifecycleFailureRepeated = Get-Content -LiteralPath (Join-Path $lifecycleFailureDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($lifecycleFailureRepeatedCode -ne 1 -or $lifecycleFailureRepeated.collector_lifecycle_failed -ne $true -or
+		$lifecycleFailureRepeated.process_status -ne 'completed' -or $lifecycleFailureRepeated.process_exit_code -ne 0 -or
+		$lifecycleFailureRepeated.collection_status -ne 'interrupted' -or
+		$lifecycleFailureRepeated.collection_completed_at_utc -ne $null) {
+		throw 'offline_repeated_lifecycle_failure_recovery_promoted_capture'
+	}
+	Assert-IncompleteWindowsCaptureRejected $lifecycleFailureDirectory 'collector_lifecycle_failed'
+
+	Set-OfflineStage 'drain_deadline_failure_after_complete_streams'
+	$drainFailureDirectory = Join-Path $testRoot 'drain-deadline-complete-streams'
+	[void][System.IO.Directory]::CreateDirectory($drainFailureDirectory)
+	$drainFailureNow = [DateTimeOffset]::UtcNow
+	$drainFailureManifest = New-V2Manifest $versionManifest.source_sha $syntheticHash 'completed' 'interrupted'
+	$drainFailureManifest.collector_lifecycle_failed = $true
+	$drainFailureManifest.collection_started_at_utc = $drainFailureNow.AddSeconds(-2).ToString('o')
+	$drainFailureManifest.process_started_at_utc = $drainFailureNow.AddSeconds(-1).ToString('o')
+	$drainFailureManifest.process_completed_at_utc = $drainFailureNow.ToString('o')
+	$drainFailureManifest.process_exit_code = 0
+	$drainFailureManifest.stdout_stream_complete = $true
+	$drainFailureManifest.stderr_stream_complete = $true
+	$drainFailureFinalStdout = [System.Text.Encoding]::UTF8.GetBytes('drain boundary stdout')
+	$drainFailureFinalStderr = "inspection canceled`n"
+	[System.IO.File]::WriteAllBytes((Join-Path $drainFailureDirectory 'stdout.bin'), $drainFailureFinalStdout)
+	[System.IO.File]::WriteAllText((Join-Path $drainFailureDirectory 'stderr.txt'), $drainFailureFinalStderr, [System.Text.UTF8Encoding]::new($false))
+	$drainFailureManifest.stdout_stream_bytes = $drainFailureFinalStdout.Length
+	$drainFailureManifest.stderr_stream_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($drainFailureFinalStderr)
+	$drainFailureManifest.stdout_bytes = $drainFailureFinalStdout.Length
+	$drainFailureManifest.stderr_bytes = ([System.Text.UTF8Encoding]::new($false)).GetByteCount($drainFailureFinalStderr)
+	$drainFailureManifest.stdout_sha256 = (Get-FileHash -LiteralPath (Join-Path $drainFailureDirectory 'stdout.bin') -Algorithm SHA256).Hash.ToLowerInvariant()
+	$drainFailureManifest.stderr_sha256 = (Get-FileHash -LiteralPath (Join-Path $drainFailureDirectory 'stderr.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
+	$drainFailureManifest.stdout_finalized = $true
+	$drainFailureManifest.stderr_sanitized = $true
+	$drainFailureManifest.stderr_raw_removed = $true
+	$drainFailureManifest.finalization_stage = 'stderr_raw_removed'
+	Write-TestManifest $drainFailureDirectory $drainFailureManifest
+	Assert-IncompleteWindowsCaptureRejected $drainFailureDirectory 'collector_lifecycle_failed'
+	$drainFailureRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $drainFailureDirectory -Recover
+	$drainFailureRecovered = Get-Content -LiteralPath (Join-Path $drainFailureDirectory 'manifest.json') -Raw | ConvertFrom-Json
+	if ($drainFailureRecoveryCode -ne 1 -or $drainFailureRecovered.collector_lifecycle_failed -ne $true -or
+		$drainFailureRecovered.collection_status -ne 'interrupted' -or $drainFailureRecovered.process_status -ne 'completed' -or
+		$drainFailureRecovered.process_exit_code -ne 0 -or $drainFailureRecovered.stdout_stream_complete -ne $true -or
+		$drainFailureRecovered.stderr_stream_complete -ne $true -or $drainFailureRecovered.collection_completed_at_utc -ne $null) {
+		throw 'offline_drain_deadline_failure_promoted_after_finalization'
+	}
+	Assert-IncompleteWindowsCaptureRejected $drainFailureDirectory 'collector_lifecycle_failed'
+
+	Set-OfflineStage 'stream_completion_after_drain_deadline'
+	$boundaryDirectory = Join-Path $testRoot 'stream-completes-after-drain-deadline'
+	$boundaryPidFile = Join-Path $testRoot 'stream-completes-after-drain-deadline.pid'
+	$previousBoundaryPidFile = $env:C22P_F01_DESCENDANT_PID_FILE
+	$boundaryPid = 0
+	try {
+		$env:C22P_F01_DESCENDANT_PID_FILE = $boundaryPidFile
+		$boundaryCode = Invoke-Collector -Arguments ([string[]]@('boundary-stdout')) -Directory $boundaryDirectory `
+			-Executable $lifecycleBinary -CaptureTimeout 5000 -TerminationGrace 500 -PostExitDrain 300
+		$boundaryManifest = Get-Content -LiteralPath (Join-Path $boundaryDirectory 'manifest.json') -Raw | ConvertFrom-Json
+		if (-not [System.IO.File]::Exists($boundaryPidFile)) { throw 'offline_drain_boundary_descendant_pid_missing' }
+		$boundaryPid = [int]([System.IO.File]::ReadAllText($boundaryPidFile))
+		if ($boundaryCode -ne 1 -or $boundaryManifest.collector_lifecycle_failed -ne $true -or
+			$boundaryManifest.process_status -ne 'completed' -or $boundaryManifest.process_exit_code -ne 0 -or
+			$boundaryManifest.collection_status -ne 'interrupted' -or $null -ne $boundaryManifest.collection_completed_at_utc -or
+			$boundaryManifest.stdout_stream_complete -ne $false -or $boundaryManifest.stderr_stream_complete -ne $true -or
+			-not $boundaryManifest.stdout_finalized -or -not $boundaryManifest.stderr_sanitized -or
+			-not $boundaryManifest.stderr_raw_removed -or -not (Test-EvidenceLockAvailable $boundaryDirectory)) {
+			throw 'offline_stream_completion_after_drain_deadline_promoted'
+		}
+		Assert-IncompleteWindowsCaptureRejected $boundaryDirectory 'collector_lifecycle_failed'
+	} finally {
+		if ($boundaryPid -gt 0) { [void](Stop-SyntheticProcess $boundaryPid $lifecycleBinary) }
+		if ($null -eq $previousBoundaryPidFile) { Remove-Item Env:C22P_F01_DESCENDANT_PID_FILE -ErrorAction SilentlyContinue }
+		else { $env:C22P_F01_DESCENDANT_PID_FILE = $previousBoundaryPidFile }
+	}
+
+	Set-OfflineStage 'lifecycle_failure_process_exits_after_recovery_wait'
+	$lateProcessDirectory = Join-Path $testRoot 'lifecycle-failure-late-process-exit'
+	[void][System.IO.Directory]::CreateDirectory($lateProcessDirectory)
+	$lateProcessStartInfo = [System.Diagnostics.ProcessStartInfo]::new($lifecycleBinary)
+	$lateProcessStartInfo.Arguments = 'recover-later'
+	$lateProcessStartInfo.UseShellExecute = $false
+	$lateProcessStartInfo.CreateNoWindow = $true
+	$lateProcess = [System.Diagnostics.Process]::new()
+	$lateProcess.StartInfo = $lateProcessStartInfo
+	$lateProcessId = 0
+	try {
+		$lateCollectionStart = [DateTimeOffset]::UtcNow
+		if (-not $lateProcess.Start()) { throw 'offline_lifecycle_late_process_start_failed' }
+		$lateProcessId = $lateProcess.Id
+		$lateProcessStarted = [DateTimeOffset]::new($lateProcess.StartTime.ToUniversalTime())
+		$lateProcessManifest = New-V2Manifest $versionManifest.source_sha $syntheticHash 'running' 'interrupted'
+		$lateProcessManifest.collector_lifecycle_failed = $true
+		$lateProcessManifest.process_id = $lateProcessId
+		$lateProcessManifest.process_started_at_utc = $lateProcessStarted.ToString('o')
+		$lateProcessManifest.collection_started_at_utc = $lateCollectionStart.ToString('o')
+		Write-TestManifest $lateProcessDirectory $lateProcessManifest
+		$lateStillRunningCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lateProcessDirectory -Recover -RecoveryWait 100
+		$lateStillRunningManifest = Get-Content -LiteralPath (Join-Path $lateProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
+		if ($lateStillRunningCode -ne 1 -or $lateStillRunningManifest.collector_lifecycle_failed -ne $true -or
+			$lateStillRunningManifest.process_status -ne 'running' -or $null -ne $lateStillRunningManifest.process_exit_code) {
+			throw ('offline_lifecycle_failure_not_preserved_while_process_running_code_' + $lateStillRunningCode +
+				'_marker_' + $lateStillRunningManifest.collector_lifecycle_failed +
+				'_process_' + $lateStillRunningManifest.process_status +
+				'_exit_' + $lateStillRunningManifest.process_exit_code)
+		}
+		$lateProcessCompletedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lateProcessDirectory -Recover -RecoveryWait 6000
+		if (-not $lateProcess.WaitForExit(1000)) { throw 'offline_lifecycle_late_process_did_not_exit_during_recovery' }
+		$lateProcess.Refresh()
+		$lateProcessExitCode = [int]$lateProcess.ExitCode
+		$lateProcessCompletedManifest = Get-Content -LiteralPath (Join-Path $lateProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
+		if ($lateProcessCompletedCode -ne 1 -or $lateProcessCompletedManifest.collector_lifecycle_failed -ne $true -or
+			$lateProcessCompletedManifest.process_status -ne 'completed' -or
+			$lateProcessCompletedManifest.process_exit_code -ne $lateProcessExitCode -or
+			$lateProcessCompletedManifest.collection_status -ne 'interrupted' -or
+			$lateProcessCompletedManifest.collection_completed_at_utc -ne $null) {
+			throw ('offline_lifecycle_failure_promoted_after_late_process_exit_code_' + $lateProcessCompletedCode +
+				'_marker_' + $lateProcessCompletedManifest.collector_lifecycle_failed +
+				'_process_' + $lateProcessCompletedManifest.process_status +
+				'_exit_' + $lateProcessCompletedManifest.process_exit_code +
+				'_collection_' + $lateProcessCompletedManifest.collection_status)
+		}
+		Assert-IncompleteWindowsCaptureRejected $lateProcessDirectory 'collector_lifecycle_failed'
+	} finally {
+		if ($lateProcessId -gt 0) { [void](Stop-SyntheticProcess $lateProcessId $lifecycleBinary) }
+		$lateProcess.Dispose()
+	}
+	if ($processFailureCode -ne 0 -or $processFailureManifest.collector_lifecycle_failed -ne $false -or
+		$processFailureManifest.process_status -ne 'completed' -or
 		$processFailureManifest.process_exit_code -ne 7 -or $processFailureManifest.collection_status -ne 'complete' -or
 		$processFailureManifest.sanitized_stderr_lines_omitted -ne 6 -or
 		$processFailureStderr -notmatch 'GitHub authentication is unavailable during repository lookup \(HTTP 401, 0 retries\)' -or
@@ -429,7 +638,8 @@ func main() {
 		-CaptureTimeout 5000 -TerminationGrace 1000 -PostExitDrain 500
 	$boundedManifest = Get-Content -LiteralPath (Join-Path $boundedDirectory 'manifest.json') -Raw | ConvertFrom-Json
 	$boundedOutput = [System.IO.FileInfo]::new((Join-Path $boundedDirectory 'stdout.bin'))
-	if ($boundedManifest.collection_status -ne 'output_limit' -or $boundedOutput.Length -ne 1 -or $boundedCode -ne 2 -or
+	if ($boundedManifest.collection_status -ne 'output_limit' -or $boundedManifest.collector_lifecycle_failed -ne $false -or
+		$boundedOutput.Length -ne 1 -or $boundedCode -ne 2 -or
 		$script:lastCollectorElapsedMilliseconds -gt 7500) {
 		throw 'offline_output_bound_failed'
 	}
@@ -455,6 +665,7 @@ func main() {
 		$timeoutExitCodes.Add([int]$timeoutManifest.process_exit_code)
 		if ($timeoutCode -ne 1 -or $timeoutManifest.process_status -ne 'terminated_by_collector_failure' -or
 			$null -eq $timeoutManifest.process_exit_code -or $null -eq $timeoutManifest.process_completed_at_utc -or
+			$timeoutManifest.collector_lifecycle_failed -ne $true -or
 			$timeoutManifest.collection_status -ne 'interrupted' -or $null -ne $timeoutManifest.collection_completed_at_utc -or
 			-not $timeoutManifest.stdout_stream_complete -or -not $timeoutManifest.stderr_stream_complete -or
 			-not $timeoutManifest.stdout_finalized -or -not $timeoutManifest.stderr_sanitized -or
@@ -463,10 +674,12 @@ func main() {
 			-not (Test-EvidenceLockAvailable $timeoutDirectory)) {
 			throw ('offline_capture_deadline_state_invalid_repeat_' + $repeat)
 		}
+		Assert-IncompleteWindowsCaptureRejected $timeoutDirectory 'collector_lifecycle_failed'
 		$timeoutRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $timeoutDirectory -Recover
 		$timeoutRecovered = Get-Content -LiteralPath $timeoutManifestPath -Raw | ConvertFrom-Json
 		if ($timeoutRecoveryCode -ne 1 -or $timeoutRecovered.collection_status -ne 'interrupted' -or
 			$timeoutRecovered.process_status -ne 'terminated_by_collector_failure' -or
+			$timeoutRecovered.collector_lifecycle_failed -ne $true -or
 			$null -eq $timeoutRecovered.process_exit_code -or $null -ne $timeoutRecovered.collection_completed_at_utc) {
 			throw ('offline_capture_deadline_recovery_completed_incomplete_repeat_' + $repeat)
 		}
@@ -501,7 +714,8 @@ func main() {
 				$stdoutExpectedComplete = $streamMode -ne 'descendant-stdout'
 				$stderrExpectedComplete = $streamMode -ne 'descendant-stderr'
 				$inheritedStderr = [System.IO.File]::ReadAllText((Join-Path $inheritedDirectory 'stderr.txt'))
-				if ($inheritedCode -ne 1 -or $inheritedManifest.process_status -ne 'completed' -or
+				if ($inheritedCode -ne 1 -or $inheritedManifest.collector_lifecycle_failed -ne $true -or
+					$inheritedManifest.process_status -ne 'completed' -or
 					$inheritedManifest.process_exit_code -ne 0 -or $inheritedManifest.collection_status -ne 'interrupted' -or
 					$null -ne $inheritedManifest.collection_completed_at_utc -or
 					$inheritedManifest.stdout_stream_complete -ne $stdoutExpectedComplete -or
@@ -513,16 +727,17 @@ func main() {
 					$inheritedElapsedMilliseconds -gt 5000 -or -not (Test-EvidenceLockAvailable $inheritedDirectory)) {
 					throw ('offline_inherited_' + $streamName + '_drain_state_invalid')
 				}
-			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory
+			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory 'collector_lifecycle_failed'
 			$recoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $inheritedDirectory -Recover
 			$recoveredManifest = Get-Content -LiteralPath $inheritedManifestPath -Raw | ConvertFrom-Json
-			if ($recoveryCode -ne 1 -or $recoveredManifest.collection_status -ne 'interrupted' -or
+			if ($recoveryCode -ne 1 -or $recoveredManifest.collector_lifecycle_failed -ne $true -or
+				$recoveredManifest.collection_status -ne 'interrupted' -or
 				$recoveredManifest.stdout_stream_complete -ne $stdoutExpectedComplete -or
 				$recoveredManifest.stderr_stream_complete -ne $stderrExpectedComplete -or
 				$recoveredManifest.process_exit_code -ne 0) {
 				throw ('offline_inherited_' + $streamName + '_recovery_marked_complete')
 			}
-			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory
+			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory 'collector_lifecycle_failed'
 		} finally {
 			if ($descendantPid -gt 0) { $descendantCleanupObserved = Stop-SyntheticProcess $descendantPid $lifecycleBinary }
 		}
@@ -551,7 +766,12 @@ func main() {
 		-not [System.IO.File]::Exists((Join-Path $exceptionDirectory 'stderr.raw.partial'))) {
 		throw 'offline_exception_cleanup_did_not_preserve_untrusted_recovery_state'
 	}
-	[System.IO.File]::SetAttributes($exceptionManifestPath, [System.IO.FileAttributes]::Normal)
+	foreach ($manifestCandidate in @($exceptionManifestPath, (Join-Path $exceptionDirectory 'manifest.json.prev'),
+		(Join-Path $exceptionDirectory 'manifest.json.tmp'))) {
+		if ([System.IO.File]::Exists($manifestCandidate)) {
+			[System.IO.File]::SetAttributes($manifestCandidate, [System.IO.FileAttributes]::Normal)
+		}
+	}
 	$exceptionRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $exceptionDirectory -Recover
 	$exceptionRecovered = Get-Content -LiteralPath $exceptionManifestPath -Raw | ConvertFrom-Json
 	if ($exceptionRecoveryCode -ne 1 -or $exceptionRecovered.process_status -ne 'unknown' -or
@@ -559,7 +779,12 @@ func main() {
 		-not $exceptionRecovered.stderr_raw_removed -or
 		[System.IO.File]::Exists((Join-Path $exceptionDirectory 'stderr.raw.partial')) -or
 		-not (Test-EvidenceLockAvailable $exceptionDirectory)) {
-		throw 'offline_exception_cleanup_recovery_failed_closed'
+		throw ('offline_exception_cleanup_recovery_failed_closed_code_' + $exceptionRecoveryCode +
+			'_process_' + $exceptionRecovered.process_status +
+			'_exit_' + $exceptionRecovered.process_exit_code +
+			'_collection_' + $exceptionRecovered.collection_status +
+			'_lifecycle_' + $exceptionRecovered.collector_lifecycle_failed +
+			'_raw_removed_' + $exceptionRecovered.stderr_raw_removed)
 	}
 
 	$recoveryDirectory = Join-Path $testRoot 'interrupted-capture'
@@ -664,6 +889,7 @@ func main() {
 	$stdoutFinalizedDirectory = Join-Path $testRoot 'stdout-finalized-recovery'
 	[void][System.IO.Directory]::CreateDirectory($stdoutFinalizedDirectory)
 	$stdoutFinalizedManifest = New-V2Manifest $versionManifest.source_sha $versionManifest.executable_sha256 'completed' 'interrupted'
+	$stdoutFinalizedManifest.Remove('collector_lifecycle_failed')
 	$stdoutFinalizedManifest.process_exit_code = 7
 	$stdoutFinalizedManifest.process_completed_at_utc = [DateTimeOffset]::UtcNow.ToString('o')
 	$stdoutFinalizedBytes = [System.Text.Encoding]::UTF8.GetBytes('committed stdout')
