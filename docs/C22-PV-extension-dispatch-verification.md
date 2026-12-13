@@ -95,14 +95,14 @@ It exited 0; all six cases passed: help, version, missing command, unknown comma
 
 ## GitHub CLI dispatch (retained Windows attempts)
 
-The original two Windows dispatch attempts are retained and were not rerun. The sanitized execution record stores a signed process exit code and a separate stderr summary; it does not preserve the raw stderr bytes.
+The original two Windows dispatch attempts are retained and were not rerun. The sanitized execution JSON stores the process exit and stderr summary in separate fields; the earlier evidence note also records the stderr prefix. Full raw stderr bytes are not retained in the JSON record.
 
 | Attempt | Command | Signed process exit | Unsigned 32-bit hex | Elapsed | Stdout | Retained stderr summary |
 | --- | --- | ---: | --- | ---: | --- | --- |
-| Initial restricted environment | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 512 ms | Empty | `Git Bash NtCreateDirectoryObject access denied` |
-| Corrected `PATHEXT=.EXE` | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 461 ms | Empty | `Git Bash NtCreateDirectoryObject access denied` |
+| Initial restricted environment | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 512 ms | Empty | `NtCreateDirectoryObject(...): 0xC0000022` (access denied) |
+| Corrected `PATHEXT=.EXE` | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 461 ms | Empty | `NtCreateDirectoryObject(...): 0xC0000022` (access denied) |
 
-The earlier note incorrectly mapped the signed process exit `-1073741502` to `0xC0000022`. Its exact unsigned 32-bit representation is `0xC0000142`. The retained JSON also has a `status` field of `0xC0000022`, which conflicts with the process exit; `0xC0000022` would be signed `-1073741790`. Because raw stderr was not retained, that `status` field cannot be confirmed as a stderr diagnostic or as the underlying API status. The independently retained stderr summary reports an `NtCreateDirectoryObject` access-denied diagnostic, but the exact text/value and its causal relationship to the process exit are not established.
+The earlier note incorrectly mapped the signed process exit `-1073741502` to `0xC0000022`. Its exact unsigned 32-bit representation is `0xC0000142`. The retained JSON `status` field and the earlier stderr note record `0xC0000022` separately from the signed process exit; `0xC0000022` would be signed `-1073741790`, so it is not the process exit. The stderr prefix `NtCreateDirectoryObject(...): 0xC0000022` is the separately observed Git Bash access-denied diagnostic (the JSON summarizes it as `Git Bash NtCreateDirectoryObject access denied`). That diagnostic is confirmed, but the full stderr is not in the sanitized JSON, and the observations do not establish why access was denied or the causal root of the process termination.
 
 No ReviewProof stdout was observed, so installed-executable dispatch identity and output equivalence remain unverified. The required `gh reviewproof --version` dispatch was not attempted after the original stop condition. These observations do not establish a ReviewProof production-code defect or a confirmed root cause. No further attempt was made in the blocked Windows environment.
 
