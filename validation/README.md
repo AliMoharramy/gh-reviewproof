@@ -15,7 +15,27 @@ The runner preserves the Windows collector's key evidence guarantees:
 - The manifest is written atomically. Evidence directories are created exclusively, outside the source checkout, with mode `0700`; evidence files use mode `0600`.
 - An output limit, timeout, signal, unknown process exit, failed stream, or integrity check cannot produce `collection_status: complete`.
 
-The manifest format is `reviewproof-linux-evidence-1` and sets `v2_compatible` to `false`. Its field semantics follow the Windows V2 collector, with Linux-specific additions for exact arguments, collector status, termination reason, timeout, and POSIX process results. The Windows reader rejects additional manifest properties, and Linux process-group cleanup differs from Windows job-object behavior. Treat this as equivalent bounded evidence capture for review, not as a V2-compatible manifest or an interrupted-process recovery implementation.
+The manifest format is `reviewproof-linux-evidence-1` and sets `v2_compatible` to `false`. Its field semantics follow the Windows V2 collector, with Linux-specific additions for exact arguments, collector status, termination reason, timeout, and POSIX process results. The Windows reader rejects additional manifest properties. Linux process-group cleanup differs from the Windows collector's direct-child termination. Treat this as equivalent bounded evidence capture for review, not as a V2-compatible manifest or an interrupted-process recovery implementation.
+
+## Windows collector lifecycle
+
+The Windows V2 collector in `../internal/cli/collect-inspection-evidence.ps1` uses a collector-owned 90-second capture deadline, a 5-second direct-child termination grace, and a 5-second post-exit stream-drain budget by default. It measures those budgets with `Stopwatch` elapsed time and carries each stage's remaining time forward. Validated parameters can shorten the budgets for offline regressions; their maximums remain 90, 5, and 5 seconds respectively.
+
+On a capture deadline, output limit, or pump failure, the collector attempts to terminate the direct child and waits only through the termination grace. It records an observed operating-system exit code when the direct child exits. If it is still running after the grace, the manifest retains `process_status: running` with no exit code; if process state cannot be read, it records `unknown`. A natural direct-child exit keeps its actual exit code even if a pipe cannot be drained before the post-exit budget expires.
+
+Each pump serializes writes against abandonment. On an incomplete drain, the collector marks the pumps abandoned, closes their evidence-file writers and owned pipe readers, then snapshots the byte counts. An abandoned pump cannot write after finalization starts. Stream-complete flags are set only after EOF and a successful flush. Incomplete evidence returns nonzero and remains `collection_status: interrupted` or `output_limit`; it cannot become complete solely because a direct-child exit code or output file exists.
+
+An incomplete attempt may retain a stable `stdout.bin` artifact to preserve existing recovery behavior. That file is untrusted capture material, not a verified report. Windows V2 benchmark ingestion requires a complete collection, a completed process, both complete streams, and successful finalization; it rejects incomplete manifests before reading stdout as a product report. Raw stderr is sanitized and removed only after the pump writer has stopped. If sanitization cannot be completed, preserve the raw file as restricted, untrusted recovery material and do not share the evidence directory.
+
+Recovery still uses the recorded process ID and start time to avoid treating a reused PID as the captured process, and its wait is bounded. It cannot resume stream pumps from an interrupted collector. The Windows implementation terminates only the direct child; descendants may continue independently. A descendant can keep an inherited pipe open, which results in bounded drain, incomplete flags, and an interrupted capture. Windows process scheduling, termination, and filesystem operations can exceed the requested interval when the operating system or storage stack is unresponsive. These are operational bounds, not hard real-time guarantees or universal descendant containment.
+
+Run the native Windows collector regression suite from PowerShell with:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File internal/cli/test-evidence-collection-offline.ps1 -SourceRoot (Get-Location).Path
+```
+
+The suite launches itself under an independent 10-minute watchdog. Its synthetic descendants have an 8-second self-termination limit and the tests verify explicit PID-checked cleanup.
 
 Files in a completed evidence directory:
 

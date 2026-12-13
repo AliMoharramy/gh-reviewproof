@@ -1,13 +1,82 @@
 [CmdletBinding()]
-param([string]$SourceRoot)
+param([string]$SourceRoot, [switch]$WatchdogChild)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Utility
 
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) { $SourceRoot = Join-Path $PSScriptRoot '..\..' }
 $source = (Resolve-Path -LiteralPath $SourceRoot).Path
-$collector = Join-Path $PSScriptRoot 'collect-inspection-evidence.ps1'
 $tempRoot = [System.IO.Path]::GetFullPath($env:TEMP)
+
+function ConvertTo-WindowsProcessArgument([string]$Argument) {
+	if ($Argument.Length -gt 0 -and $Argument -notmatch '[\s"]') { return $Argument }
+	$builder = [System.Text.StringBuilder]::new()
+	[void]$builder.Append([char]34)
+	$backslashes = 0
+	foreach ($character in $Argument.ToCharArray()) {
+		if ($character -eq [char]92) { $backslashes++; continue }
+		if ($character -eq [char]34) {
+			[void]$builder.Append([char]92, (2 * $backslashes + 1))
+			[void]$builder.Append([char]34)
+			$backslashes = 0
+			continue
+		}
+		if ($backslashes -gt 0) { [void]$builder.Append([char]92, $backslashes) }
+		[void]$builder.Append($character)
+		$backslashes = 0
+	}
+	if ($backslashes -gt 0) { [void]$builder.Append([char]92, (2 * $backslashes)) }
+	[void]$builder.Append([char]34)
+	return $builder.ToString()
+}
+
+if (-not $WatchdogChild) {
+	$watchdogTimeoutMilliseconds = 600000
+	$watchdogRoot = Join-Path $tempRoot ('reviewproof-evidence-watchdog-' + [Guid]::NewGuid().ToString('N'))
+	[void][System.IO.Directory]::CreateDirectory($watchdogRoot)
+	$watchdogOutput = $null
+	$watchdogError = $null
+	$watchdogRunner = $null
+	try {
+		$shellName = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+		$shellPath = Join-Path $PSHOME $shellName
+		$start = [System.Diagnostics.ProcessStartInfo]::new($shellPath)
+		$start.Arguments = (@('-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,'-WatchdogChild','-SourceRoot',$source) |
+			ForEach-Object { ConvertTo-WindowsProcessArgument ([string]$_) }) -join ' '
+		$start.WorkingDirectory = $source
+		$start.UseShellExecute = $false
+		$start.CreateNoWindow = $true
+		$start.RedirectStandardOutput = $true
+		$start.RedirectStandardError = $true
+		$watchdogRunner = [System.Diagnostics.Process]::Start($start)
+		$watchdogOutput = $watchdogRunner.StandardOutput.ReadToEndAsync()
+		$watchdogError = $watchdogRunner.StandardError.ReadToEndAsync()
+		if (-not $watchdogRunner.WaitForExit($watchdogTimeoutMilliseconds)) {
+			$killTree = [System.Diagnostics.Process].GetMethod('Kill', [type[]]@([bool]))
+			if ($null -ne $killTree) { [void]$killTree.Invoke($watchdogRunner, [object[]]@($true)) }
+			else { $watchdogRunner.Kill() }
+			[void]$watchdogRunner.WaitForExit(5000)
+			[Console]::Error.WriteLine('offline evidence test outer watchdog expired after 600000 ms')
+			exit 1
+		}
+		[void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($watchdogOutput,$watchdogError), 5000)
+		if ($watchdogOutput.IsCompleted) { [Console]::Out.Write($watchdogOutput.GetAwaiter().GetResult()) }
+		if ($watchdogError.IsCompleted) { [Console]::Error.Write($watchdogError.GetAwaiter().GetResult()) }
+		exit $watchdogRunner.ExitCode
+	} finally {
+		if ($null -ne $watchdogRunner) { $watchdogRunner.Dispose() }
+		$resolvedWatchdogRoot = [System.IO.Path]::GetFullPath($watchdogRoot)
+		$tempPrefix = [System.IO.Path]::GetFullPath($tempRoot).TrimEnd('\') + '\'
+		if (-not $resolvedWatchdogRoot.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+			[Console]::Error.WriteLine('offline test watchdog cleanup was skipped outside the temporary root')
+			exit 1
+		}
+		if ([System.IO.Directory]::Exists($resolvedWatchdogRoot)) { Remove-Item -LiteralPath $resolvedWatchdogRoot -Recurse -Force }
+	}
+}
+
+$collector = Join-Path $PSScriptRoot 'collect-inspection-evidence.ps1'
 $testRoot = Join-Path $tempRoot ('reviewproof-evidence-offline-' + [Guid]::NewGuid().ToString('N'))
 $testGoCache = Join-Path $source '.tmp-go-build-r3'
 $testGoPath = Join-Path $source ('.tmp-go-path-r3-' + [Guid]::NewGuid().ToString('N'))
@@ -17,15 +86,19 @@ $previousGoProxy = $env:GOPROXY
 [string]$stage = 'setup'
 $script:lastCollectorStage = 'none'
 $script:lastCollectorExit = -1
+$script:lastCollectorElapsedMilliseconds = 0
 [void][System.IO.Directory]::CreateDirectory($testRoot)
 
 function Invoke-Collector([string[]]$Arguments, [string]$Directory, [long]$MaximumStdout = 8388608,
-	[switch]$Recover, [string]$Executable = $script:binary, [long]$MaximumStderr = 32768, [int]$RecoveryWait = 5000) {
+	[switch]$Recover, [string]$Executable = $script:binary, [long]$MaximumStderr = 32768, [int]$RecoveryWait = 5000,
+	[int]$CaptureTimeout = 90000, [int]$TerminationGrace = 5000, [int]$PostExitDrain = 5000) {
 	$runnerStdout = Join-Path $testRoot ([Guid]::NewGuid().ToString('N') + '.runner-out')
 	$runnerStderr = Join-Path $testRoot ([Guid]::NewGuid().ToString('N') + '.runner-err')
 	$childArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $collector,
 		'-ExecutablePath', $Executable, '-SourceRoot', $source, '-MaximumStdoutBytes', [string]$MaximumStdout,
-		'-MaximumStderrBytes', [string]$MaximumStderr, '-RecoveryWaitMilliseconds', [string]$RecoveryWait)
+		'-MaximumStderrBytes', [string]$MaximumStderr, '-RecoveryWaitMilliseconds', [string]$RecoveryWait,
+		'-CaptureTimeoutMilliseconds', [string]$CaptureTimeout, '-TerminationGraceMilliseconds', [string]$TerminationGrace,
+		'-PostExitDrainMilliseconds', [string]$PostExitDrain)
 	if ($Recover) {
 		$childArguments += @('-RecoverEvidenceDirectory', $Directory)
 	} else {
@@ -36,8 +109,11 @@ function Invoke-Collector([string[]]$Arguments, [string]$Directory, [long]$Maxim
 	}
 	$previousErrorPreference = $ErrorActionPreference
 	$ErrorActionPreference = 'Continue'
+	$timer = [System.Diagnostics.Stopwatch]::StartNew()
 	& powershell.exe @childArguments 1> $runnerStdout 2> $runnerStderr
 	$code = [int]$LASTEXITCODE
+	$timer.Stop()
+	$script:lastCollectorElapsedMilliseconds = $timer.ElapsedMilliseconds
 	$ErrorActionPreference = $previousErrorPreference
 	$script:lastCollectorExit = $code
 	$script:lastCollectorStage = 'none'
@@ -54,6 +130,55 @@ function Set-OfflineStage([string]$Name) {
 	$script:stage = $Name
 	[Console]::Out.WriteLine('offline evidence check: ' + $Name)
 	[Console]::Out.Flush()
+}
+
+function Test-EvidenceLockAvailable([string]$Directory) {
+	$lockPath = Join-Path $Directory '.evidence.lock'
+	try {
+		$lock = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+		$lock.Dispose()
+		return $true
+	} catch { return $false }
+}
+
+function Stop-SyntheticProcess([int]$ProcessId, [string]$ExpectedExecutable) {
+	if ($ProcessId -le 0) { return $true }
+	$process = $null
+	try { $process = [System.Diagnostics.Process]::GetProcessById($ProcessId) }
+	catch [System.ArgumentException] { return $true }
+	try {
+		try { $actualExecutable = [System.IO.Path]::GetFullPath($process.MainModule.FileName) }
+		catch { throw 'offline_synthetic_process_identity_unavailable' }
+		if (-not [string]::Equals($actualExecutable, [System.IO.Path]::GetFullPath($ExpectedExecutable), [StringComparison]::OrdinalIgnoreCase)) {
+			throw 'offline_synthetic_process_identity_mismatch'
+		}
+		if (-not $process.HasExited) {
+			$process.Kill()
+			if (-not $process.WaitForExit(3000)) { throw 'offline_synthetic_process_cleanup_timeout' }
+		}
+		return $true
+	} finally { $process.Dispose() }
+}
+
+function Assert-IncompleteWindowsCaptureRejected([string]$Directory) {
+	$manifestPath = Join-Path $Directory 'manifest.json'
+	$pythonScriptPath = Join-Path $testRoot 'check-incomplete-windows-capture.py'
+	$pythonCode = @'
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import benchmark_analysis
+manifest_path = pathlib.Path(sys.argv[2])
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+build = {"source_sha": manifest["source_sha"], "executable_sha256": manifest["executable_sha256"]}
+run = {"collector_exit_code": 1, "manifest_sha256": None, "stdout_sha256": None, "stderr_sha256": None}
+valid, process_exit, stdout, failure = benchmark_analysis._validate_windows_capture(manifest, pathlib.Path(sys.argv[3]), run, build)
+if valid or stdout is not None or not isinstance(failure, str):
+    raise SystemExit("incomplete_windows_capture_was_not_rejected")
+print("incomplete Windows V2 capture rejected; failure=" + failure)
+'@
+	[System.IO.File]::WriteAllText($pythonScriptPath, $pythonCode, [System.Text.UTF8Encoding]::new($false))
+	& python.exe -B $pythonScriptPath (Join-Path $source 'validation') $manifestPath $Directory
+	if ($LASTEXITCODE -ne 0) { throw 'offline_incomplete_windows_capture_accepted' }
 }
 
 function New-V2Manifest([string]$SourceSHA, [string]$ExecutableHash, [string]$ProcessStatus = 'unknown',
@@ -197,6 +322,72 @@ func main() {
 	} finally {
 		Pop-Location
 	}
+	$lifecycleSource = Join-Path $testRoot 'synthetic-lifecycle.go'
+	$lifecycleBinary = Join-Path $testRoot 'synthetic-lifecycle.exe'
+	$lifecycleProgram = @'
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"time"
+)
+
+func main() {
+	mode := ""
+	if len(os.Args) > 1 { mode = os.Args[1] }
+	if mode == "hold" {
+		fmt.Fprintln(os.Stdout, "synthetic descendant stdout")
+		fmt.Fprintln(os.Stderr, "credential-canary")
+		time.Sleep(8 * time.Second)
+		return
+	}
+	if mode == "hang" {
+		fmt.Fprintln(os.Stdout, "synthetic timeout stdout")
+		fmt.Fprintln(os.Stderr, "inspection deadline exceeded")
+		time.Sleep(8 * time.Second)
+		return
+	}
+	if mode == "readonly-manifest" {
+		manifest := os.Getenv("C22P_F01_EVIDENCE_DIRECTORY") + string(os.PathSeparator) + "manifest.json"
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(manifest); err == nil {
+				if err := os.Chmod(manifest, 0400); err != nil { os.Exit(4) }
+				fmt.Fprintln(os.Stdout, "synthetic exception trigger")
+				fmt.Fprintln(os.Stderr, "inspection canceled")
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		os.Exit(5)
+	}
+	if mode == "descendant-stdout" || mode == "descendant-stderr" {
+		child := exec.Command(os.Args[0], "hold")
+		child.Stdin = nil
+		if mode == "descendant-stdout" { child.Stdout = os.Stdout } else { child.Stdout = io.Discard }
+		if mode == "descendant-stderr" { child.Stderr = os.Stderr } else { child.Stderr = io.Discard }
+		if err := child.Start(); err != nil { os.Exit(3) }
+		if pidFile := os.Getenv("C22P_F01_DESCENDANT_PID_FILE"); pidFile != "" {
+			if err := os.WriteFile(pidFile, []byte(fmt.Sprint(child.Process.Pid)), 0600); err != nil { os.Exit(3) }
+		}
+		fmt.Fprintln(os.Stdout, "synthetic parent stdout")
+		fmt.Fprintln(os.Stderr, "inspection canceled")
+		return
+	}
+	os.Exit(2)
+}
+'@
+	[System.IO.File]::WriteAllText($lifecycleSource, $lifecycleProgram, [System.Text.UTF8Encoding]::new($false))
+	Push-Location $testRoot
+	try {
+		& go build -o $lifecycleBinary $lifecycleSource
+		if ($LASTEXITCODE -ne 0) { throw 'offline_lifecycle_binary_build_failed' }
+	} finally {
+		Pop-Location
+	}
 	$verifySyntheticOut = Join-Path $testRoot 'synthetic-verify-out'
 	$verifySyntheticErr = Join-Path $testRoot 'synthetic-verify-err'
 	$previousErrorPreference = $ErrorActionPreference
@@ -234,17 +425,141 @@ func main() {
 
 	$boundedDirectory = Join-Path $testRoot 'bounded-capture'
 	Set-OfflineStage 'output_limit_termination'
-	$boundedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $boundedDirectory -MaximumStdout 1 -Executable $overflowBinary
+	$boundedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $boundedDirectory -MaximumStdout 1 -Executable $overflowBinary `
+		-CaptureTimeout 5000 -TerminationGrace 1000 -PostExitDrain 500
 	$boundedManifest = Get-Content -LiteralPath (Join-Path $boundedDirectory 'manifest.json') -Raw | ConvertFrom-Json
 	$boundedOutput = [System.IO.FileInfo]::new((Join-Path $boundedDirectory 'stdout.bin'))
-	if ($boundedManifest.collection_status -ne 'output_limit' -or $boundedOutput.Length -ne 1 -or $boundedCode -ne 2) {
+	if ($boundedManifest.collection_status -ne 'output_limit' -or $boundedOutput.Length -ne 1 -or $boundedCode -ne 2 -or
+		$script:lastCollectorElapsedMilliseconds -gt 7500) {
 		throw 'offline_output_bound_failed'
 	}
 	if (-not $boundedManifest.stdout_limit_exceeded -or
 		$boundedManifest.process_status -cne 'terminated_by_output_limit' -or
 		-not [System.IO.File]::Exists((Join-Path $boundedDirectory 'stderr.txt')) -or
-		[System.IO.File]::Exists((Join-Path $boundedDirectory 'stderr.raw.partial'))) {
+		[System.IO.File]::Exists((Join-Path $boundedDirectory 'stderr.raw.partial')) -or
+		-not (Test-EvidenceLockAvailable $boundedDirectory)) {
 		throw 'offline_output_limit_termination_not_observed'
+	}
+
+	Set-OfflineStage 'capture_deadline_repeated'
+	$timeoutDurations = [System.Collections.Generic.List[long]]::new()
+	$timeoutExitCodes = [System.Collections.Generic.List[int]]::new()
+	for ($repeat = 1; $repeat -le 3; $repeat++) {
+		$timeoutDirectory = Join-Path $testRoot ('capture-deadline-' + $repeat)
+		$timeoutCode = Invoke-Collector -Arguments ([string[]]@('hang')) -Directory $timeoutDirectory -Executable $lifecycleBinary `
+			-CaptureTimeout 350 -TerminationGrace 500 -PostExitDrain 350
+		$timeoutManifestPath = Join-Path $timeoutDirectory 'manifest.json'
+		$timeoutManifest = Get-Content -LiteralPath $timeoutManifestPath -Raw | ConvertFrom-Json
+		$timeoutStderr = [System.IO.File]::ReadAllText((Join-Path $timeoutDirectory 'stderr.txt'))
+		$timeoutDurations.Add([long]$script:lastCollectorElapsedMilliseconds)
+		$timeoutExitCodes.Add([int]$timeoutManifest.process_exit_code)
+		if ($timeoutCode -ne 1 -or $timeoutManifest.process_status -ne 'terminated_by_collector_failure' -or
+			$null -eq $timeoutManifest.process_exit_code -or $null -eq $timeoutManifest.process_completed_at_utc -or
+			$timeoutManifest.collection_status -ne 'interrupted' -or $null -ne $timeoutManifest.collection_completed_at_utc -or
+			-not $timeoutManifest.stdout_stream_complete -or -not $timeoutManifest.stderr_stream_complete -or
+			-not $timeoutManifest.stdout_finalized -or -not $timeoutManifest.stderr_sanitized -or
+			-not $timeoutManifest.stderr_raw_removed -or $timeoutStderr -notmatch '^inspection deadline exceeded\r?\n$' -or
+			$timeoutStderr.Contains('credential-canary') -or $script:lastCollectorElapsedMilliseconds -gt 6000 -or
+			-not (Test-EvidenceLockAvailable $timeoutDirectory)) {
+			throw ('offline_capture_deadline_state_invalid_repeat_' + $repeat)
+		}
+		$timeoutRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $timeoutDirectory -Recover
+		$timeoutRecovered = Get-Content -LiteralPath $timeoutManifestPath -Raw | ConvertFrom-Json
+		if ($timeoutRecoveryCode -ne 1 -or $timeoutRecovered.collection_status -ne 'interrupted' -or
+			$timeoutRecovered.process_status -ne 'terminated_by_collector_failure' -or
+			$null -eq $timeoutRecovered.process_exit_code -or $null -ne $timeoutRecovered.collection_completed_at_utc) {
+			throw ('offline_capture_deadline_recovery_completed_incomplete_repeat_' + $repeat)
+		}
+	}
+	[Console]::Out.WriteLine('capture deadline elapsed_ms=' + [string]::Join(',', $timeoutDurations) +
+		' observed_process_exit_codes=' + [string]::Join(',', $timeoutExitCodes))
+
+	Set-OfflineStage 'inherited_pipe_handle_drain'
+	$previousDescendantPidFile = $env:C22P_F01_DESCENDANT_PID_FILE
+	try {
+		foreach ($streamMode in @('descendant-stdout','descendant-stderr')) {
+			$streamName = if ($streamMode -eq 'descendant-stdout') { 'stdout' } else { 'stderr' }
+			$inheritedDirectory = Join-Path $testRoot ('inherited-' + $streamName)
+			$descendantPidFile = Join-Path $testRoot ('inherited-' + $streamName + '.pid')
+			$env:C22P_F01_DESCENDANT_PID_FILE = $descendantPidFile
+			$descendantPid = 0
+			$inheritedElapsedMilliseconds = 0
+			$descendantCleanupObserved = $false
+			try {
+				$inheritedCode = Invoke-Collector -Arguments ([string[]]@($streamMode)) -Directory $inheritedDirectory `
+					-Executable $lifecycleBinary -CaptureTimeout 5000 -TerminationGrace 500 -PostExitDrain 300
+				$inheritedElapsedMilliseconds = [long]$script:lastCollectorElapsedMilliseconds
+				$inheritedManifestPath = Join-Path $inheritedDirectory 'manifest.json'
+				$inheritedManifest = Get-Content -LiteralPath $inheritedManifestPath -Raw | ConvertFrom-Json
+				if (-not [System.IO.File]::Exists($descendantPidFile)) { throw 'offline_synthetic_descendant_pid_missing' }
+				$descendantPid = [int]([System.IO.File]::ReadAllText($descendantPidFile))
+				$descendant = [System.Diagnostics.Process]::GetProcessById($descendantPid)
+				try {
+					$descendantExecutable = [System.IO.Path]::GetFullPath($descendant.MainModule.FileName)
+					$descendantStillRunning = -not $descendant.HasExited
+				} finally { $descendant.Dispose() }
+				$stdoutExpectedComplete = $streamMode -ne 'descendant-stdout'
+				$stderrExpectedComplete = $streamMode -ne 'descendant-stderr'
+				$inheritedStderr = [System.IO.File]::ReadAllText((Join-Path $inheritedDirectory 'stderr.txt'))
+				if ($inheritedCode -ne 1 -or $inheritedManifest.process_status -ne 'completed' -or
+					$inheritedManifest.process_exit_code -ne 0 -or $inheritedManifest.collection_status -ne 'interrupted' -or
+					$null -ne $inheritedManifest.collection_completed_at_utc -or
+					$inheritedManifest.stdout_stream_complete -ne $stdoutExpectedComplete -or
+					$inheritedManifest.stderr_stream_complete -ne $stderrExpectedComplete -or
+					-not $inheritedManifest.stdout_finalized -or -not $inheritedManifest.stderr_sanitized -or
+					-not $inheritedManifest.stderr_raw_removed -or $inheritedStderr.Contains('credential-canary') -or
+					$inheritedStderr -notmatch 'inspection canceled' -or -not $descendantStillRunning -or
+					$descendantExecutable -cne [System.IO.Path]::GetFullPath($lifecycleBinary) -or
+					$inheritedElapsedMilliseconds -gt 5000 -or -not (Test-EvidenceLockAvailable $inheritedDirectory)) {
+					throw ('offline_inherited_' + $streamName + '_drain_state_invalid')
+				}
+			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory
+			$recoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $inheritedDirectory -Recover
+			$recoveredManifest = Get-Content -LiteralPath $inheritedManifestPath -Raw | ConvertFrom-Json
+			if ($recoveryCode -ne 1 -or $recoveredManifest.collection_status -ne 'interrupted' -or
+				$recoveredManifest.stdout_stream_complete -ne $stdoutExpectedComplete -or
+				$recoveredManifest.stderr_stream_complete -ne $stderrExpectedComplete -or
+				$recoveredManifest.process_exit_code -ne 0) {
+				throw ('offline_inherited_' + $streamName + '_recovery_marked_complete')
+			}
+			Assert-IncompleteWindowsCaptureRejected $inheritedDirectory
+		} finally {
+			if ($descendantPid -gt 0) { $descendantCleanupObserved = Stop-SyntheticProcess $descendantPid $lifecycleBinary }
+		}
+		[Console]::Out.WriteLine('inherited ' + $streamName + ' elapsed_ms=' + [string]$inheritedElapsedMilliseconds +
+			' descendant_cleanup=' + [string]$descendantCleanupObserved)
+	}
+} finally {
+	if ($null -eq $previousDescendantPidFile) { Remove-Item Env:C22P_F01_DESCENDANT_PID_FILE -ErrorAction SilentlyContinue }
+	else { $env:C22P_F01_DESCENDANT_PID_FILE = $previousDescendantPidFile }
+}
+
+	Set-OfflineStage 'exception_cleanup_lock_and_recovery'
+	$exceptionDirectory = Join-Path $testRoot 'exception-cleanup-capture'
+	$previousEvidenceDirectory = $env:C22P_F01_EVIDENCE_DIRECTORY
+	try {
+		$env:C22P_F01_EVIDENCE_DIRECTORY = $exceptionDirectory
+		$exceptionCode = Invoke-Collector -Arguments ([string[]]@('readonly-manifest')) -Directory $exceptionDirectory `
+			-Executable $lifecycleBinary -CaptureTimeout 5000 -TerminationGrace 500 -PostExitDrain 500
+	} finally {
+		if ($null -eq $previousEvidenceDirectory) { Remove-Item Env:C22P_F01_EVIDENCE_DIRECTORY -ErrorAction SilentlyContinue }
+		else { $env:C22P_F01_EVIDENCE_DIRECTORY = $previousEvidenceDirectory }
+	}
+	$exceptionManifestPath = Join-Path $exceptionDirectory 'manifest.json'
+	if ($exceptionCode -ne 1 -or -not [System.IO.File]::Exists($exceptionManifestPath) -or
+		-not (Test-EvidenceLockAvailable $exceptionDirectory) -or
+		-not [System.IO.File]::Exists((Join-Path $exceptionDirectory 'stderr.raw.partial'))) {
+		throw 'offline_exception_cleanup_did_not_preserve_untrusted_recovery_state'
+	}
+	[System.IO.File]::SetAttributes($exceptionManifestPath, [System.IO.FileAttributes]::Normal)
+	$exceptionRecoveryCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $exceptionDirectory -Recover
+	$exceptionRecovered = Get-Content -LiteralPath $exceptionManifestPath -Raw | ConvertFrom-Json
+	if ($exceptionRecoveryCode -ne 1 -or $exceptionRecovered.process_status -ne 'unknown' -or
+		$exceptionRecovered.collection_status -ne 'interrupted' -or $null -ne $exceptionRecovered.process_exit_code -or
+		-not $exceptionRecovered.stderr_raw_removed -or
+		[System.IO.File]::Exists((Join-Path $exceptionDirectory 'stderr.raw.partial')) -or
+		-not (Test-EvidenceLockAvailable $exceptionDirectory)) {
+		throw 'offline_exception_cleanup_recovery_failed_closed'
 	}
 
 	$recoveryDirectory = Join-Path $testRoot 'interrupted-capture'
