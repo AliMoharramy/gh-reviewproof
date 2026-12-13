@@ -16,7 +16,7 @@ The exact OSV queries have no returned response, and GitHub Advisory Database se
 ## Revision-bound inventory and accepted remediations
 
 - `go.mod` identifies `github.com/AliMoharramy/gh-reviewproof`, with language compatibility baseline `go 1.26.0` and no external Go module requirements. The language baseline is distinct from the selected build toolchain.
-- PR #56 completed the CI Python runtime update to 3.12.16. Its exact-head CI evidence is [run 49112065916](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49112065916).
+- PR #56 completed the CI Python runtime update to 3.12.16. Its exact-SHA post-merge push CI evidence is [run 49112065916](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49112065916).
 - PR #57 selected Go 1.26.12 as the shared CI and proposed release builder. Its approved head was `149fcc1be821afeae7b2472a3a93bc39136e4815`; the merge commit and current base are `0554e95a9e968bb5cc549a424c14b400de018bf0`. Exact-SHA post-merge push CI [run 49119531755](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49119531755) succeeded.
 - The earlier review's Go 1.27.4 release-builder observation is historical and was superseded by PR #57. Go 1.26.12 remains the selected builder in this assessment; this report does not change it or repeat the Go advisory review.
 - ADR-020's GitHub CLI v2.103.0 `--no-refresh` feature floor remains a feature requirement, not an accepted security minimum. Supported patched minimum/current versions and native compatibility remain separate work tracked by #42.

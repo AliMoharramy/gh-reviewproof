@@ -1,0 +1,40 @@
+name: Advisory diagnostic
+
+on:
+  pull_request:
+    types:
+      - opened
+    branches:
+      - main
+    paths:
+      - '.github/workflows/advisory-diagnostic.yml'
+      - 'validation/check_dependency_advisories.py'
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostic:
+    if: github.event.pull_request.head.ref == 'audit/34-hosted-advisory-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      ADVISORY_SOURCE_REVISION: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12.16'
+      - name: Check synthetic request and parsing contracts
+        run: python validation/check_dependency_advisories.py --self-test
+      - name: Verify the authorized exact requirements manifest
+        run: python validation/check_dependency_advisories.py --verify-manifest --requirements validation/requirements-ci.txt
+      - name: Create a fresh diagnostic environment
+        run: python -m venv .venv-advisory-diagnostic
+      - name: Install only the pinned validation requirements
+        run: .venv-advisory-diagnostic/bin/python -m pip install --disable-pip-version-check --no-cache-dir --quiet -r validation/requirements-ci.txt
+      - name: Capture the resolved graph and query public advisory sources once
+        run: .venv-advisory-diagnostic/bin/python validation/check_dependency_advisories.py --run --requirements validation/requirements-ci.txt --source-revision "$ADVISORY_SOURCE_REVISION"
