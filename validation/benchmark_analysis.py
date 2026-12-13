@@ -121,6 +121,7 @@ _WINDOWS_V2 = frozenset(
         "finalization_stage",
     }
 )
+_WINDOWS_V2_WITH_LIFECYCLE_FAILURE = _WINDOWS_V2 | {"collector_lifecycle_failed"}
 _LINUX_MANIFEST_FIELDS = frozenset(
     {
         "format",
@@ -1182,7 +1183,11 @@ def _validate_windows_capture(
 ) -> tuple[bool, int | None, bytes | None, str | None]:
     try:
         version = manifest.get("evidence_version")
-        if version != 2 or set(manifest) != _WINDOWS_COMMON | _WINDOWS_V2:
+        fields = set(manifest)
+        if version != 2 or fields not in (
+            _WINDOWS_COMMON | _WINDOWS_V2,
+            _WINDOWS_COMMON | _WINDOWS_V2_WITH_LIFECYCLE_FAILURE,
+        ):
             _fail("manifest_shape_invalid")
         if manifest.get("stdout_partial_file") != "stdout.partial" or manifest.get("stdout_file") != "stdout.bin":
             _fail("manifest_file_name_invalid")
@@ -1190,6 +1195,12 @@ def _validate_windows_capture(
             _fail("manifest_file_name_invalid")
         _check_manifest_identity(manifest, run, build)
         process_exit = manifest.get("process_exit_code")
+        if "collector_lifecycle_failed" in manifest:
+            if not isinstance(manifest["collector_lifecycle_failed"], bool):
+                _fail("manifest_type_invalid")
+            if manifest["collector_lifecycle_failed"]:
+                reported_exit = process_exit if isinstance(process_exit, int) and not isinstance(process_exit, bool) else None
+                return False, reported_exit, None, "collector_lifecycle_failed"
         if isinstance(process_exit, bool) or not isinstance(process_exit, int) or process_exit not in _ALLOWED_EXIT_CODES:
             _fail("process_exit_unknown")
         _manifest_times(
