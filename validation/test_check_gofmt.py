@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,14 +16,24 @@ CHECKER = ROOT / "validation" / "check_gofmt.py"
 
 class GofmtCheckerTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.git = shutil.which("git")
+        if self.git is None:
+            self.fail("Git executable must be on PATH for this test")
         self.temporary = tempfile.TemporaryDirectory(prefix="reviewproof-gofmt-")
         self.root = Path(self.temporary.name)
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run([self.git, "init", "-q"], cwd=self.root, check=True)
         subprocess.run(
-            ["git", "config", "user.name", "Synthetic Test"], cwd=self.root, check=True
+            [self.git, "config", "core.autocrlf", "false"],
+            cwd=self.root,
+            check=True,
         )
         subprocess.run(
-            ["git", "config", "user.email", "synthetic@example.invalid"],
+            [self.git, "config", "user.name", "Synthetic Test"],
+            cwd=self.root,
+            check=True,
+        )
+        subprocess.run(
+            [self.git, "config", "user.email", "synthetic@example.invalid"],
             cwd=self.root,
             check=True,
         )
@@ -33,14 +44,20 @@ class GofmtCheckerTests(unittest.TestCase):
     def _add(self, relative: str, content: str) -> None:
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-        subprocess.run(["git", "add", "--", relative], cwd=self.root, check=True)
+        path.write_text(content, encoding="utf-8", newline="\n")
+        subprocess.run([self.git, "add", "--", relative], cwd=self.root, check=True)
 
     def _check(self) -> subprocess.CompletedProcess[bytes]:
+        git = shutil.which("git")
+        if git is None:
+            self.fail("Git executable must be on PATH for this test")
         gofmt = shutil.which("gofmt")
-        self.assertIsNotNone(gofmt, "Go formatter must be on PATH for this test")
+        if gofmt is None:
+            self.fail("Go formatter must be on PATH for this test")
         environment = {
-            "PATH": f"{Path(gofmt).parent}{os.pathsep}{os.defpath}",
+            "PATH": os.pathsep.join(
+                (str(Path(git).parent), str(Path(gofmt).parent), os.defpath)
+            ),
             "PYTHONIOENCODING": "utf-8",
         }
         return subprocess.run(
@@ -51,6 +68,32 @@ class GofmtCheckerTests(unittest.TestCase):
             stderr=subprocess.PIPE,
             check=False,
         )
+
+    def test_check_resolves_git_and_gofmt_from_separate_directories(self) -> None:
+        git = self.root / "Git install" / "git"
+        gofmt = self.root / "Go install" / "gofmt"
+        with (
+            patch(
+                "validation.test_check_gofmt.shutil.which",
+                side_effect=lambda name: {
+                    "git": str(git),
+                    "gofmt": str(gofmt),
+                }[name],
+            ) as which,
+            patch("validation.test_check_gofmt.subprocess.run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(
+                args=[], returncode=0, stdout=b"", stderr=b""
+            )
+            self._check()
+
+        self.assertEqual(which.call_args_list, [call("git"), call("gofmt")])
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(
+            environment["PATH"],
+            os.pathsep.join((str(git.parent), str(gofmt.parent), os.defpath)),
+        )
+        self.assertEqual(set(environment), {"PATH", "PYTHONIOENCODING"})
 
     def test_paths_with_spaces_and_leading_dash_are_checked(self) -> None:
         self._add("dir with spaces/formatted source.go", "package sample\n")
