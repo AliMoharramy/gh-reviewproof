@@ -47,7 +47,14 @@ gh-reviewproof/
   README.md LICENSE SECURITY.md CONTRIBUTING.md CHANGELOG.md
 ```
 
-Go language baseline: 1.26 (go.mod); release builder Go 1.27.4 as of date, update to supported security patch before release. Local design environment has 1.23.2 only, so no production build has been executed. gh v2.103.0 documented feature floor for --no-refresh (ADR-020); verify supported patched minimum/current in the native install matrix before release; bump minimum if tests fail. No additional dependency without ADR review. Module path proposed: github.com/AliMoharramy/gh-reviewproof; repository identity confirmed. Toolchain versions remain proposals until verified in execution.
+Go toolchain and release-builder policy:
+
+- **Go module language baseline:** `go.mod` declares `go 1.26.0`. This remains unchanged.
+- **CI builder (verified):** Go `1.26.12`, pinned as the exact setup-go version with `GOTOOLCHAIN=local`. Hosted CI at the reviewed main revision recorded `go version go1.26.12 linux/amd64`; source checks and matrix evidence are in [C22PS-F02 remediation](C22PS-F02-remediation.md).
+- **Selected future release builder:** Go `1.26.12`, matching the existing CI builder. Go 1.26 and 1.27 are the two supported major releases as of the assessment date, and Go 1.26.12 is the latest 1.26 patch release with the December 8, 2026 security fixes. Recheck support and security status before every release candidate; this is not a permanent vulnerability-free claim.
+- **Historical design-environment observation:** Go `1.23.2` was recorded in the original design environment on 2026-11-26. That historical observation is not the selected builder and is not evidence for the later hosted builds.
+- **Build boundary:** Hosted CI has verified source builds, native Linux CLI smoke, and five cross-builds. It has not produced or published release packages. Cross-compilation does not establish native execution or release-artifact integrity.
+- **Patch maintenance:** Pin exact Go toolchain versions. Before producing each release candidate, recheck official support, security releases and the Go vulnerability database; prefer the same supported patched version for CI and release. Any future version change requires explicit review and regression verification.
 
 ## 2. Interface contracts
 
@@ -135,7 +142,7 @@ Test-first for pure domain/patch: table-driven synthetic fixtures for all cases,
 
 ## 9. Implementation gates and effort
 
-See `../planning/backlog.csv` and `../planning/traceability.csv`. Estimates are engineering planning ranges not commitments; no claim that AI removes testing work. M1 core code and offline gates; M2 authenticated live run, independent accuracy and security gates; M3 installable alpha, support docs and site; M4 registration. Stop if live proof unavailable or unsafe definite verdicts; reduce scope, don't weaken evidence requirements. User research/competitor performance remains exploratory parallel to technical implementation. Name availability, final gh minimum, token scopes and exact GraphQL fields, network caps/latency, install matrix must be verified before release. Go 1.27.4 is not installed in design sandbox; no production compilation asserted.
+See `../planning/backlog.csv` and `../planning/traceability.csv`. Estimates are engineering planning ranges not commitments; no claim that AI removes testing work. M1 core code and offline gates; M2 authenticated live run, independent accuracy and security gates; M3 installable alpha, support docs and site; M4 registration. Stop if live proof unavailable or unsafe definite verdicts; reduce scope, don't weaken evidence requirements. User research/competitor performance remains exploratory parallel to technical implementation. Name availability, final gh minimum, token scopes and exact GraphQL fields, network caps/latency, install matrix must be verified before release. See [C22PS-F02 remediation](C22PS-F02-remediation.md) for the current supported builder, verified source checks and cross-build evidence; no release artifact has been built or published.
 
 ## References
 
