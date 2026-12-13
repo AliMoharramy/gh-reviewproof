@@ -50,6 +50,8 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 SAFE_RANGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+*<>=!~^|,:;_()' \-]{0,255}\Z")
 SAFE_MARKER = re.compile(r"[A-Za-z0-9 ._<>=!~^+'\"():,\[\]-]{0,300}\Z")
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
+RFC3339_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z\Z")
+SAFE_OSV_PAGE_TOKEN = re.compile(r"[A-Za-z0-9+/_-]+={0,2}\Z")
 
 
 class DiagnosticError(Exception):
@@ -230,13 +232,66 @@ def decode_json(response: HTTPResult) -> tuple[Any | None, str | None]:
         return None, "MALFORMED_RESPONSE"
 
 
+
+def valid_osv_withdrawn_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or RFC3339_UTC.fullmatch(value) is None:
+        return False
+    try:
+        dt.datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError:
+        return False
+    return True
+
+
+def invalid_json_shape(response: HTTPResult) -> str:
+    if response.body is None:
+        return "missing_json_body"
+    media_type = (response.content_type or "").split(";", 1)[0].strip().lower()
+    if media_type != "application/json" and not media_type.endswith("+json"):
+        return "invalid_content_type"
+    return "invalid_json"
+
+
+def parse_osv_page(data: Any) -> tuple[list[Any], str | None, str, str | None]:
+    if not isinstance(data, dict):
+        return [], None, "invalid_top_level_type", "MALFORMED_RESPONSE"
+    if set(data).difference({"vulns", "next_page_token"}):
+        return [], None, "unsupported_object_shape", "MALFORMED_RESPONSE"
+
+    token: str | None = None
+    if "next_page_token" in data:
+        raw_token = data["next_page_token"]
+        if (not isinstance(raw_token, str) or len(raw_token) > 2048 or
+                SAFE_OSV_PAGE_TOKEN.fullmatch(raw_token) is None):
+            return [], None, "invalid_pagination_token", "MALFORMED_RESPONSE"
+        token = raw_token
+
+    if "vulns" not in data:
+        if token is not None:
+            return [], token, "pagination_token_only", None
+        if not data:
+            return [], None, "empty_object", None
+        return [], None, "unsupported_object_shape", "MALFORMED_RESPONSE"
+
+    records = data["vulns"]
+    if not isinstance(records, list):
+        return [], None, "invalid_vulns_type", "MALFORMED_RESPONSE"
+    if not valid_osv_records(records):
+        return [], None, "invalid_advisory_records", "MALFORMED_RESPONSE"
+    if not records:
+        shape = "explicit_empty_vulns_list_with_pagination" if token is not None else "explicit_empty_vulns_list"
+    else:
+        shape = "nonempty_vulns_list_with_pagination" if token is not None else "nonempty_vulns_list"
+    return records, token, shape, None
+
+
 def base_query(package: str, version: str, source: str, source_url: str,
                query_identity: str) -> dict[str, Any]:
     return {
         "package": package, "version": version, "source": source,
         "source_url": source_url, "query_identity": query_identity,
         "assessment_timestamp_utc": utc_now(), "http_statuses": [],
-        "response_validity": "not_received", "result_count": 0,
+        "response_validity": "not_received", "response_shapes": [], "result_count": 0,
         "pages_fetched": 0, "coverage": "unavailable",
         "failure_class": None, "disposition": "CHECK_UNAVAILABLE", "advisories": [],
     }
@@ -296,10 +351,8 @@ def summarize_osv_record(record: Any, package: str) -> tuple[dict[str, Any], boo
         return {"identifier": None, "withdrawn_status": "unknown",
                 "affected_ranges": [], "fixed_versions": []}, False, False
     if "withdrawn" not in record:
-        withdrawn, withdrawn_status = False, "not_reported"
-    elif record.get("withdrawn") is None:
         withdrawn, withdrawn_status = False, "not_withdrawn"
-    elif isinstance(record.get("withdrawn"), str):
+    elif valid_osv_withdrawn_timestamp(record.get("withdrawn")):
         withdrawn, withdrawn_status = True, "withdrawn"
     else:
         withdrawn, withdrawn_status = False, "unknown"
@@ -352,15 +405,16 @@ def summarize_osv_record(record: Any, package: str) -> tuple[dict[str, Any], boo
         "fixed_versions": sorted(fixed)[:20],
     }
     verified = bool(matching) and identifier is not None
-    return summary, verified and not withdrawn and withdrawn_status == "not_withdrawn", withdrawn
+    return (summary, verified and not withdrawn and withdrawn_status == "not_withdrawn",
+            verified and withdrawn)
 
 
 def valid_osv_records(records: list[Any]) -> bool:
     for item in records:
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str) or
                 not isinstance(item.get("affected"), list) or
-                ("withdrawn" in item and item.get("withdrawn") is not None and
-                 not isinstance(item.get("withdrawn"), str))):
+                ("withdrawn" in item and
+                 not valid_osv_withdrawn_timestamp(item.get("withdrawn")))):
             return False
         for affected in item["affected"]:
             if (not isinstance(affected, dict) or not isinstance(affected.get("package"), dict) or
@@ -395,28 +449,26 @@ def query_osv(package: str, version: str, budget: QueryBudget,
         response = request_json(OSV_URL, "POST", build_osv_payload(package, version, token), opener)
         append_http_status(result, response.status)
         if response.failure_class:
+            result["response_shapes"].append("no_json_response")
             set_failure(result, response.failure_class)
             break
         data, failure = decode_json(response)
-        if failure or not isinstance(data, dict) or not isinstance(data.get("vulns"), list):
-            set_failure(result, failure or "MALFORMED_RESPONSE", invalid=True)
+        if failure:
+            result["response_shapes"].append(invalid_json_shape(response))
+            set_failure(result, "MALFORMED_RESPONSE", invalid=True)
             invalid = True
             break
-        page_records = data["vulns"]
-        if not valid_osv_records(page_records):
-            set_failure(result, "MALFORMED_RESPONSE", invalid=True)
+        page_records, token, shape, failure = parse_osv_page(data)
+        result["response_shapes"].append(shape)
+        if failure:
+            set_failure(result, failure, invalid=True)
             invalid = True
             break
         result["response_validity"] = "valid"
         records.extend(page_records)
         result["_raw_result_count"] = len(records)
-        token = data.get("next_page_token")
-        if token in (None, ""):
+        if token is None:
             complete = True
-            break
-        if not isinstance(token, str) or len(token) > 2048:
-            set_failure(result, "MALFORMED_RESPONSE", invalid=True)
-            invalid = True
             break
         follow, failure = pagination_decision(result["pages_fetched"], MAX_PAGES, token, seen)
         if not follow:
@@ -887,7 +939,14 @@ def summarize_counts(queries: list[dict[str, Any]]) -> dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-def run_diagnostic(requirements_path: Path, source_revision: str) -> dict[str, Any]:
+def query_plan(osv_only: bool) -> tuple[str, ...]:
+    if osv_only:
+        return ("osv",)
+    return ("osv", "github_reviewed", "github_unreviewed", "pypi")
+
+
+def run_diagnostic(requirements_path: Path, source_revision: str,
+                   osv_only: bool = False) -> dict[str, Any]:
     if REVISION.fullmatch(source_revision) is None:
         raise DiagnosticError("source_revision_invalid")
     requirements, manifest_sha = read_and_validate_manifest(requirements_path)
@@ -895,9 +954,16 @@ def run_diagnostic(requirements_path: Path, source_revision: str) -> dict[str, A
     if not distributions:
         raise DiagnosticError("installed_distribution_inventory_unavailable")
     inventory = build_inventory(requirements, distributions, inspect_status, pip_check_result())
-    packages = [{"name": x["name"], "version": x.get("installed_version")}
-                for x in inventory["installed_validation_distributions"]
-                if x.get("installed_version") and valid_version(x["installed_version"])]
+    expected_versions = {item["name"]: item["version"] for item in requirements}
+    installed_versions = {
+        item["name"]: item.get("installed_version")
+        for item in inventory["installed_validation_distributions"]
+        if item.get("role") == "validation_direct"
+    }
+    if installed_versions != expected_versions:
+        raise DiagnosticError("installed_validation_versions_mismatch")
+
+    packages = [{"name": item["name"], "version": item["version"]} for item in requirements]
     budget = QueryBudget(time.monotonic() + MAX_QUERY_SECONDS)
     queries = []
     for coordinate in packages:
@@ -905,27 +971,48 @@ def run_diagnostic(requirements_path: Path, source_revision: str) -> dict[str, A
         try:
             normalize_name(name)
         except ValueError:
-            queries.extend([
-                unavailable_query(name, version, "OSV", OSV_URL, "invalid coordinate", "INVALID_COORDINATE"),
-                unavailable_query(name, version, "GitHub Advisory Database (reviewed)", GITHUB_URL,
-                                  "invalid coordinate", "INVALID_COORDINATE"),
-                unavailable_query(name, version, "GitHub Advisory Database (unreviewed)", GITHUB_URL,
-                                  "invalid coordinate", "INVALID_COORDINATE"),
-                unavailable_query(name, version, "PyPI", PYPI_ROOT, "invalid coordinate",
-                                  "INVALID_COORDINATE"),
-            ])
+            for source in query_plan(osv_only):
+                if source == "osv":
+                    queries.append(unavailable_query(name, version, "OSV", OSV_URL,
+                                                     "invalid coordinate", "INVALID_COORDINATE"))
+                elif source == "github_reviewed":
+                    queries.append(unavailable_query(name, version, "GitHub Advisory Database (reviewed)",
+                                                     GITHUB_URL, "invalid coordinate", "INVALID_COORDINATE"))
+                elif source == "github_unreviewed":
+                    queries.append(unavailable_query(name, version, "GitHub Advisory Database (unreviewed)",
+                                                     GITHUB_URL, "invalid coordinate", "INVALID_COORDINATE"))
+                else:
+                    queries.append(unavailable_query(name, version, "PyPI", PYPI_ROOT,
+                                                     "invalid coordinate", "INVALID_COORDINATE"))
             continue
-        queries.extend([
-            query_osv(name, version, budget),
-            query_github(name, version, "reviewed", budget),
-            query_github(name, version, "unreviewed", budget),
-            query_pypi(name, version, budget),
-        ])
+        for source in query_plan(osv_only):
+            if source == "osv":
+                queries.append(query_osv(name, version, budget))
+            elif source == "github_reviewed":
+                queries.append(query_github(name, version, "reviewed", budget))
+            elif source == "github_unreviewed":
+                queries.append(query_github(name, version, "unreviewed", budget))
+            else:
+                queries.append(query_pypi(name, version, budget))
+
+    coverage_limitations = [
+        "Checked-source results do not cover unknown vulnerabilities or every advisory database.",
+        "No result establishes package-index compromise, artifact integrity, exploitability, or repository-specific runtime applicability.",
+    ]
+    if osv_only:
+        coverage_limitations.append(
+            "This recovery execution queried OSV only; GitHub Advisory Database and PyPI were not queried."
+        )
+    else:
+        coverage_limitations.append(
+            "PyPI release metadata is source-specific and is not a substitute for OSV or GitHub Advisory Database coverage."
+        )
     return {
         "assessment": {
             "repository": "github.com/AliMoharramy/gh-reviewproof",
             "source_revision": source_revision,
             "assessment_timestamp_utc": utc_now(),
+            "advisory_query_scope": "osv_only" if osv_only else "all_configured_sources",
             "runner_os": platform.system(),
             "runner_architecture": platform.machine(),
             "python_implementation": platform.python_implementation(),
@@ -942,11 +1029,7 @@ def run_diagnostic(requirements_path: Path, source_revision: str) -> dict[str, A
         "dependency_inventory": inventory,
         "queries": queries,
         "query_disposition_counts": summarize_counts(queries),
-        "coverage_limitations": [
-            "Checked-source results do not cover unknown vulnerabilities or every advisory database.",
-            "No result establishes package-index compromise, artifact integrity, exploitability, or repository-specific runtime applicability.",
-            "PyPI release metadata is source-specific and is not a substitute for OSV or GitHub Advisory Database coverage.",
-        ],
+        "coverage_limitations": coverage_limitations,
         "private_reporting": "Unconfirmed; no sensitive repository-specific applicability analysis was emitted.",
         "artifact_integrity": "Separate owner-controlled scope tracked by issue #55; not assessed.",
     }
@@ -962,7 +1045,7 @@ def _self_test() -> None:
                       "type": ["unreviewed"], "per_page": ["30"]}
     assert build_pypi_url("attrs", "26.1.0") == "https://pypi.org/pypi/attrs/26.1.0/json"
     fake_osv = {
-        "id": "OSV-TEST-1", "aliases": ["GHSA-test-1234-5678"], "withdrawn": None,
+        "id": "OSV-TEST-1", "aliases": ["GHSA-test-1234-5678"],
         "affected": [{"package": {"name": "attrs", "ecosystem": "PyPI"},
                       "ranges": [{"type": "ECOSYSTEM", "events": [
                           {"introduced": "1.0"}, {"fixed": "26.1.1"}]}]}],
@@ -1039,6 +1122,182 @@ def _self_test() -> None:
             response_headers.update(headers)
         return FakeResponse(json.dumps(value).encode("utf-8"), response_headers)
 
+    def query_osv_synthetic(responses: list[Any],
+                            budget: QueryBudget | None = None) -> tuple[dict[str, Any], FakeOpener]:
+        fake_opener = FakeOpener(responses)
+        result = query_osv("attrs", "26.1.0",
+                           budget or QueryBudget(time.monotonic() + 30), fake_opener)
+        return result, fake_opener
+
+    def assert_unavailable(result: dict[str, Any]) -> None:
+        assert result["disposition"] == "CHECK_UNAVAILABLE"
+        assert result["disposition"] != "NO_KNOWN_MATCH_IN_CHECKED_SOURCES"
+
+    assert query_plan(True) == ("osv",)
+    assert query_plan(False) == ("osv", "github_reviewed", "github_unreviewed", "pypi")
+
+    empty_object, empty_object_opener = query_osv_synthetic([json_response({})])
+    assert empty_object["response_shapes"] == ["empty_object"]
+    assert empty_object["coverage"] == "complete" and empty_object["result_count"] == 0
+    assert empty_object["disposition"] == "NO_KNOWN_MATCH_IN_CHECKED_SOURCES"
+    assert len(empty_object_opener.requests) == 1
+
+    explicit_empty, _ = query_osv_synthetic([json_response({"vulns": []})])
+    assert explicit_empty["response_shapes"] == ["explicit_empty_vulns_list"]
+    assert explicit_empty["coverage"] == "complete"
+    assert explicit_empty["disposition"] == "NO_KNOWN_MATCH_IN_CHECKED_SOURCES"
+
+    token_then_empty, token_then_empty_opener = query_osv_synthetic([
+        json_response({"next_page_token": "synthetic-token"}),
+        json_response({}),
+    ])
+    assert token_then_empty["response_shapes"] == ["pagination_token_only", "empty_object"]
+    assert token_then_empty["coverage"] == "complete" and token_then_empty["result_count"] == 0
+    assert token_then_empty["disposition"] == "NO_KNOWN_MATCH_IN_CHECKED_SOURCES"
+    assert len(token_then_empty_opener.requests) == 2
+    assert json.loads(token_then_empty_opener.requests[1].data.decode("utf-8"))["page_token"] == "synthetic-token"
+
+    token_then_advisory, token_then_advisory_opener = query_osv_synthetic([
+        json_response({"next_page_token": "synthetic-token"}),
+        json_response({"vulns": [fake_osv]}),
+    ])
+    assert token_then_advisory["response_shapes"] == ["pagination_token_only", "nonempty_vulns_list"]
+    assert token_then_advisory["coverage"] == "complete" and token_then_advisory["result_count"] == 1
+    assert token_then_advisory["disposition"] == "CONFIRMED_APPLICABLE"
+    assert len(token_then_advisory_opener.requests) == 2
+
+    explicit_empty_with_token, _ = query_osv_synthetic([
+        json_response({"vulns": [], "next_page_token": "synthetic-token"}),
+        json_response({"vulns": []}),
+    ])
+    assert explicit_empty_with_token["response_shapes"] == [
+        "explicit_empty_vulns_list_with_pagination", "explicit_empty_vulns_list"
+    ]
+    assert explicit_empty_with_token["coverage"] == "complete"
+
+    invalid_json, _ = query_osv_synthetic([FakeResponse(b"{")])
+    assert invalid_json["response_shapes"] == ["invalid_json"]
+    assert invalid_json["failure_class"] == "MALFORMED_RESPONSE"
+    assert_unavailable(invalid_json)
+
+    invalid_top_level, _ = query_osv_synthetic([json_response([])])
+    assert invalid_top_level["response_shapes"] == ["invalid_top_level_type"]
+    assert invalid_top_level["failure_class"] == "MALFORMED_RESPONSE"
+    assert_unavailable(invalid_top_level)
+
+    unsupported_object, _ = query_osv_synthetic([json_response({"unexpected": "synthetic"})])
+    assert unsupported_object["response_shapes"] == ["unsupported_object_shape"]
+    assert_unavailable(unsupported_object)
+
+    invalid_vulns, _ = query_osv_synthetic([json_response({"vulns": {}})])
+    assert invalid_vulns["response_shapes"] == ["invalid_vulns_type"]
+    assert invalid_vulns["failure_class"] == "MALFORMED_RESPONSE"
+    assert_unavailable(invalid_vulns)
+
+    invalid_record, _ = query_osv_synthetic([json_response({"vulns": ["not-an-advisory"]})])
+    assert invalid_record["response_shapes"] == ["invalid_advisory_records"]
+    assert invalid_record["failure_class"] == "MALFORMED_RESPONSE"
+    assert_unavailable(invalid_record)
+
+    for bad_token in (None, "", "bad token", "bad!", "x" * 2049, 7, []):
+        invalid_token, _ = query_osv_synthetic([json_response({"next_page_token": bad_token})])
+        assert invalid_token["response_shapes"] == ["invalid_pagination_token"]
+        assert invalid_token["failure_class"] == "MALFORMED_RESPONSE"
+        assert_unavailable(invalid_token)
+
+    repeated_token, repeated_token_opener = query_osv_synthetic([
+        json_response({"next_page_token": "same-token"}),
+        json_response({"next_page_token": "same-token"}),
+    ])
+    assert repeated_token["coverage"] == "incomplete_pagination"
+    assert repeated_token["failure_class"] == "INCOMPLETE_PAGINATION"
+    assert_unavailable(repeated_token)
+    assert len(repeated_token_opener.requests) == 2
+
+    page_limited_osv, page_limited_osv_opener = query_osv_synthetic([
+        json_response({"next_page_token": f"page-{n}"})
+        for n in range(MAX_PAGES)
+    ])
+    assert page_limited_osv["coverage"] == "incomplete_pagination"
+    assert page_limited_osv["failure_class"] == "INCOMPLETE_PAGINATION"
+    assert_unavailable(page_limited_osv)
+    assert len(page_limited_osv_opener.requests) == MAX_PAGES
+
+    matching_without_withdrawn = dict(fake_osv)
+    summary, active, withdrawn = summarize_osv_record(matching_without_withdrawn, "attrs")
+    assert active and not withdrawn and summary["withdrawn_status"] == "not_withdrawn"
+    valid_timestamp = dict(fake_osv)
+    valid_timestamp["withdrawn"] = "2024-02-29T23:59:59.125Z"
+    assert valid_osv_records([valid_timestamp])
+    withdrawn_summary, withdrawn_active, withdrawn_flag = summarize_osv_record(valid_timestamp, "attrs")
+    assert not withdrawn_active and withdrawn_flag
+    assert withdrawn_summary["withdrawn_status"] == "withdrawn"
+
+    for bad_withdrawn in (None, 7, [], "", "not-a-timestamp", "2024-02-30T00:00:00Z",
+                          "2024-01-01T00:00:00+00:00"):
+        bad_record = dict(fake_osv)
+        bad_record["withdrawn"] = bad_withdrawn
+        assert not valid_osv_records([bad_record])
+        bad_result, _ = query_osv_synthetic([json_response({"vulns": [bad_record]})])
+        assert bad_result["response_shapes"] == ["invalid_advisory_records"]
+        assert bad_result["failure_class"] == "MALFORMED_RESPONSE"
+        assert_unavailable(bad_result)
+
+    withdrawn_result, _ = query_osv_synthetic([
+        json_response({"vulns": [valid_timestamp]})
+    ])
+    assert withdrawn_result["disposition"] == "NOT_APPLICABLE_WITH_EVIDENCE"
+    assert withdrawn_result["coverage"] == "complete"
+
+    unrelated_record = {
+        "id": "OSV-TEST-OTHER",
+        "affected": [{"package": {"name": "other-package", "ecosystem": "PyPI"}}],
+    }
+    unrelated_result, _ = query_osv_synthetic([
+        json_response({"vulns": [unrelated_record]})
+    ])
+    assert unrelated_result["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert unrelated_result["disposition"] != "NO_KNOWN_MATCH_IN_CHECKED_SOURCES"
+    unrelated_withdrawn = dict(unrelated_record)
+    unrelated_withdrawn["withdrawn"] = "2024-02-29T23:59:59Z"
+    unrelated_withdrawn_result, _ = query_osv_synthetic([
+        json_response({"vulns": [unrelated_withdrawn]})
+    ])
+    assert unrelated_withdrawn_result["disposition"] == "INSUFFICIENT_EVIDENCE"
+    assert unrelated_withdrawn_result["advisories"][0]["withdrawn_status"] == "withdrawn"
+
+    boundary_cases = [
+        ([urllib.error.HTTPError(OSV_URL, 503, "synthetic", {}, None)], "HTTP_FAILURE"),
+        ([urllib.error.URLError(socket.gaierror("synthetic"))], "DNS_FAILURE"),
+        ([socket.timeout("synthetic")], "CONNECTION_TIMEOUT"),
+        ([urllib.error.HTTPError(OSV_URL, 302, "synthetic", {}, None)], "UNEXPECTED_REDIRECT"),
+    ]
+    for responses, expected_failure in boundary_cases:
+        failure_result, failure_opener = query_osv_synthetic(responses)
+        assert failure_result["failure_class"] == expected_failure
+        assert_unavailable(failure_result)
+        assert len(failure_opener.requests) == 1
+
+    invalid_content_type, _ = query_osv_synthetic([
+        FakeResponse(b"{}", {"Content-Type": "text/plain"})
+    ])
+    assert invalid_content_type["response_shapes"] == ["invalid_content_type"]
+    assert_unavailable(invalid_content_type)
+
+    oversized, oversized_opener = query_osv_synthetic([
+        FakeResponse(b"x" * (MAX_RESPONSE_BYTES + 1))
+    ])
+    assert oversized["failure_class"] == "RESPONSE_TOO_LARGE"
+    assert_unavailable(oversized)
+    assert len(oversized_opener.requests) == 1
+
+    expired_budget, expired_budget_opener = query_osv_synthetic(
+        [], QueryBudget(time.monotonic() - 1)
+    )
+    assert expired_budget["failure_class"] == "GLOBAL_TIME_BUDGET_EXHAUSTED"
+    assert_unavailable(expired_budget)
+    assert len(expired_budget_opener.requests) == 0
+
     opener = FakeOpener()
     response = request_json(OSV_URL, "POST", payload, opener)
     assert response.status == 200 and opener.timeout_seen == HTTP_TIMEOUT_SECONDS
@@ -1100,14 +1359,21 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run a sanitized exact-version advisory diagnostic.")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--verify-manifest", action="store_true")
-    parser.add_argument("--run", action="store_true")
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument("--run", action="store_true")
+    execution.add_argument("--run-osv-only", action="store_true")
     parser.add_argument("--requirements", default="validation/requirements-ci.txt")
     parser.add_argument("--source-revision", default="")
     args = parser.parse_args()
     try:
         if args.self_test:
             _self_test()
-            print(json.dumps({"static_synthetic_checks": "passed"}, sort_keys=True))
+            print(json.dumps({
+                "static_synthetic_checks": "passed",
+                "osv_response_shape_regressions": "passed",
+                "osv_withdrawn_field_regressions": "passed",
+                "osv_fail_closed_regressions": "passed",
+            }, sort_keys=True))
             return 0
         if args.verify_manifest:
             pins, digest = read_and_validate_manifest(Path(args.requirements))
@@ -1118,13 +1384,19 @@ def main() -> int:
             print(json.dumps(run_diagnostic(Path(args.requirements), args.source_revision),
                              indent=2, sort_keys=True, ensure_ascii=True))
             return 0
+        if args.run_osv_only:
+            print(json.dumps(run_diagnostic(Path(args.requirements), args.source_revision,
+                                            osv_only=True),
+                             indent=2, sort_keys=True, ensure_ascii=True))
+            return 0
         print(json.dumps({"error": "select_self_test_manifest_check_or_run"}, sort_keys=True))
         return 2
     except DiagnosticError as exc:
         allowed = {"manifest_unavailable", "manifest_encoding_invalid",
                    "manifest_line_not_exact_pin", "manifest_duplicate_pin",
                    "manifest_does_not_match_authorized_inventory",
-                   "source_revision_invalid", "installed_distribution_inventory_unavailable"}
+                   "source_revision_invalid", "installed_distribution_inventory_unavailable",
+                   "installed_validation_versions_mismatch"}
         code = str(exc) if str(exc) in allowed else "diagnostic_preflight_failed"
         print(json.dumps({"error": code}, sort_keys=True))
         return 2

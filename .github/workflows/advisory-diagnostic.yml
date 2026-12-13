@@ -3,7 +3,7 @@ name: Advisory diagnostic
 on:
   pull_request:
     types:
-      - opened
+      - synchronize
     branches:
       - main
     paths:
@@ -15,20 +15,31 @@ permissions:
 
 jobs:
   diagnostic:
-    if: github.event.pull_request.head.ref == 'audit/34-hosted-advisory-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.action == 'synchronize' && github.event.pull_request.number == 59 && github.event.pull_request.title == 'C22-PS-R2-R1: execute one OSV recovery' && github.event.pull_request.base.sha == '7eece7ddae9d41f201a70bf109dd3541d513e64b' && github.event.pull_request.head.ref == 'audit/34-hosted-advisory-diagnostic' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
+      ADVISORY_PREVIOUS_HEAD: df9b7e256e93501e3de8ae2c9824a9fb9f789c2e
+      ADVISORY_CORRECTION_SUBJECT: 'C22-PS-R2-R1: correct OSV response parsing'
       ADVISORY_SOURCE_REVISION: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Verify the one authorized correction commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$ADVISORY_SOURCE_REVISION"
+          test "$(git rev-parse HEAD^)" = "$ADVISORY_PREVIOUS_HEAD"
+          test "$(git show -s --format=%s HEAD)" = "$ADVISORY_CORRECTION_SUBJECT"
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 2
+          git diff --name-only HEAD^ HEAD | grep -Fxq '.github/workflows/advisory-diagnostic.yml'
+          git diff --name-only HEAD^ HEAD | grep -Fxq 'validation/check_dependency_advisories.py'
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.12.16'
-      - name: Check synthetic request and parsing contracts
+      - name: Run synthetic OSV contract regressions
         run: python validation/check_dependency_advisories.py --self-test
       - name: Verify the authorized exact requirements manifest
         run: python validation/check_dependency_advisories.py --verify-manifest --requirements validation/requirements-ci.txt
@@ -36,5 +47,5 @@ jobs:
         run: python -m venv .venv-advisory-diagnostic
       - name: Install only the pinned validation requirements
         run: .venv-advisory-diagnostic/bin/python -m pip install --disable-pip-version-check --no-cache-dir --quiet -r validation/requirements-ci.txt
-      - name: Capture the resolved graph and query public advisory sources once
-        run: .venv-advisory-diagnostic/bin/python validation/check_dependency_advisories.py --run --requirements validation/requirements-ci.txt --source-revision "$ADVISORY_SOURCE_REVISION"
+      - name: Query OSV once for the exact installed pins
+        run: .venv-advisory-diagnostic/bin/python validation/check_dependency_advisories.py --run-osv-only --requirements validation/requirements-ci.txt --source-revision "$ADVISORY_SOURCE_REVISION"
