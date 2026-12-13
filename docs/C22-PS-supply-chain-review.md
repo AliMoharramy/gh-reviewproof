@@ -1,3 +1,5 @@
+> **Current follow-up (2026-12-13):** Exact Python dependency checks are recorded in [C22-PS-R1 advisory verification](C22-PS-R1-advisory-verification.md) at reviewed base `0554e95a9e968bb5cc549a424c14b400de018bf0`. The current disposition is `C22_PS_R1_PARTIAL_EVIDENCE_READY`: PyPI's nine exact release records returned empty vulnerability arrays, while exact OSV/GitHub Advisory Database coverage and a retained full resolved graph remain unavailable. PR #56's Python 3.12.16 update and PR #57's Go 1.26.12 builder selection are merged and their exact-head CI succeeded. The Go 1.27.4 note and all other assessment details below remain historical evidence bound to their stated base; no broad clearance or release approval is implied.
+
 # C22-PS — Supply-Chain, Dependency and Toolchain Security Review
 
 **Assessment state:** `C22_PS_ADVISORY_VERIFICATION_INCOMPLETE`
