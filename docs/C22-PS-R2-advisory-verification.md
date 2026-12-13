@@ -1,3 +1,52 @@
+# C22-PS-R2-R1 — OSV parser recovery attempt
+
+- **Status:** `C22_PS_R2_R1_EXECUTION_BLOCKED`
+- **Owner authorization:** [Issue #34 authorization comment](https://github.com/AliMoharramy/gh-reviewproof/issues/34#issuecomment-7679642739)
+- **Approved base:** `7eece7ddae9d41f201a70bf109dd3541d513e64b`
+- **Required starting HEAD:** `df9b7e256e93501e3de8ae2c9824a9fb9f789c2e`
+- **Temporary correction commit:** [`c4b224f9b7d8d0dc05c6ec6cafffdf0aa320cc5f`](https://github.com/AliMoharramy/gh-reviewproof/commit/c4b224f9b7d8d0dc05c6ec6cafffdf0aa320cc5f), direct child of the required starting HEAD
+- **Hosted workflow record:** [run 49163894923](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49163894923), event `push`, conclusion `failure`; GitHub returned no jobs for the run
+- **Executed diagnostic source revision:** None. No hosted diagnostic step or OSV HTTP request ran.
+
+The correction commit contained the parser fix, synthetic regressions and a purpose-bound `pull_request` synchronize gate. GitHub recorded a failed push-event workflow run with no jobs. The intended OSV-only diagnostic never started, so the one-shot recovery could not be established as specified. No retry or second trigger was made. The temporary workflow and script were removed from the final PR diff in the cleanup commit.
+
+## Synthetic correction evidence
+
+Before the fix, a synthetic OSV `{}` response became `CHECK_UNAVAILABLE` / `MALFORMED_RESPONSE`, and a matching record without `withdrawn` was classified as `not_reported` and inactive. After the fix, `python validation/check_dependency_advisories.py --self-test` passed the response-shape, pagination, withdrawn-field, package-identity and fail-closed regression cases. It verified that `{}` and `{"vulns": []}` are complete empty results, token-only pages continue pagination, and malformed/incomplete responses cannot become no-match results. An absent `withdrawn` field is treated as not withdrawn; an RFC3339 UTC timestamp is accepted; explicit `null` and malformed values are rejected under the OSV schema contract. See the [OSV query API](https://google.github.io/osv.dev/post-v1-query/) and [OSV schema](https://ossf.github.io/osv-schema/).
+
+The local checks also passed:
+
+- `python validation/check_dependency_advisories.py --verify-manifest --requirements validation/requirements-ci.txt` — 9 exact pins; local Windows raw-byte manifest SHA-256 `203bd1cde9a79cbaf9cec48fe37cdaa63d0a9eddaa36bc53eb81e31ada5c53f8`.
+- In-memory Python syntax compilation — passed.
+- Workflow guard static checks — passed.
+- `git diff --check` — passed on the final documentation diff.
+
+`python -m py_compile` could not create `validation\\__pycache__` on this Windows worktree and returned `[WinError 5] Access is denied`; the in-memory syntax compilation passed. The manifest itself was not changed. The historical hosted Linux manifest digest remains `126bea7e4244a7147953f1b2a72b221108237c21e43bb90516a7a3003d938428`.
+
+## OSV package dispositions after the blocked recovery
+
+No new source result was collected. Each package retains its historical OSV `CHECK_UNAVAILABLE` disposition because the original nine HTTP 200 response bodies were not retained and the recovery query did not execute.
+
+| Package | Exact version | New recovery result | Retained historical OSV disposition |
+| --- | --- | --- | --- |
+| attrs | 26.1.0 | Not queried | `CHECK_UNAVAILABLE` |
+| jsonschema | 4.26.0 | Not queried | `CHECK_UNAVAILABLE` |
+| jsonschema-specifications | 2025.9.1 | Not queried | `CHECK_UNAVAILABLE` |
+| referencing | 0.37.0 | Not queried | `CHECK_UNAVAILABLE` |
+| rpds-py | 2026.6.3 | Not queried | `CHECK_UNAVAILABLE` |
+| rfc3339-validator | 0.1.4 | Not queried | `CHECK_UNAVAILABLE` |
+| rfc3987 | 1.3.8 | Not queried | `CHECK_UNAVAILABLE` |
+| six | 1.17.0 | Not queried | `CHECK_UNAVAILABLE` |
+| typing-extensions | 4.15.0 | Not queried | `CHECK_UNAVAILABLE` |
+
+The historical diagnostic [run 49152497504](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49152497504) remains unchanged: 9 completed GitHub-reviewed queries, 9 completed GitHub-unreviewed queries, 9 completed PyPI queries, and 9 unavailable OSV queries. The failed run 49163894923 is a workflow record without a diagnostic job; it does not add a second advisory diagnostic execution or alter historical evidence.
+
+Private reporting remains owner-controlled and unresolved under #37. Artifact integrity remains separate and unassessed under #55. Issue #34 stays open. This record does not claim blanket vulnerability clearance, private reporting acceptance, or release approval.
+
+---
+
+The original historical R2 snapshot follows with its results preserved. Its dated authorization and trigger statements describe the state at that time; the later authorization and blocked recovery are recorded above.
+
 # C22-PS-R2 - Hosted Exact-Version Advisory Verification
 
 - **Disposition:** C22_PS_R2_PARTIAL_EVIDENCE_READY
