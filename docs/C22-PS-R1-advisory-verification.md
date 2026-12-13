@@ -1,10 +1,10 @@
 # C22-PS-R1 — Exact Dependency Advisory Assessment
 
-**Disposition:** `C22_PS_R1_PARTIAL_EVIDENCE_READY`  
-**Assessment timestamp:** 2026-12-13 19:22 Asia/Tehran (2026-12-13 15:52 UTC)  
-**Repository identity:** `github.com/AliMoharramy/gh-reviewproof`  
-**Reviewed base:** `0554e95a9e968bb5cc549a424c14b400de018bf0` (`main`)  
-**Reviewed tree:** `b7f4785dabc35e985e4367e7ded5184c93b7d549`  
+- **Disposition:** `C22_PS_R1_PARTIAL_EVIDENCE_READY`
+- **Assessment timestamp:** 2026-12-13 19:22 Asia/Tehran (2026-12-13 15:52 UTC)
+- **Repository identity:** `github.com/AliMoharramy/gh-reviewproof`
+- **Reviewed base:** `0554e95a9e968bb5cc549a424c14b400de018bf0` (`main`)
+- **Reviewed tree:** `b7f4785dabc35e985e4367e7ded5184c93b7d549`
 **Scope:** Exact Python release metadata and the current revision-bound dependency/toolchain inventory. This evidence does not grant C22 acceptance, release approval, or blanket advisory clearance.
 
 ## Decision
