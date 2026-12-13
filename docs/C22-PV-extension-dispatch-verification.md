@@ -97,10 +97,10 @@ It exited 0; all six cases passed: help, version, missing command, unknown comma
 
 The original two Windows dispatch attempts are retained and were not rerun. The sanitized execution JSON stores the process exit and stderr summary in separate fields; the earlier evidence note also records the stderr prefix. Full raw stderr bytes are not retained in the JSON record.
 
-| Attempt | Command | Signed process exit | Unsigned 32-bit hex | Elapsed | Stdout | Retained stderr summary |
+| Attempt | Command | Signed process exit | Unsigned 32-bit hex | Elapsed | Stdout | Separate stderr evidence |
 | --- | --- | ---: | --- | ---: | --- | --- |
-| Initial restricted environment | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 512 ms | Empty | `NtCreateDirectoryObject(...): 0xC0000022` (access denied) |
-| Corrected `PATHEXT=.EXE` | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 461 ms | Empty | `NtCreateDirectoryObject(...): 0xC0000022` (access denied) |
+| Initial restricted environment | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 512 ms | Empty | Prefix: `NtCreateDirectoryObject(...): 0xC0000022`; JSON summary: `Git Bash NtCreateDirectoryObject access denied` |
+| Corrected `PATHEXT=.EXE` | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 461 ms | Empty | Prefix: `NtCreateDirectoryObject(...): 0xC0000022`; JSON summary: `Git Bash NtCreateDirectoryObject access denied` |
 
 The earlier note incorrectly mapped the signed process exit `-1073741502` to `0xC0000022`. Its exact unsigned 32-bit representation is `0xC0000142`. The retained JSON `status` field and the earlier stderr note record `0xC0000022` separately from the signed process exit; `0xC0000022` would be signed `-1073741790`, so it is not the process exit. The stderr prefix `NtCreateDirectoryObject(...): 0xC0000022` is the separately observed Git Bash access-denied diagnostic (the JSON summarizes it as `Git Bash NtCreateDirectoryObject access denied`). That diagnostic is confirmed, but the full stderr is not in the sanitized JSON, and the observations do not establish why access was denied or the causal root of the process termination.
 
@@ -120,6 +120,7 @@ Upstream references: [manager.go, install and dispatch](https://github.com/cli/c
 - `Get-Command sh.exe -All` found only `C:\msys64\usr\bin\sh.exe` on the current PATH. The already-attempted Windows host is not a healthy alternate environment for this dispatch.
 - The accessible Codex Cloud listing showed the repo-specific `gh-reviewproof` environment as not runnable. The default configuration was marked runnable but had no repository attached and no command-execution interface available in this task. Existing PR CI is a completed build/verify run, not an interactive runner; no workflow changes are allowed.
 - No separately permitted Linux environment, usable WSL distribution, or healthy native Windows environment was available. Execution recovery stopped here: no Linux build or dispatch was attempted, and the original Windows attempts remain retained.
+
 ## Isolation and cleanup
 
 - All actual GitHub CLI task processes used a freshly constructed restricted environment with temporary profile paths; no authentication token variables were included.
