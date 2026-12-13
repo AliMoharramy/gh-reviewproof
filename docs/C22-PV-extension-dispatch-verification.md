@@ -2,7 +2,7 @@
 
 Recorded: 2026-12-13
 Task: C22-PV / [issue #31](https://github.com/AliMoharramy/gh-reviewproof/issues/31)
-Status: `C22_PV_EXECUTION_APPROVAL_BLOCKED`
+Status: `C22_PV_R1_PARTIAL_EVIDENCE_READY` (dispatch recovery remains blocked)
 
 ## Scope
 
@@ -93,17 +93,33 @@ It exited 0; all six cases passed: help, version, missing command, unknown comma
 - Non-sensitive metadata for the ordinary GitHub CLI profile was identical before and after registration. No profile contents or credential values were read.
 - A supplemental `gh extension list` invocation exited 4 with `gh: To use GitHub CLI in automation, set the GH_TOKEN environment variable.` No token was supplied or retrieved. Registration was verified from the isolated profile entry.
 
-## GitHub CLI dispatch
+## GitHub CLI dispatch (retained Windows attempts)
 
-The required local dispatch was attempted as `gh reviewproof --help` through the installed `gh.exe`, with a 15-second process bound and the isolated profile. The first attempt used the restricted environment without `PATHEXT`; the corrected retry supplied `PATHEXT=.EXE`. Both stopped before ReviewProof output:
+The original two Windows dispatch attempts are retained and were not rerun. The sanitized execution record stores a signed process exit code and a separate stderr summary; it does not preserve the raw stderr bytes.
 
-| Attempt | Exit | Elapsed | Result |
-| --- | ---: | ---: | --- |
-| Initial restricted environment | `-1073741502` (`0xC0000022`) | 512 ms | Git Bash failed to create an MSYS named object; Windows returned access denied. |
-| Corrected Windows executable suffix | `-1073741502` (`0xC0000022`) | 461 ms | Same Git Bash named-object access denial. |
+| Attempt | Command | Signed process exit | Unsigned 32-bit hex | Elapsed | Stdout | Retained stderr summary |
+| --- | --- | ---: | --- | ---: | --- | --- |
+| Initial restricted environment | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 512 ms | Empty | `Git Bash NtCreateDirectoryObject access denied` |
+| Corrected `PATHEXT=.EXE` | `gh reviewproof --help` | `-1073741502` | `0xC0000142` | 461 ms | Empty | `Git Bash NtCreateDirectoryObject access denied` |
 
-Both attempts had empty stdout. Git Bash stderr began with `NtCreateDirectoryObject(\\BaseNamedObjects\\msys-2.0...): 0xC0000022`. The failure occurred before the ReviewProof executable produced output, so installed-executable dispatch identity and output equivalence could not be confirmed. Following the task stop condition, `gh reviewproof --version` was not run after the dispatch blocker.
+The earlier note incorrectly mapped the signed process exit `-1073741502` to `0xC0000022`. Its exact unsigned 32-bit representation is `0xC0000142`. The retained JSON also has a `status` field of `0xC0000022`, which conflicts with the process exit; `0xC0000022` would be signed `-1073741790`. Because raw stderr was not retained, that `status` field cannot be confirmed as a stderr diagnostic or as the underlying API status. The independently retained stderr summary reports an `NtCreateDirectoryObject` access-denied diagnostic, but the exact text/value and its causal relationship to the process exit are not established.
 
+No ReviewProof stdout was observed, so installed-executable dispatch identity and output equivalence remain unverified. The required `gh reviewproof --version` dispatch was not attempted after the original stop condition. These observations do not establish a ReviewProof production-code defect or a confirmed root cause. No further attempt was made in the blocked Windows environment.
+
+## Upstream dispatch path (`gh` v2.106.1)
+
+The installed version recorded for the original run was GitHub CLI `2.106.1`. Its supported `gh extension install .` path is a local install. In the pinned upstream source, `InstallLocal` creates a symlink or equivalent local registration; the manager recognizes either a symlink or a Windows path-record file as `LocalKind`. Only `BinaryKind` satisfies `IsBinary`. The retained registration record points to the checkout, but does not preserve the registration entry's file type; both supported local forms are classified as `LocalKind`.
+
+For Windows dispatch, `Dispatch` runs `sh.exe` for any non-`BinaryKind` extension. It finds `sh.exe` and invokes the wrapper `sh.exe -c 'command "$@"' -- <extension-executable> ...`. Therefore the registered local extension follows the `sh.exe` path on this Windows host. This confirms the applicable upstream dispatch route, but does not identify the cause of the observed process exit or imply a ReviewProof defect. The GitHub CLI manager was not modified.
+
+Upstream references: [manager.go, install and dispatch](https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/extension/manager.go#L88-L130), [manager.go, local-kind recognition](https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/extension/manager.go#L142-L182), [extension.go, kind definitions](https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/extension/extension.go#L18-L55), and [gh extension install manual](https://cli.github.com/manual/gh_extension_install).
+
+## R1 authorized environment check
+
+- The host used for the retained run is Windows `10.0.26300`, amd64. `wsl.exe` is present, but the read-only `wsl.exe --list --quiet` check returned `Access is denied` / `Wsl/E_ACCESSDENIED`. No WSL settings or security controls were changed, and no retry was made.
+- `Get-Command sh.exe -All` found only `C:\msys64\usr\bin\sh.exe` on the current PATH. The already-attempted Windows host is not a healthy alternate environment for this dispatch.
+- The accessible Codex Cloud listing showed the repo-specific `gh-reviewproof` environment as not runnable. The default configuration was marked runnable but had no repository attached and no command-execution interface available in this task. Existing PR CI is a completed build/verify run, not an interactive runner; no workflow changes are allowed.
+- No separately permitted Linux environment, usable WSL distribution, or healthy native Windows environment was available. Execution recovery stopped here: no Linux build or dispatch was attempted, and the original Windows attempts remain retained.
 ## Isolation and cleanup
 
 - All actual GitHub CLI task processes used a freshly constructed restricted environment with temporary profile paths; no authentication token variables were included.
@@ -118,8 +134,8 @@ Both attempts had empty stdout. Git Bash stderr began with `NtCreateDirectoryObj
 | --- | --- |
 | Build approved clean source, inspect VCS metadata, locally register | Build and registration passed; source revision and binary hash recorded. |
 | Existing offline CLI smoke | All six direct-executable cases passed on the approved source SHA. |
-| Run actual `gh reviewproof --help` and `--version` dispatch | Help dispatch blocked by Windows access denial in Git Bash; version dispatch not run under the stop condition. |
+| Run actual `gh reviewproof --help` and `--version` dispatch | Two retained Windows help attempts exited `-1073741502` (`0xC0000142`); no usable alternate environment was available, so neither command has successful dispatch evidence. |
 | Verify ordinary profile unchanged and clean owned temporary resources | Metadata remained unchanged; task-owned profiles/artifacts were cleaned. |
 | Record outcomes and distinguish install types | Recorded here. Published-release installation and native authenticated inspection remain unverified. |
 
-The local evidence does not establish successful GitHub CLI dispatch, published-release installation, native authentication behavior, C21 completion, formal C22 acceptance, or release readiness.
+The local evidence does not establish successful GitHub CLI dispatch on Windows or Linux, published-release installation, native authenticated behavior, C21 completion, formal C22 acceptance, or release readiness. `C22_PV_R1_PARTIAL_EVIDENCE_READY` means the evidence correction and upstream-path analysis are ready for independent review; dispatch recovery remains blocked pending an already-authorized execution environment.
