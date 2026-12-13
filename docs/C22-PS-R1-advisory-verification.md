@@ -94,5 +94,5 @@ Follow-up remains bounded to: (1) obtain exact OSV and GitHub Advisory Database 
 - [PyPI JSON API documentation](https://docs.pypi.org/api/json/) and the nine version-specific release URLs in the table.
 - [OSV exact-version query API](https://google.github.io/osv.dev/post-v1-query/) and [OSV data sources](https://google.github.io/osv.dev/data/). No successful exact query response was obtained.
 - [GitHub Advisory Database](https://github.com/advisories). Dynamic query results were not readable during this assessment.
-- [ADR-020](../docs/ADR.md) for the `--no-refresh` feature floor.
+- [ADR-020](ADR.md) for the `--no-refresh` feature floor.
 - [Issue #37](https://github.com/AliMoharramy/gh-reviewproof/issues/37), [issue #42](https://github.com/AliMoharramy/gh-reviewproof/issues/42), and [issue #55](https://github.com/AliMoharramy/gh-reviewproof/issues/55) for separate owner-controlled work.
