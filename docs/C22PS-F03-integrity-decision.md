@@ -199,3 +199,66 @@ CI evidence: [workflow run 49240270408](https://github.com/AliMoharramy/gh-revie
 ### Acceptance boundary
 
 This authorization is for the bounded CI-specific implementation and a draft PR only. It is not final artifact-integrity or release acceptance. Issue #55 remains open; no merge, release, OSV rerun, or formal C22/C21 closure is authorized. The exact three-wheel provenance exception does not extend to other artifacts. Available attestations remain cryptographically unverified under current permitted tooling; issue #34 advisory coverage remains separate.
+
+
+## C22PS-F03-R1 evidence — 2026-12-14
+
+This section records the bounded R1 follow-up. The planning and original F03 implementation records above remain historical and unchanged.
+
+### Entry, scope, and corrected revision
+
+- Independent findings R1-01 and R1-02 were read from issue #55. The existing draft PR #62 remained open at required starting head `4af7942d0d6fdc17a2d05e481617611da6dd829b`, based on approved `4424abc209761064d822e8118dbf8cbe70c81eca`. Issue #55 remains open.
+- R1 changed only `.github/workflows/ci.yml` and this evidence note. The canonical manifest `validation/requirements-ci.txt` remains byte-for-byte unchanged (blob `a1b65319d5a255c6d095bab436796aa2cc922dc8`); the CI hash lock `validation/requirements-ci-linux-x86_64-py312.txt` was not changed by R1 (blob `cbff2d5304f079ebf1287e2012e4eabb82215d31`). No digest was regenerated.
+- Corrected R1 workflow revision: `b8b1385a6d743af2e613fda1bbbbaa6a90dddce3`. Its exact [PR-head run 49256197090](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49256197090) passed all six jobs, including the [verify job logs](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49256197090/job/151538365142).
+
+### Environment guard and task-owned isolation
+
+Before artifact acquisition, the verify job now fails closed unless GitHub reports Linux / X64 and the active interpreter reports Linux, x86_64, CPython 3.12.16. The hosted run recorded `runner=Linux/X64; Python=cpython 3.12.16; machine=x86_64`. Six synthetic guard cases rejected a Windows runner, ARM64 runner, Darwin, aarch64, PyPy, and CPython 3.12.15.
+
+The job creates a unique `mktemp -d` root directly under the canonical `RUNNER_TEMP`, scoped by GitHub run ID and attempt. The venv, wheelhouse, pip reports, synthetic fixtures, and CLI executable all live beneath that root. The venv's `pyvenv.cfg` says `include-system-site-packages = false`; runtime checks confirmed `site.ENABLE_USER_SITE is False` and found no external site-packages on `sys.path`. All existing verify-job Python validation continues through this venv interpreter. Pip configuration is cleared and set to `/dev/null`; wheel acquisition uses only official PyPI, and both production and synthetic installs are offline with `--no-index` and a single local `--find-links` directory.
+
+The setup step has a failure trap. A final `if: always()` cleanup validates the canonical direct-child path, run-specific prefix, and owner marker before removing only that root. Synthetic cleanup tests created distinct roots, confirmed that an unowned directory was rejected with exit 64 while its sentinel remained, and confirmed that deleting one task-owned test root preserved its peer and the primary root. The successful run removed the primary root. The intermediate failure run 49254779148 also executed the cleanup step successfully, demonstrating cleanup after a failed validation step.
+
+### Synthetic install-path regressions
+
+The four existing local-only pip-download rejections and all seven manifest-parity rejection cases remain in place. R1 adds five actual offline `pip install` cases, each in a fresh venv verified to exclude system/user site-packages. Each install uses the production flags and the exact printed, fully expanded command is retained in the [verify job log](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49256197090/job/151538365142):
+
+```text
+<case-venv>/bin/python -m pip --disable-pip-version-check install --report <case>/install-report.json --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links <task-root>/.../wheels -r <case>/requirements.txt
+```
+
+| Install case | Exit | Observed pip result |
+| --- | ---: | --- |
+| Positive control, matching wheel hash | 0 | Installed `synthetic-install-positive==1.0`; install report matched its local file URL and SHA-256, and `pip inspect` found it in the fresh venv. |
+| Incorrect hash | 1 | `ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE`. |
+| Missing hash | 1 | `ERROR: Hashes are required in --require-hashes mode`. |
+| Unlisted transitive dependency | 1 | Same required-hash error; pip's detail line identified `synthetic-install-dependency==1.0` as missing a listed hash. |
+| Sdist-only candidate | 1 | `ERROR: No matching distribution found for synthetic-sdist-only==1.0`; backend marker remained absent. |
+
+The preserved download cases also returned exit 1 for wrong hash, missing hash, unlisted dependency, and sdist-only candidate, with the corresponding pip error lines recorded in the job log; both sdist cases confirmed the backend marker was absent. All synthetic commands used only local wheels/sdist, `--no-index`, and `--find-links`; no network, package index, credential, or external test dependency was involved.
+
+Two intermediate R1 runs refined the expected reason assertions. The first log review caught that a broad `hash` substring could match a temporary path. The next run exposed pip 25.0.1's actual unlisted-dependency wording: it reports the required-hash error plus a package-specific missing-hash detail line. The final assertions now require the exact `ERROR:` reason line and, for the transitive case, the package detail line. Run 49254779148 failed only because the assertion expected different wording; its cleanup passed. The corrected exact-head run 49256197090 passed.
+
+### Wheel byte-size and installed-artifact receipts
+
+The successful exact-head run logged matching download and installed-artifact filenames, sizes, and SHA-256 values for all nine approved wheels. The size is the observed archive byte count.
+
+| Package | Wheel filename | Size (bytes) | SHA-256 |
+| --- | --- | ---: | --- |
+| attrs 26.1.0 | `attrs-26.1.0-py3-none-any.whl` | 67548 | `c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309` |
+| jsonschema 4.26.0 | `jsonschema-4.26.0-py3-none-any.whl` | 90630 | `d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce` |
+| jsonschema-specifications 2025.9.1 | `jsonschema_specifications-2025.9.1-py3-none-any.whl` | 18437 | `98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe` |
+| referencing 0.37.0 | `referencing-0.37.0-py3-none-any.whl` | 26766 | `381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231` |
+| rpds-py 2026.6.3 | `rpds_py-2026.6.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl` | 366189 | `ecabd69db66de867690f9797f2f8fa27ba501bbc24540cbdbdc649cd15888ba6` |
+| rfc3339-validator 0.1.4 | `rfc3339_validator-0.1.4-py2.py3-none-any.whl` | 3490 | `24f6ec1eda14ef823da9e36ec7113124b39c04d50a4d3d3a3c2859577e7791fa` |
+| rfc3987 1.3.8 | `rfc3987-1.3.8-py2.py3-none-any.whl` | 13377 | `10702b1e51e5658843460b189b185c0366d2cf4cff716f13111b0ea9fd2dce53` |
+| six 1.17.0 | `six-1.17.0-py2.py3-none-any.whl` | 11050 | `4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274` |
+| typing-extensions 4.15.0 | `typing_extensions-4.15.0-py3-none-any.whl` | 44614 | `f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548` |
+
+The final install receipt set matched all nine local wheel filenames, sizes, and lock hashes. `pip inspect` reported exactly nine validation packages plus its pip bootstrap (`25.0.1`); `pip check` passed.
+
+### Hosted gates and boundary
+
+Run 49256197090 passed all six jobs. The verify job passed 58 Python tests, schema and format canaries, gofmt across 119 tracked Go files, `go test ./...`, `go vet ./...`, `go test -race ./...`, `go build ./...`, `go mod verify`, all six native Linux offline CLI smoke cases, and task-root cleanup. All five existing cross-build jobs passed. The workflow triggers, repository permissions, action pins, toolchain versions, checkout credential controls, regression gates, and cross-build definitions are unchanged.
+
+**R1 status: `C22PS_F03_R1_READY_FOR_INDEPENDENT_REVIEW`.** Issue #55 and draft PR #62 remain open. The six available PyPI provenance statements remain cryptographically unverified with the permitted tooling; the owner-approved exception remains limited to the same three exact legacy wheels. No advisory rerun, verifier/dependency addition, merge, release, or formal C21/C22 closure was performed.
