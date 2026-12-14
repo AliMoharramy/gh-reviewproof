@@ -1,0 +1,507 @@
+name: C22-PN-R1 native offline diagnostic
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - .github/workflows/native-smoke-diagnostic.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native-smoke:
+    name: ${{ matrix.goos }}/${{ matrix.goarch }} on ${{ matrix.runner }}
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'audit/32-native-hosted-matrix' &&
+      github.event.pull_request.base.sha == '09f341a10fc2c83fb333890008ffdb20e3253a99' &&
+      github.run_attempt == 1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            shell: python3 -B {0}
+            goos: linux
+            goarch: amd64
+            runner_arch: X64
+            machine_arch: amd64
+            artifact: gh-reviewproof-linux-amd64
+          - runner: ubuntu-24.04-arm
+            shell: python3 -B {0}
+            goos: linux
+            goarch: arm64
+            runner_arch: ARM64
+            machine_arch: arm64
+            artifact: gh-reviewproof-linux-arm64
+          - runner: windows-2025
+            shell: python -B {0}
+            goos: windows
+            goarch: amd64
+            runner_arch: X64
+            machine_arch: amd64
+            artifact: gh-reviewproof-windows-amd64.exe
+          - runner: macos-15-intel
+            shell: python3 -B {0}
+            goos: darwin
+            goarch: amd64
+            runner_arch: X64
+            machine_arch: amd64
+            artifact: gh-reviewproof-darwin-amd64
+          - runner: macos-15
+            shell: python3 -B {0}
+            goos: darwin
+            goarch: arm64
+            runner_arch: ARM64
+            machine_arch: arm64
+            artifact: gh-reviewproof-darwin-arm64
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOPROXY: off
+      GOSUMDB: off
+      GOWORK: off
+    steps:
+      - name: Checkout the immutable approved product source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 09f341a10fc2c83fb333890008ffdb20e3253a99
+          persist-credentials: false
+      - name: Set up Go 1.26.12
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Set up CPython 3.12.16
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12.16'
+      - name: Verify native source, build, and run offline smoke
+        timeout-minutes: 8
+        shell: ${{ matrix.shell }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import platform
+          import subprocess
+          import sys
+          import textwrap
+          from pathlib import Path
+
+          SOURCE_SHA = "09f341a10fc2c83fb333890008ffdb20e3253a99"
+          SOURCE_TREE = "f0d473fef79e04ac3f7d2e657d3f75ebd2bcfac3"
+          TOOL_ENV = dict(os.environ)
+          for key in list(TOOL_ENV):
+              upper = key.upper()
+              if "TOKEN" in upper or upper.startswith(("GH_", "GITHUB_", "ACTIONS_")):
+                  TOOL_ENV.pop(key)
+
+          def emit(label, value):
+              print(label + ": " + json.dumps(value, sort_keys=True))
+
+          def command(args, cwd, timeout, env=TOOL_ENV):
+              print("Command: " + json.dumps([str(value) for value in args]))
+              result = subprocess.run(
+                  args,
+                  cwd=cwd,
+                  env=env,
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  timeout=timeout,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  print(
+                      "Command failed: exit=" + str(result.returncode)
+                      + " stdout_chars=" + str(len(result.stdout))
+                      + " stderr_chars=" + str(len(result.stderr))
+                  )
+                  if result.stderr:
+                      print("Command stderr:\n" + result.stderr)
+                  raise RuntimeError("bounded command failed")
+              return result.stdout
+
+          def normalized_os(raw):
+              value = raw.lower()
+              return {"macos": "darwin", "windows": "windows", "linux": "linux"}.get(value, value)
+
+          def normalized_arch(raw):
+              value = raw.lower()
+              if value in ("x64", "amd64", "x86_64"):
+                  return "amd64"
+              if value in ("arm64", "aarch64"):
+                  return "arm64"
+              return value
+
+          def owned_temp_root():
+              temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+              run_id = os.environ["C22PN_RUN_ID"]
+              attempt = os.environ["C22PN_RUN_ATTEMPT"]
+              goos = os.environ["C22PN_EXPECTED_GOOS"]
+              goarch = os.environ["C22PN_EXPECTED_GOARCH"]
+              root = temp / ("c22pn-r1-" + run_id + "-" + attempt + "-" + goos + "-" + goarch)
+              marker_text = (
+                  "C22-PN-R1\n" + run_id + "\n" + attempt + "\n"
+                  + goos + "/" + goarch + "\n" + SOURCE_SHA + "\n"
+              )
+              return temp, root, marker_text
+
+          def verify():
+              repo = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
+              expected_goos = os.environ["C22PN_EXPECTED_GOOS"]
+              expected_goarch = os.environ["C22PN_EXPECTED_GOARCH"]
+              run_id = os.environ["C22PN_RUN_ID"]
+              attempt = os.environ["C22PN_RUN_ATTEMPT"]
+              temp, root, marker_text = owned_temp_root()
+              if root.exists() or root.is_symlink():
+                  raise RuntimeError("task-owned temporary path already exists; refusing reuse")
+              root.mkdir(mode=0o700)
+              (root / ".c22pn-r1-owner").write_text(marker_text, encoding="utf-8")
+
+              emit(
+                  "Revision identity",
+                  {
+                      "workflow_execution_sha": os.environ["C22PN_WORKFLOW_REVISION"],
+                      "pull_request": os.environ["C22PN_PR_NUMBER"],
+                      "pull_request_head_sha": os.environ["C22PN_PR_HEAD_SHA"],
+                      "pull_request_base_sha": os.environ["C22PN_PR_BASE_SHA"],
+                      "checked_out_product_source_sha": os.environ["C22PN_SOURCE_SHA"],
+                      "expected_source_tree": os.environ["C22PN_SOURCE_TREE"],
+                      "diagnostic_run_attempt": attempt,
+                  },
+              )
+              if os.environ["C22PN_PR_BASE_SHA"] != SOURCE_SHA:
+                  raise RuntimeError("pull request base SHA did not match the authorized source")
+              if os.environ["C22PN_SOURCE_SHA"] != SOURCE_SHA or os.environ["C22PN_SOURCE_TREE"] != SOURCE_TREE:
+                  raise RuntimeError("workflow source constants did not match the authorization")
+
+              machine = platform.machine()
+              actual_os = normalized_os(platform.system())
+              actual_machine = normalized_arch(machine)
+              runner_os = normalized_os(os.environ.get("RUNNER_OS", ""))
+              runner_arch = normalized_arch(os.environ.get("RUNNER_ARCH", ""))
+              expected_runner_arch = normalized_arch(os.environ["C22PN_EXPECTED_RUNNER_ARCH"])
+              if (actual_os, runner_os, actual_machine, runner_arch) != (
+                  expected_goos, expected_goos, expected_goarch, expected_runner_arch
+              ):
+                  raise RuntimeError("host OS or runner-reported architecture did not match the native target")
+              if actual_machine != os.environ["C22PN_EXPECTED_MACHINE_ARCH"]:
+                  raise RuntimeError("native machine architecture did not match the approved target")
+              if os.environ.get("GOOS") or os.environ.get("GOARCH"):
+                  raise RuntimeError("foreign or explicit GOOS/GOARCH overrides are not permitted")
+
+              expected_environment = {
+                  "GOTOOLCHAIN": "local",
+                  "CGO_ENABLED": "0",
+                  "GOPROXY": "off",
+                  "GOSUMDB": "off",
+                  "GOWORK": "off",
+              }
+              for name, value in expected_environment.items():
+                  if os.environ.get(name) != value:
+                      raise RuntimeError(name + " did not match the approved offline build setting")
+
+              commit = command(["git", "rev-parse", "HEAD"], repo, 15).strip()
+              tree = command(["git", "rev-parse", "HEAD^{tree}"], repo, 15).strip()
+              status = command(["git", "status", "--porcelain", "--untracked-files=all"], repo, 15)
+              if commit != SOURCE_SHA or tree != SOURCE_TREE or status:
+                  raise RuntimeError("product source revision, tree, or cleanliness check failed")
+
+              go_version = command(["go", "version"], repo, 15).strip()
+              go_env_lines = command(
+                  ["go", "env", "GOOS", "GOARCH", "CGO_ENABLED", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GOWORK", "GOVERSION"],
+                  repo,
+                  15,
+              ).splitlines()
+              if len(go_env_lines) != 8:
+                  raise RuntimeError("go env returned an unexpected number of values")
+              compiler = dict(
+                  zip(
+                      ("GOOS", "GOARCH", "CGO_ENABLED", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GOWORK", "GOVERSION"),
+                      go_env_lines,
+                  )
+              )
+              if (
+                  not go_version.startswith("go version go1.26.12 ")
+                  or compiler["GOOS"] != expected_goos
+                  or compiler["GOARCH"] != expected_goarch
+                  or compiler["CGO_ENABLED"] != "0"
+                  or compiler["GOTOOLCHAIN"] != "local"
+                  or compiler["GOPROXY"] != "off"
+                  or compiler["GOSUMDB"] != "off"
+                  or compiler["GOWORK"] != "off"
+                  or compiler["GOVERSION"] != "go1.26.12"
+              ):
+                  raise RuntimeError("Go compiler identity or effective native build environment did not match")
+              if sys.implementation.name != "cpython" or sys.version_info[:3] != (3, 12, 16):
+                  raise RuntimeError("Python did not match the approved CPython 3.12.16 toolchain")
+
+              emit(
+                  "Native runner identity",
+                  {
+                      "runner_label": os.environ["C22PN_RUNNER_LABEL"],
+                      "runner_os": os.environ.get("RUNNER_OS"),
+                      "runner_arch": os.environ.get("RUNNER_ARCH"),
+                      "platform_system": platform.system(),
+                      "machine_architecture": machine,
+                      "normalized_native_target": expected_goos + "/" + expected_goarch,
+                      "no_emulator_or_cross_target_override_added_by_workflow": True,
+                      "provider_hypervisor_implementation_independently_attested": False,
+                  },
+              )
+              emit("Toolchain identity", {"go_version": go_version, "go_env": compiler})
+              emit(
+                  "Python identity",
+                  {"implementation": sys.implementation.name, "version": platform.python_version()},
+              )
+              emit("Source cleanliness", {"revision": commit, "tree": tree, "git_status": "clean"})
+
+              artifact = root / os.environ["C22PN_EXPECTED_ARTIFACT"]
+              build_command = ["go", "build", "-trimpath", "-o", str(artifact), "."]
+              command(build_command, repo, 180)
+              if not artifact.is_file() or artifact.stat().st_size <= 0:
+                  raise RuntimeError("native executable was missing or empty after build")
+              size_before = artifact.stat().st_size
+              digest_before = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              if artifact.name != os.environ["C22PN_EXPECTED_ARTIFACT"]:
+                  raise RuntimeError("native executable name did not match the approved target")
+              emit(
+                  "Build receipt",
+                  {
+                      "command": build_command,
+                      "source_revision": commit,
+                      "source_clean": True,
+                      "native_target": expected_goos + "/" + expected_goarch,
+                      "compiler": go_version,
+                      "CGO_ENABLED": compiler["CGO_ENABLED"],
+                      "artifact": artifact.name,
+                      "size_bytes": size_before,
+                      "sha256_before_smoke": digest_before,
+                  },
+              )
+
+              module = command(
+                  ["go", "version", "-m", str(artifact)], repo, 15
+              )
+              print("go version -m output:\n" + module.rstrip())
+              if "vcs.revision=" + SOURCE_SHA not in module or "vcs.modified=false" not in module:
+                  raise RuntimeError("go version -m did not contain the exact clean VCS identity")
+
+              header_command = [
+                  sys.executable,
+                  "-B",
+                  "validation/verify_cross_build_artifact.py",
+                  "--path",
+                  str(artifact),
+                  "--goos",
+                  expected_goos,
+                  "--goarch",
+                  expected_goarch,
+              ]
+              header_result = command(header_command, repo, 15)
+              print(
+                  "Target-header verification: PASS; unchanged helper checked the artifact name and target header. "
+                  "Its message states it did not execute the binary; native execution is recorded by the separate smoke cases."
+              )
+              print("Unchanged header helper output: " + json.dumps(header_result.strip()))
+
+              smoke_path = repo / "validation" / "check_cli_smoke.py"
+              receipt_path = root / "smoke-receipts.jsonl"
+              hook_path = root / "sitecustomize.py"
+              hook_source = textwrap.dedent(
+                  r"""
+                  import json
+                  import os
+                  import subprocess
+
+                  receipt_path = os.environ["C22PN_SMOKE_RECEIPT"]
+                  original_run = subprocess.run
+
+                  def record(args, **kwargs):
+                      argv = [str(value) for value in args]
+                      receipt = {"command": argv}
+                      failure = None
+                      try:
+                          result = original_run(args, **kwargs)
+                      except (OSError, subprocess.TimeoutExpired) as error:
+                          failure = error
+                          receipt.update(
+                              {
+                                  "observed_exit_code": None,
+                                  "error": type(error).__name__,
+                                  "stdout_bytes_observed": len(getattr(error, "stdout", None) or b""),
+                                  "stderr_bytes_observed": len(getattr(error, "stderr", None) or b""),
+                              }
+                          )
+                      else:
+                          receipt.update(
+                              {
+                                  "observed_exit_code": result.returncode,
+                                  "stdout_bytes_observed": len(result.stdout or b""),
+                                  "stderr_bytes_observed": len(result.stderr or b""),
+                              }
+                          )
+                      receipt.update(
+                          {
+                              "clean_child_environment": kwargs.get("env")
+                              == {"PATH": os.defpath, "LANG": "C.UTF-8"},
+                              "stdin_devnull": kwargs.get("stdin") == subprocess.DEVNULL,
+                              "stdout_pipe": kwargs.get("stdout") == subprocess.PIPE,
+                              "stderr_pipe": kwargs.get("stderr") == subprocess.PIPE,
+                              "timeout_seconds": kwargs.get("timeout"),
+                          }
+                      )
+                      with open(receipt_path, "a", encoding="utf-8") as stream:
+                          stream.write(json.dumps(receipt, sort_keys=True) + "\n")
+                      if failure is not None:
+                          raise failure
+                      return result
+
+                  subprocess.run = record
+                  """
+              )
+              hook_path.write_text(hook_source, encoding="utf-8")
+              receipt_path.write_text("", encoding="utf-8")
+              smoke_env = dict(TOOL_ENV)
+              smoke_env["PYTHONPATH"] = str(root)
+              smoke_env["C22PN_SMOKE_RECEIPT"] = str(receipt_path)
+              smoke_command = [sys.executable, "-B", "validation/check_cli_smoke.py", str(artifact)]
+              print("Command: " + json.dumps([str(value) for value in smoke_command]))
+              smoke_process = subprocess.run(
+                  smoke_command,
+                  cwd=repo,
+                  env=smoke_env,
+                  stdin=subprocess.DEVNULL,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  timeout=45,
+                  check=False,
+              )
+              print("Smoke checker exit code: " + str(smoke_process.returncode))
+              if smoke_process.stdout:
+                  print("Smoke checker output:\n" + smoke_process.stdout.rstrip())
+              if smoke_process.stderr:
+                  print("Smoke checker diagnostic:\n" + smoke_process.stderr.rstrip())
+
+              expected_cases = {
+                  (): ("missing command", 2, "empty", "fixed diagnostic"),
+                  ("--help",): ("help", 0, "HELP constant", "empty"),
+                  ("--version",): ("version", 0, "VERSION constant", "empty"),
+                  ("not-a-command",): ("unknown command", 2, "empty", "fixed diagnostic"),
+                  ("inspect",): ("invalid inspect arguments", 2, "empty", "USAGE_DIAGNOSTIC constant"),
+                  ("inspect", "not-a-target"): ("malformed target", 2, "empty", "USAGE_DIAGNOSTIC constant"),
+              }
+              records = [json.loads(line) for line in receipt_path.read_text(encoding="utf-8").splitlines() if line]
+              pass_lines = set(smoke_process.stdout.splitlines())
+              observed_cases = set()
+              for record in records:
+                  arguments = tuple(record.get("command", [])[1:])
+                  if arguments not in expected_cases or not record.get("command"):
+                      raise RuntimeError("smoke observer recorded an unexpected command")
+                  name, expected_code, stdout_label, stderr_label = expected_cases[arguments]
+                  if Path(record["command"][0]).resolve(strict=True) != artifact.resolve(strict=True):
+                      raise RuntimeError("smoke observer recorded an unexpected executable")
+                  stream_check = (
+                      "captured and byte-compared by unchanged checker"
+                      if record.get("error") is None
+                      else "partial or unavailable; not byte-compared by unchanged checker"
+                  )
+                  passed = (
+                      record.get("observed_exit_code") == expected_code
+                      and record.get("error") is None
+                      and record.get("clean_child_environment") is True
+                      and record.get("stdin_devnull") is True
+                      and record.get("stdout_pipe") is True
+                      and record.get("stderr_pipe") is True
+                      and record.get("timeout_seconds") == 5
+                      and "CLI smoke passed: " + name + " (exit " + str(expected_code) + ")" in pass_lines
+                  )
+                  observed_cases.add(arguments)
+                  emit(
+                      "Native smoke case receipt",
+                      {
+                          "command": record["command"],
+                          "expected_exit_code": expected_code,
+                          "observed_exit_code": record.get("observed_exit_code"),
+                          "stdout_bytes_observed": record.get("stdout_bytes_observed"),
+                          "stdout_disposition": stdout_label + "; " + stream_check + "; raw bytes not retained",
+                          "stderr_bytes_observed": record.get("stderr_bytes_observed"),
+                          "stderr_disposition": stderr_label + "; " + stream_check + "; raw bytes not retained",
+                          "child_stdin": "DEVNULL",
+                          "child_timeout_seconds": record.get("timeout_seconds"),
+                          "child_environment": "PATH and LANG only; no GitHub credentials",
+                          "outcome": "PASS" if passed else "FAIL",
+                      },
+                  )
+              for arguments, (name, expected_code, _, _) in expected_cases.items():
+                  if arguments not in observed_cases:
+                      emit(
+                          "Native smoke case receipt",
+                          {"name": name, "arguments": arguments, "expected_exit_code": expected_code, "observed_exit_code": None, "outcome": "NOT_RUN"},
+                      )
+              if smoke_process.returncode != 0 or len(records) != 6 or len(observed_cases) != 6:
+                  raise RuntimeError("one or more unchanged offline smoke cases failed or did not run")
+              if any(
+                  record.get("observed_exit_code") != expected_cases[tuple(record["command"][1:])][1]
+                  or "CLI smoke passed: " + expected_cases[tuple(record["command"][1:])][0]
+                  + " (exit " + str(expected_cases[tuple(record["command"][1:])][1]) + ")" not in pass_lines
+                  for record in records
+              ):
+                  raise RuntimeError("one or more unchanged offline smoke cases failed")
+
+              digest_after = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              size_after = artifact.stat().st_size
+              if digest_after != digest_before or size_after != size_before:
+                  raise RuntimeError("the executable identity changed during native smoke verification")
+              emit(
+                  "Post-smoke executable identity",
+                  {"artifact": artifact.name, "size_bytes": size_after, "sha256": digest_after, "same_as_pre_smoke": True},
+              )
+              print("Native smoke result: all six unchanged offline cases passed on the matching hosted runner architecture.")
+
+          verify()
+      - name: Clean only the verified task-owned temporary root
+        if: always()
+        timeout-minutes: 3
+        shell: ${{ matrix.shell }}
+        run: |
+          import os
+          import shutil
+          from pathlib import Path
+
+          SOURCE_SHA = "09f341a10fc2c83fb333890008ffdb20e3253a99"
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          run_id = os.environ["C22PN_RUN_ID"]
+          attempt = os.environ["C22PN_RUN_ATTEMPT"]
+          goos = os.environ["C22PN_EXPECTED_GOOS"]
+          goarch = os.environ["C22PN_EXPECTED_GOARCH"]
+          root = temp / ("c22pn-r1-" + run_id + "-" + attempt + "-" + goos + "-" + goarch)
+          marker_text = "C22-PN-R1\n" + run_id + "\n" + attempt + "\n" + goos + "/" + goarch + "\n" + SOURCE_SHA + "\n"
+          if root.is_symlink():
+              raise RuntimeError("refusing to clean a symlink at the task-owned path")
+          if not root.exists():
+              print("Cleanup: task-owned temporary root was already absent; PASS")
+          else:
+              resolved = root.resolve(strict=True)
+              if resolved.parent != temp or not resolved.is_dir():
+                  raise RuntimeError("refusing cleanup outside the exact task-owned temporary root")
+              marker = root / ".c22pn-r1-owner"
+              if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="utf-8") != marker_text:
+                  raise RuntimeError("refusing cleanup without the exact task ownership marker")
+              shutil.rmtree(root)
+              if root.exists() or root.is_symlink():
+                  raise RuntimeError("task-owned temporary root remained after cleanup")
+              print("Cleanup: removed only the marked task-owned temporary root; PASS")
