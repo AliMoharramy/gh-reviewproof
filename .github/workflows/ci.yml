@@ -558,17 +558,18 @@ jobs:
 
           def expect_download_failure(label, result, required_text=None, marker=None):
               output = result.stdout + "\n" + result.stderr
-              lowered = output.lower()
-              if result.returncode == 0:
-                  raise SystemExit(label + " download unexpectedly succeeded")
-              if required_text and required_text.lower() not in lowered:
-                  raise SystemExit(label + " download failed for an unexpected reason")
+              errors = [line.strip() for line in output.splitlines() if line.strip().lower().startswith("error:")]
+              if result.returncode != 1:
+                  raise SystemExit(label + " download returned unexpected exit code " + str(result.returncode))
+              observed = next(
+                  (line for line in errors if required_text and required_text.lower() in line.lower()),
+                  None,
+              )
+              if required_text and observed is None:
+                  raise SystemExit(label + " download failed for an unexpected reason: " + " | ".join(errors[-4:]))
               if marker and marker.exists():
                   raise SystemExit(label + " download executed the synthetic build backend")
-              observed = next(
-                  (line.strip() for line in output.splitlines() if required_text and required_text.lower() in line.lower()),
-                  "expected failure text observed",
-              )
+              observed = observed or (errors[-1] if errors else "no pip ERROR line")
               suffix = "; backend_marker=absent" if marker else ""
               print(
                   "Synthetic download result: " + label + " exit_code=" + str(result.returncode)
@@ -629,17 +630,17 @@ jobs:
 
           def expect_install_failure(label, result, required_text, marker=None):
               output = result.stdout + "\n" + result.stderr
-              lowered = output.lower()
+              errors = [line.strip() for line in output.splitlines() if line.strip().lower().startswith("error:")]
               if result.returncode != 1:
                   raise SystemExit(label + " install returned unexpected exit code " + str(result.returncode))
-              if required_text.lower() not in lowered:
-                  raise SystemExit(label + " install failed for an unexpected reason (exit 1)")
+              observed = next(
+                  (line for line in errors if required_text.lower() in line.lower()),
+                  None,
+              )
+              if observed is None:
+                  raise SystemExit(label + " install failed for an unexpected reason: " + " | ".join(errors[-4:]))
               if marker and marker.exists():
                   raise SystemExit(label + " install executed the synthetic build backend")
-              observed = next(
-                  (line.strip() for line in output.splitlines() if required_text.lower() in line.lower()),
-                  "expected failure text observed",
-              )
               suffix = "; backend_marker=absent" if marker else ""
               print(
                   "Synthetic install result: " + label + " exit_code=" + str(result.returncode)
@@ -700,12 +701,12 @@ jobs:
                   root / "download-wrong-hash",
                   "wrong hash",
               )
-              expect_download_failure("wrong hash", wrong, required_text="hash")
+              expect_download_failure("wrong hash", wrong, required_text="THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE")
 
               missing = run_download(
                   wheelhouse, "synthetic-dep==1.0\n", root / "download-missing-hash", "missing hash"
               )
-              expect_download_failure("missing hash", missing, required_text="hash")
+              expect_download_failure("missing hash", missing, required_text="Hashes are required in --require-hashes mode")
 
               root_wheel = make_wheel(wheelhouse, "synthetic-root", "1.0", ["synthetic-dependency==1.0"])
               make_wheel(wheelhouse, "synthetic-dependency", "1.0")
@@ -715,7 +716,7 @@ jobs:
                   root / "download-unlisted-dependency",
                   "unlisted dependency",
               )
-              expect_download_failure("unlisted dependency", unlisted, required_text="synthetic-dependency")
+              expect_download_failure("unlisted dependency", unlisted, required_text="In --require-hashes mode, all requirements must have their versions pinned with ==")
 
               source_dir = root / "sdist-source"
               source_dir.mkdir()
@@ -751,7 +752,7 @@ jobs:
                   "sdist-only candidate before build backend",
                   sdist_only,
                   marker=download_marker,
-                  required_text="no matching distribution",
+                  required_text="No matching distribution found",
               )
 
               positive_wheel = make_wheel(wheelhouse, "synthetic-install-positive", "1.0")
@@ -770,7 +771,7 @@ jobs:
                   root / "install-wrong-hash",
                   "wrong hash",
               )
-              expect_install_failure("wrong hash", wrong_install, "hash")
+              expect_install_failure("wrong hash", wrong_install, "THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE")
 
               make_wheel(wheelhouse, "synthetic-install-missing-hash", "1.0")
               missing_install, _, _ = run_install(
@@ -779,7 +780,7 @@ jobs:
                   root / "install-missing-hash",
                   "missing hash",
               )
-              expect_install_failure("missing hash", missing_install, "hash")
+              expect_install_failure("missing hash", missing_install, "Hashes are required in --require-hashes mode")
 
               transitive_root = make_wheel(
                   wheelhouse, "synthetic-install-root", "1.0", ["synthetic-install-dependency==1.0"]
@@ -792,7 +793,7 @@ jobs:
                   "unlisted transitive dependency",
               )
               expect_install_failure(
-                  "unlisted transitive dependency", unlisted_install, "synthetic-install-dependency"
+                  "unlisted transitive dependency", unlisted_install, "In --require-hashes mode, all requirements must have their versions pinned with =="
               )
 
               install_marker = root / "install-backend-executed"
@@ -806,7 +807,7 @@ jobs:
               expect_install_failure(
                   "sdist-only candidate before build backend",
                   sdist_install,
-                  "no matching distribution",
+                  "No matching distribution found",
                   marker=install_marker,
               )
           PY
