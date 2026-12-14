@@ -556,7 +556,7 @@ jobs:
               print("Synthetic download command [" + label + "]: " + shlex.join(command))
               return subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
 
-          def expect_download_failure(label, result, required_text=None, marker=None):
+          def expect_download_failure(label, result, required_text=None, required_detail=None, marker=None):
               output = result.stdout + "\n" + result.stderr
               errors = [line.strip() for line in output.splitlines() if line.strip().lower().startswith("error:")]
               if result.returncode != 1:
@@ -567,10 +567,18 @@ jobs:
               )
               if required_text and observed is None:
                   raise SystemExit(label + " download failed for an unexpected reason: " + " | ".join(errors[-4:]))
+              detail = next(
+                  (line.strip() for line in output.splitlines() if required_detail and line.strip().startswith(required_detail)),
+                  None,
+              )
+              if required_detail and detail is None:
+                  raise SystemExit(label + " download omitted the expected dependency detail: " + " | ".join(output.splitlines()[-8:]))
               if marker and marker.exists():
                   raise SystemExit(label + " download executed the synthetic build backend")
               observed = observed or (errors[-1] if errors else "no pip ERROR line")
-              suffix = "; backend_marker=absent" if marker else ""
+              suffix = ("; detail=" + detail) if detail else ""
+              if marker:
+                  suffix += "; backend_marker=absent"
               print(
                   "Synthetic download result: " + label + " exit_code=" + str(result.returncode)
                   + " expected_reason=" + repr(required_text) + " observed=" + observed + suffix
@@ -628,7 +636,7 @@ jobs:
               result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
               return result, test_python, report
 
-          def expect_install_failure(label, result, required_text, marker=None):
+          def expect_install_failure(label, result, required_text, required_detail=None, marker=None):
               output = result.stdout + "\n" + result.stderr
               errors = [line.strip() for line in output.splitlines() if line.strip().lower().startswith("error:")]
               if result.returncode != 1:
@@ -639,9 +647,17 @@ jobs:
               )
               if observed is None:
                   raise SystemExit(label + " install failed for an unexpected reason: " + " | ".join(errors[-4:]))
+              detail = next(
+                  (line.strip() for line in output.splitlines() if required_detail and line.strip().startswith(required_detail)),
+                  None,
+              )
+              if required_detail and detail is None:
+                  raise SystemExit(label + " install omitted the expected dependency detail: " + " | ".join(output.splitlines()[-8:]))
               if marker and marker.exists():
                   raise SystemExit(label + " install executed the synthetic build backend")
-              suffix = "; backend_marker=absent" if marker else ""
+              suffix = ("; detail=" + detail) if detail else ""
+              if marker:
+                  suffix += "; backend_marker=absent"
               print(
                   "Synthetic install result: " + label + " exit_code=" + str(result.returncode)
                   + " expected_reason=" + repr(required_text) + " observed=" + observed + suffix
@@ -716,7 +732,7 @@ jobs:
                   root / "download-unlisted-dependency",
                   "unlisted dependency",
               )
-              expect_download_failure("unlisted dependency", unlisted, required_text="In --require-hashes mode, all requirements must have their versions pinned with ==")
+              expect_download_failure("unlisted dependency", unlisted, required_text="Hashes are required in --require-hashes mode", required_detail="synthetic-dependency==1.0")
 
               source_dir = root / "sdist-source"
               source_dir.mkdir()
@@ -793,7 +809,7 @@ jobs:
                   "unlisted transitive dependency",
               )
               expect_install_failure(
-                  "unlisted transitive dependency", unlisted_install, "In --require-hashes mode, all requirements must have their versions pinned with =="
+                  "unlisted transitive dependency", unlisted_install, "Hashes are required in --require-hashes mode", required_detail="synthetic-install-dependency==1.0"
               )
 
               install_marker = root / "install-backend-executed"
