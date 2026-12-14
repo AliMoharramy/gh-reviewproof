@@ -25,19 +25,282 @@ jobs:
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.12.16'
-      - name: Create isolated Python validation environment
+      - name: Assert Linux x86-64 CPython 3.12.16 validation environment
         run: |
           set -euo pipefail
-          venv_dir="$RUNNER_TEMP/reviewproof-validation-venv"
-          wheelhouse="$RUNNER_TEMP/reviewproof-ci-wheelhouse"
-          python3 -m venv "$venv_dir"
-          mkdir -p "$wheelhouse"
-          echo "VALIDATION_PYTHON=$venv_dir/bin/python" >> "$GITHUB_ENV"
-          echo "VALIDATION_WHEELHOUSE=$wheelhouse" >> "$GITHUB_ENV"
-          echo "VALIDATION_INSTALL_REPORT=$RUNNER_TEMP/reviewproof-pip-install-report.json" >> "$GITHUB_ENV"
-          echo "VALIDATION_INSPECT_REPORT=$RUNNER_TEMP/reviewproof-pip-inspect.json" >> "$GITHUB_ENV"
-          "$venv_dir/bin/python" --version
-          "$venv_dir/bin/python" -m pip --version
+          python3 - <<'PY'
+          import os
+          import platform
+          import sys
+
+          def validate_target(runner_os, runner_arch, sys_platform, system, machine, implementation, version):
+              failures = []
+              if runner_os != "Linux":
+                  failures.append("RUNNER_OS must be Linux")
+              if runner_arch != "X64":
+                  failures.append("RUNNER_ARCH must be X64")
+              if sys_platform != "linux" or system != "Linux":
+                  failures.append("Python must run on Linux")
+              if machine.lower() != "x86_64":
+                  failures.append("machine must be x86_64")
+              if implementation.lower() != "cpython":
+                  failures.append("implementation must be CPython")
+              if tuple(version) != (3, 12, 16):
+                  failures.append("Python version must be 3.12.16")
+              if failures:
+                  raise ValueError("; ".join(failures))
+
+          actual = {
+              "runner_os": os.environ.get("RUNNER_OS", ""),
+              "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+              "sys_platform": sys.platform,
+              "system": platform.system(),
+              "machine": platform.machine(),
+              "implementation": sys.implementation.name,
+              "version": sys.version_info[:3],
+          }
+          synthetic_rejections = [
+              ("non-Linux runner", {"runner_os": "Windows"}, "RUNNER_OS"),
+              ("non-x86-64 runner", {"runner_arch": "ARM64"}, "RUNNER_ARCH"),
+              ("non-Linux Python platform", {"sys_platform": "darwin", "system": "Darwin"}, "Python must run on Linux"),
+              ("non-x86-64 machine", {"machine": "aarch64"}, "machine must be x86_64"),
+              ("non-CPython implementation", {"implementation": "pypy"}, "implementation must be CPython"),
+              ("unexpected interpreter version", {"version": (3, 12, 15)}, "Python version must be 3.12.16"),
+          ]
+          for label, overrides, expected in synthetic_rejections:
+              candidate = dict(actual)
+              candidate.update(overrides)
+              try:
+                  validate_target(**candidate)
+              except ValueError as error:
+                  if expected not in str(error):
+                      raise SystemExit("Synthetic environment rejection had the wrong reason: " + label)
+                  print("Synthetic environment guard rejection passed: " + label)
+              else:
+                  raise SystemExit("Synthetic environment guard accepted unsupported target: " + label)
+
+          try:
+              validate_target(**actual)
+          except ValueError as error:
+              raise SystemExit("Unsupported validation environment: " + str(error))
+          print(
+              "Environment guard passed: runner="
+              + actual["runner_os"] + "/" + actual["runner_arch"]
+              + "; Python=" + actual["implementation"] + " "
+              + ".".join(str(part) for part in actual["version"])
+              + "; machine=" + actual["machine"] + "."
+          )
+          PY
+      - name: Create unique isolated Python validation environment
+        run: |
+          set -euo pipefail
+          task_root=""
+          setup_complete=0
+
+          cleanup_failed_setup() {
+            local status=$?
+            if [[ "$setup_complete" != "1" && -n "$task_root" ]]; then
+              local runner_temp_real root_real expected_prefix marker marker_value
+              runner_temp_real="$(realpath -e -- "$RUNNER_TEMP" 2>/dev/null || true)"
+              root_real="$(realpath -e -- "$task_root" 2>/dev/null || true)"
+              expected_prefix="reviewproof-c22ps-f03-r1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+              if [[ -n "$runner_temp_real" && -n "$root_real" && ! -L "$task_root" && -d "$root_real" \
+                && "$(dirname "$root_real")" == "$runner_temp_real" \
+                && "$(basename "$root_real")" == "$expected_prefix"* ]]; then
+                marker="$root_real/.reviewproof-c22ps-f03-r1-owned"
+                if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+                  rm -rf -- "$root_real"
+                  echo "Removed the newly created task root after setup failure."
+                elif [[ -f "$marker" && ! -L "$marker" ]]; then
+                  marker_value="$(cat -- "$marker")"
+                  if [[ "$marker_value" == "reviewproof-c22ps-f03-r1:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}:$(basename "$root_real")" ]]; then
+                    rm -rf -- "$root_real"
+                    echo "Removed the verified task root after setup failure."
+                  else
+                    echo "::error::Setup failed; ownership marker mismatch, so cleanup refused."
+                  fi
+                else
+                  echo "::error::Setup failed; ownership marker was unsafe, so cleanup refused."
+                fi
+              else
+                echo "::error::Setup failed; task root was outside the verified RUNNER_TEMP child scope, so cleanup refused."
+              fi
+            fi
+            exit "$status"
+          }
+          trap cleanup_failed_setup EXIT
+
+          if [[ ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::GitHub run identity was not numeric; refusing to create a task root."
+            exit 1
+          fi
+          runner_temp="$(realpath -e -- "$RUNNER_TEMP")"
+          task_prefix="reviewproof-c22ps-f03-r1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-"
+          task_root="$(mktemp -d -- "$runner_temp/${task_prefix}XXXXXXXXXX")"
+          task_root_real="$(realpath -e -- "$task_root")"
+          task_root_name="$(basename "$task_root_real")"
+          if [[ "$(dirname "$task_root_real")" != "$runner_temp" || "$task_root_name" != "$task_prefix"* ]]; then
+            echo "::error::mktemp did not create a direct task-owned child of RUNNER_TEMP."
+            exit 1
+          fi
+          task_root="$task_root_real"
+          printf 'reviewproof-c22ps-f03-r1:%s:%s:%s' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$(basename "$task_root")" \
+            > "$task_root/.reviewproof-c22ps-f03-r1-owned"
+          chmod 600 "$task_root/.reviewproof-c22ps-f03-r1-owned"
+
+          cleanup_helper="$task_root/cleanup_task_root.sh"
+          cat > "$cleanup_helper" <<'CLEANUP'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          candidate="$1"
+          if [[ -z "$candidate" || -z "$RUNNER_TEMP" \
+            || ! "$GITHUB_RUN_ID" =~ ^[0-9]+$ || ! "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Cleanup identity or target is missing."
+            exit 64
+          fi
+          runner_temp="$(realpath -e -- "$RUNNER_TEMP")"
+          if [[ -L "$candidate" || ! -d "$candidate" ]]; then
+            echo "::error::Cleanup target is absent or a symlink."
+            exit 64
+          fi
+          candidate_real="$(realpath -e -- "$candidate")"
+          if [[ "$candidate_real" != "$candidate" || "$(dirname "$candidate_real")" != "$runner_temp" ]]; then
+            echo "::error::Cleanup target is not a canonical direct child of RUNNER_TEMP."
+            exit 64
+          fi
+          expected_prefix="reviewproof-c22ps-f03-r1-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-"
+          candidate_name="$(basename "$candidate_real")"
+          if [[ "$candidate_name" != "$expected_prefix"* ]]; then
+            echo "::error::Cleanup target does not have this run's task-owned prefix."
+            exit 64
+          fi
+          marker="$candidate_real/.reviewproof-c22ps-f03-r1-owned"
+          if [[ ! -f "$marker" || -L "$marker" \
+            || "$(cat -- "$marker")" != "reviewproof-c22ps-f03-r1:$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$candidate_name" ]]; then
+            echo "::error::Cleanup ownership marker did not validate."
+            exit 64
+          fi
+          rm -rf -- "$candidate_real"
+          if [[ -e "$candidate_real" || -L "$candidate_real" ]]; then
+            echo "::error::Task-owned cleanup did not remove the verified root."
+            exit 1
+          fi
+          echo "Removed only the verified task-owned RUNNER_TEMP root."
+          CLEANUP
+          chmod 700 "$cleanup_helper"
+          bash -n "$cleanup_helper"
+
+          {
+            printf 'VALIDATION_TASK_ROOT=%s\n' "$task_root"
+            printf 'VALIDATION_CLEANUP_HELPER=%s\n' "$cleanup_helper"
+            printf 'VALIDATION_PYTHON=%s/venv/bin/python\n' "$task_root"
+            printf 'VALIDATION_WHEELHOUSE=%s/wheelhouse\n' "$task_root"
+            printf 'VALIDATION_INSTALL_REPORT=%s/install-report.json\n' "$task_root"
+            printf 'VALIDATION_INSPECT_REPORT=%s/inspect-report.json\n' "$task_root"
+          } >> "$GITHUB_ENV"
+
+          mkdir -m 700 -- "$task_root/wheelhouse"
+          python3 -m venv "$task_root/venv"
+          "$task_root/venv/bin/python" - "$task_root/venv/pyvenv.cfg" "$task_root/venv" <<'PY'
+          import pathlib
+          import site
+          import sys
+
+          config = {}
+          for raw in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+              if "=" in raw:
+                  name, value = raw.split("=", 1)
+                  config[name.strip()] = value.strip().lower()
+          if config.get("include-system-site-packages") != "false":
+              raise SystemExit("validation venv allows system site-packages")
+          if pathlib.Path(sys.prefix).resolve() != pathlib.Path(sys.argv[2]).resolve():
+              raise SystemExit("validation interpreter is not running from its task-owned venv")
+          if pathlib.Path(sys.prefix).resolve() == pathlib.Path(sys.base_prefix).resolve():
+              raise SystemExit("validation interpreter is not isolated in a venv")
+          if site.ENABLE_USER_SITE is not False:
+              raise SystemExit("validation venv has user-site packages enabled")
+          prefix = pathlib.Path(sys.prefix).resolve()
+          for raw in sys.path:
+              candidate = pathlib.Path(raw or ".").resolve()
+              if any(part in {"site-packages", "dist-packages"} for part in candidate.parts):
+                  if candidate != prefix and prefix not in candidate.parents:
+                      raise SystemExit("validation venv inherited external site-packages: " + str(candidate))
+          print("Validation venv isolation passed: system and user site-packages are disabled.")
+          PY
+          "$task_root/venv/bin/python" --version
+          "$task_root/venv/bin/python" -m pip --version
+          setup_complete=1
+          trap - EXIT
+      - name: Test task-owned temporary directory isolation
+        run: |
+          set -euo pipefail
+          "$VALIDATION_PYTHON" - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import tempfile
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          task_root = pathlib.Path(os.environ["VALIDATION_TASK_ROOT"]).resolve(strict=True)
+          cleanup_helper = os.environ["VALIDATION_CLEANUP_HELPER"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          prefix = "reviewproof-c22ps-f03-r1-" + run_id + "-" + attempt + "-"
+          marker_name = ".reviewproof-c22ps-f03-r1-owned"
+          marker_value = "reviewproof-c22ps-f03-r1:" + run_id + ":" + attempt
+
+          def make_owned_root():
+              path = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=runner_temp))
+              (path / marker_name).write_text(marker_value + ":" + path.name, encoding="utf-8")
+              return path
+
+          first = None
+          second = None
+          try:
+              first = make_owned_root()
+              second = make_owned_root()
+              if first == second or first.parent != runner_temp or second.parent != runner_temp:
+                  raise SystemExit("Synthetic temp isolation did not create distinct direct-child roots")
+              retained = second / "peer-sentinel"
+              retained.write_text("keep", encoding="utf-8")
+
+              with tempfile.TemporaryDirectory(prefix="reviewproof-r1-unowned-", dir=runner_temp) as raw_unowned:
+                  unowned = pathlib.Path(raw_unowned)
+                  sentinel = unowned / "must-survive"
+                  sentinel.write_text("keep", encoding="utf-8")
+                  rejected = subprocess.run(
+                      [cleanup_helper, str(unowned)], capture_output=True, text=True, timeout=20
+                  )
+                  if rejected.returncode != 64 or not sentinel.is_file():
+                      raise SystemExit("Synthetic cleanup did not reject/preserve an unowned directory")
+                  print(
+                      "Synthetic cleanup rejection passed: unowned directory exit_code="
+                      + str(rejected.returncode) + "; sentinel preserved."
+                  )
+
+              removed = subprocess.run(
+                  [cleanup_helper, str(first)], capture_output=True, text=True, timeout=20
+              )
+              if removed.returncode != 0 or first.exists():
+                  raise SystemExit("Synthetic cleanup did not remove only its verified root")
+              if not second.is_dir() or not retained.is_file() or not task_root.is_dir():
+                  raise SystemExit("Synthetic cleanup touched a peer or the primary task root")
+              print("Synthetic temp isolation passed: roots were unique; removing one verified root preserved the peer and primary root.")
+
+              removed_peer = subprocess.run(
+                  [cleanup_helper, str(second)], capture_output=True, text=True, timeout=20
+              )
+              if removed_peer.returncode != 0 or second.exists():
+                  raise SystemExit("Synthetic cleanup did not remove the second verified test root")
+          finally:
+              for candidate in (first, second):
+                  if candidate is not None and candidate.exists():
+                      result = subprocess.run(
+                          [cleanup_helper, str(candidate)], capture_output=True, text=True, timeout=20
+                      )
+                      if result.returncode != 0:
+                          raise SystemExit("Synthetic temp cleanup failed for a verified test root")
+          PY
       - name: Verify Python dependency lock parity
         run: |
           set -euo pipefail
@@ -214,7 +477,8 @@ jobs:
                   raise SystemExit("wheel internal name/version mismatch for " + filename)
               if tags != expected_tags:
                   raise SystemExit("wheel internal tags mismatch for " + filename)
-              print("Wheel receipt: " + filename + " tags=" + ",".join(sorted(tags)) + " sha256=" + digest)
+              size_bytes = path.stat().st_size
+              print("Wheel receipt: " + filename + " size_bytes=" + str(size_bytes) + " tags=" + ",".join(sorted(tags)) + " sha256=" + digest)
           print("Exact wheelhouse identity and compatibility checks passed; archives were inspected but not executed.")
 
           PY
@@ -226,13 +490,16 @@ jobs:
           import csv
           import hashlib
           import io
+          import json
           import os
           import pathlib
+          import shlex
           import subprocess
           import sys
           import tarfile
           import tempfile
           import zipfile
+          from urllib.parse import unquote, urlsplit
 
           def make_wheel(directory, name, version, requires=()):
               dist = name.replace("-", "_").replace(".", "_") + "-" + version + ".dist-info"
@@ -263,17 +530,22 @@ jobs:
           def digest(path):
               return hashlib.sha256(path.read_bytes()).hexdigest()
 
-          def run_pip(wheelhouse, requirement, root, marker=None):
-              root.mkdir(parents=True, exist_ok=True)
-              req = root / "requirements.txt"
-              req.write_text(requirement, encoding="utf-8")
-              destination = root / "downloaded"
-              destination.mkdir()
+          def pip_environment():
               env = dict(os.environ)
               for key in list(env):
                   if key.upper().startswith("PIP_"):
                       env.pop(key)
               env["PIP_CONFIG_FILE"] = os.devnull
+              env["PIP_NO_INPUT"] = "1"
+              return env
+
+          def run_download(wheelhouse, requirement, case_root, label, marker=None):
+              case_root.mkdir(parents=True, exist_ok=False)
+              req = case_root / "requirements.txt"
+              req.write_text(requirement, encoding="utf-8")
+              destination = case_root / "downloaded"
+              destination.mkdir()
+              env = pip_environment()
               if marker:
                   env["C22PS_F03_MARKER"] = str(marker)
               command = [
@@ -281,42 +553,169 @@ jobs:
                   "--require-hashes", "--only-binary=:all:", "--no-cache-dir", "--no-index",
                   "--find-links", str(wheelhouse), "--dest", str(destination), "-r", str(req),
               ]
+              print("Synthetic download command [" + label + "]: " + shlex.join(command))
               return subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
 
-          def expect_failure(label, result, marker=None, required_text=None):
-              output = (result.stdout + "\n" + result.stderr).lower()
+          def expect_download_failure(label, result, required_text=None, marker=None):
+              output = result.stdout + "\n" + result.stderr
+              lowered = output.lower()
               if result.returncode == 0:
-                  raise SystemExit(label + " unexpectedly succeeded")
-              if required_text and required_text.lower() not in output:
-                  raise SystemExit(label + " failed for an unexpected reason")
+                  raise SystemExit(label + " download unexpectedly succeeded")
+              if required_text and required_text.lower() not in lowered:
+                  raise SystemExit(label + " download failed for an unexpected reason")
               if marker and marker.exists():
-                  raise SystemExit(label + " executed the synthetic build backend")
-              print("Synthetic integrity rejection passed: " + label)
+                  raise SystemExit(label + " download executed the synthetic build backend")
+              observed = next(
+                  (line.strip() for line in output.splitlines() if required_text and required_text.lower() in line.lower()),
+                  "expected failure text observed",
+              )
+              suffix = "; backend_marker=absent" if marker else ""
+              print(
+                  "Synthetic download result: " + label + " exit_code=" + str(result.returncode)
+                  + " expected_reason=" + repr(required_text) + " observed=" + observed + suffix
+              )
 
-          with tempfile.TemporaryDirectory(prefix="c22psf03-negative-") as directory:
+          def assert_isolated_test_venv(python_path, venv_path):
+              config = {}
+              for raw in (venv_path / "pyvenv.cfg").read_text(encoding="utf-8").splitlines():
+                  if "=" in raw:
+                      name, value = raw.split("=", 1)
+                      config[name.strip()] = value.strip().lower()
+              if config.get("include-system-site-packages") != "false":
+                  raise SystemExit("synthetic install test venv permits system site-packages")
+              code = (
+                  "import pathlib,site,sys; "
+                  "assert pathlib.Path(sys.prefix).resolve()==pathlib.Path(sys.argv[1]).resolve(); "
+                  "assert pathlib.Path(sys.prefix).resolve()!=pathlib.Path(sys.base_prefix).resolve(); "
+                  "assert site.ENABLE_USER_SITE is False; "
+                  "prefix=pathlib.Path(sys.prefix).resolve(); "
+                  "paths=[pathlib.Path(p or '.').resolve() for p in sys.path]; "
+                  "assert all(not any(x in p.parts for x in ('site-packages','dist-packages')) "
+                  "or p==prefix or prefix in p.parents for p in paths)"
+              )
+              checked = subprocess.run(
+                  [str(python_path), "-c", code, str(venv_path)],
+                  capture_output=True, text=True, timeout=20, env=pip_environment(),
+              )
+              if checked.returncode != 0:
+                  raise SystemExit("synthetic install venv was not isolated: " + checked.stderr[-800:])
+
+          def run_install(wheelhouse, requirement, case_root, label, marker=None):
+              case_root.mkdir(parents=True, exist_ok=False)
+              req = case_root / "requirements.txt"
+              req.write_text(requirement, encoding="utf-8")
+              venv_path = case_root / "venv"
+              create_command = [sys.executable, "-m", "venv", str(venv_path)]
+              created = subprocess.run(
+                  create_command, env=pip_environment(), capture_output=True, text=True, timeout=60
+              )
+              if created.returncode != 0:
+                  raise SystemExit("Could not create fresh synthetic install venv: " + created.stderr[-800:])
+              test_python = venv_path / "bin" / "python"
+              assert_isolated_test_venv(test_python, venv_path)
+              report = case_root / "install-report.json"
+              command = [
+                  str(test_python), "-m", "pip", "--disable-pip-version-check", "install",
+                  "--report", str(report), "--require-hashes", "--only-binary=:all:",
+                  "--no-cache-dir", "--no-index", "--find-links", str(wheelhouse),
+                  "-r", str(req),
+              ]
+              env = pip_environment()
+              if marker:
+                  env["C22PS_F03_MARKER"] = str(marker)
+              print("Synthetic install command [" + label + "]: " + shlex.join(command))
+              result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+              return result, test_python, report
+
+          def expect_install_failure(label, result, required_text, marker=None):
+              output = result.stdout + "\n" + result.stderr
+              lowered = output.lower()
+              if result.returncode != 1:
+                  raise SystemExit(label + " install returned unexpected exit code " + str(result.returncode))
+              if required_text.lower() not in lowered:
+                  raise SystemExit(label + " install failed for an unexpected reason (exit 1)")
+              if marker and marker.exists():
+                  raise SystemExit(label + " install executed the synthetic build backend")
+              observed = next(
+                  (line.strip() for line in output.splitlines() if required_text.lower() in line.lower()),
+                  "expected failure text observed",
+              )
+              suffix = "; backend_marker=absent" if marker else ""
+              print(
+                  "Synthetic install result: " + label + " exit_code=" + str(result.returncode)
+                  + " expected_reason=" + repr(required_text) + " observed=" + observed + suffix
+              )
+
+          def assert_positive_install(result, test_python, report, wheelhouse, wheel):
+              if result.returncode != 0:
+                  raise SystemExit("positive synthetic install failed: " + result.stderr[-1200:])
+              install_report = json.loads(report.read_text(encoding="utf-8"))
+              entries = install_report.get("install", [])
+              if len(entries) != 1:
+                  raise SystemExit("positive synthetic install report did not contain exactly one distribution")
+              entry = entries[0]
+              metadata = entry.get("metadata") or {}
+              info = entry.get("download_info") or {}
+              parsed = urlsplit(info.get("url", ""))
+              installed_path = pathlib.Path(unquote(parsed.path))
+              hashes = (info.get("archive_info") or {}).get("hashes") or {}
+              if (
+                  metadata.get("name") != "synthetic-install-positive"
+                  or metadata.get("version") != "1.0"
+                  or parsed.scheme != "file"
+                  or installed_path.resolve() != wheel.resolve()
+                  or hashes.get("sha256") != digest(wheel)
+                  or wheel.resolve().parent != wheelhouse.resolve()
+              ):
+                  raise SystemExit("positive synthetic install receipt did not match its local hashed wheel")
+              inspected = subprocess.run(
+                  [str(test_python), "-m", "pip", "--disable-pip-version-check", "inspect", "--local"],
+                  capture_output=True, text=True, timeout=30, env=pip_environment(),
+              )
+              if inspected.returncode != 0:
+                  raise SystemExit("positive synthetic install pip inspect failed")
+              found = [
+                  item.get("metadata") or {}
+                  for item in json.loads(inspected.stdout).get("installed", [])
+                  if (item.get("metadata") or {}).get("name") == "synthetic-install-positive"
+              ]
+              if len(found) != 1 or found[0].get("version") != "1.0":
+                  raise SystemExit("positive synthetic package was not present in the fresh test venv")
+              print(
+                  "Synthetic install result: positive control exit_code=0; installed synthetic-install-positive==1.0; "
+                  + "wheel=" + wheel.name + " sha256=" + digest(wheel)
+              )
+
+          with tempfile.TemporaryDirectory(
+              prefix="c22psf03-integrity-", dir=os.environ["VALIDATION_TASK_ROOT"]
+          ) as directory:
               root = pathlib.Path(directory)
               wheelhouse = root / "wheels"
               wheelhouse.mkdir()
 
               wrong_wheel = make_wheel(wheelhouse, "synthetic-dep", "1.0")
-              wrong = run_pip(
+              wrong = run_download(
                   wheelhouse,
                   "synthetic-dep==1.0 --hash=sha256:" + ("0" * 64) + "\n",
-                  root / "wrong-hash",
+                  root / "download-wrong-hash",
+                  "wrong hash",
               )
-              expect_failure("wrong hash", wrong, required_text="hash")
+              expect_download_failure("wrong hash", wrong, required_text="hash")
 
-              missing = run_pip(wheelhouse, "synthetic-dep==1.0\n", root / "missing-hash")
-              expect_failure("missing hash", missing, required_text="hash")
+              missing = run_download(
+                  wheelhouse, "synthetic-dep==1.0\n", root / "download-missing-hash", "missing hash"
+              )
+              expect_download_failure("missing hash", missing, required_text="hash")
 
               root_wheel = make_wheel(wheelhouse, "synthetic-root", "1.0", ["synthetic-dependency==1.0"])
               make_wheel(wheelhouse, "synthetic-dependency", "1.0")
-              unlisted = run_pip(
+              unlisted = run_download(
                   wheelhouse,
                   "synthetic-root==1.0 --hash=sha256:" + digest(root_wheel) + "\n",
-                  root / "unlisted-dependency",
+                  root / "download-unlisted-dependency",
+                  "unlisted dependency",
               )
-              expect_failure("unlisted dependency", unlisted, required_text="synthetic-dependency")
+              expect_download_failure("unlisted dependency", unlisted, required_text="synthetic-dependency")
 
               source_dir = root / "sdist-source"
               source_dir.mkdir()
@@ -340,20 +739,76 @@ jobs:
               with tarfile.open(sdist, "w:gz") as archive:
                   for name in ("pyproject.toml", "marker_backend.py", "PKG-INFO"):
                       archive.add(source_dir / name, arcname="synthetic-sdist-only-1.0/" + name)
-              marker = root / "backend-executed"
-              sdist_only = run_pip(
+              download_marker = root / "download-backend-executed"
+              sdist_only = run_download(
                   wheelhouse,
                   "synthetic-sdist-only==1.0 --hash=sha256:" + digest(sdist) + "\n",
-                  root / "sdist-only",
-                  marker=marker,
+                  root / "download-sdist-only",
+                  "sdist-only",
+                  marker=download_marker,
               )
-              expect_failure(
+              expect_download_failure(
                   "sdist-only candidate before build backend",
                   sdist_only,
-                  marker=marker,
+                  marker=download_marker,
                   required_text="no matching distribution",
               )
 
+              positive_wheel = make_wheel(wheelhouse, "synthetic-install-positive", "1.0")
+              positive, positive_python, positive_report = run_install(
+                  wheelhouse,
+                  "synthetic-install-positive==1.0 --hash=sha256:" + digest(positive_wheel) + "\n",
+                  root / "install-positive",
+                  "positive control",
+              )
+              assert_positive_install(positive, positive_python, positive_report, wheelhouse, positive_wheel)
+
+              make_wheel(wheelhouse, "synthetic-install-wrong-hash", "1.0")
+              wrong_install, _, _ = run_install(
+                  wheelhouse,
+                  "synthetic-install-wrong-hash==1.0 --hash=sha256:" + ("0" * 64) + "\n",
+                  root / "install-wrong-hash",
+                  "wrong hash",
+              )
+              expect_install_failure("wrong hash", wrong_install, "hash")
+
+              make_wheel(wheelhouse, "synthetic-install-missing-hash", "1.0")
+              missing_install, _, _ = run_install(
+                  wheelhouse,
+                  "synthetic-install-missing-hash==1.0\n",
+                  root / "install-missing-hash",
+                  "missing hash",
+              )
+              expect_install_failure("missing hash", missing_install, "hash")
+
+              transitive_root = make_wheel(
+                  wheelhouse, "synthetic-install-root", "1.0", ["synthetic-install-dependency==1.0"]
+              )
+              make_wheel(wheelhouse, "synthetic-install-dependency", "1.0")
+              unlisted_install, _, _ = run_install(
+                  wheelhouse,
+                  "synthetic-install-root==1.0 --hash=sha256:" + digest(transitive_root) + "\n",
+                  root / "install-unlisted-transitive",
+                  "unlisted transitive dependency",
+              )
+              expect_install_failure(
+                  "unlisted transitive dependency", unlisted_install, "synthetic-install-dependency"
+              )
+
+              install_marker = root / "install-backend-executed"
+              sdist_install, _, _ = run_install(
+                  wheelhouse,
+                  "synthetic-sdist-only==1.0 --hash=sha256:" + digest(sdist) + "\n",
+                  root / "install-sdist-only",
+                  "sdist-only",
+                  marker=install_marker,
+              )
+              expect_install_failure(
+                  "sdist-only candidate before build backend",
+                  sdist_install,
+                  "no matching distribution",
+                  marker=install_marker,
+              )
           PY
       - name: Install verified wheels offline
         run: |
@@ -475,7 +930,8 @@ jobs:
                       raise SystemExit("pip inspect direct URL hash mismatch for " + name)
               requirements = metadata.get("requires_dist") or []
               print("Installed graph: " + name + "==" + version + " requires=" + json.dumps(requirements, sort_keys=True))
-              print("Installed artifact receipt: " + filename + " sha256=" + receipts[name][2])
+              size_bytes = (wheelhouse / filename).stat().st_size
+              print("Installed artifact receipt: " + filename + " size_bytes=" + str(size_bytes) + " sha256=" + receipts[name][2])
           if inspect_report.get("pip_version") is None:
               raise SystemExit("pip inspect omitted the bootstrap pip version")
           print("pip inspect bootstrap version: " + str(inspect_report["pip_version"]))
@@ -503,10 +959,37 @@ jobs:
       - name: Build and smoke test CLI executable
         run: |
           set -euo pipefail
-          build_dir="$(mktemp -d)"
-          trap 'rm -rf "$build_dir"' EXIT
+          build_dir="$VALIDATION_TASK_ROOT/cli-build"
+          mkdir -m 700 -- "$build_dir"
           go build -trimpath -o "$build_dir/gh-reviewproof" .
           "$VALIDATION_PYTHON" -B validation/check_cli_smoke.py "$build_dir/gh-reviewproof"
+      - name: Clean up task-owned Python validation environment
+        if: always()
+        run: |
+          set -euo pipefail
+          task_root=""
+          if [[ -v VALIDATION_TASK_ROOT ]]; then
+            task_root="$VALIDATION_TASK_ROOT"
+          fi
+          if [[ -z "$task_root" ]]; then
+            echo "No task-owned Python environment was retained."
+            exit 0
+          fi
+          if [[ ! -e "$task_root" && ! -L "$task_root" ]]; then
+            echo "Task-owned Python environment was already cleaned after setup failure."
+            exit 0
+          fi
+          cleanup_helper=""
+          if [[ -v VALIDATION_CLEANUP_HELPER ]]; then
+            cleanup_helper="$VALIDATION_CLEANUP_HELPER"
+          fi
+          if [[ -L "$task_root" || -L "$cleanup_helper" || ! -f "$cleanup_helper" || ! -x "$cleanup_helper" ]]; then
+            echo "::error::Refusing cleanup without a regular task root and executable ownership checker."
+            exit 1
+          fi
+          "$cleanup_helper" "$task_root"
+          echo "Task-owned Python validation environment cleanup passed."
+
   cross-build:
     name: Cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest
