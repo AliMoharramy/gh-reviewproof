@@ -2,7 +2,7 @@
 
 Historical planning status: `C22PS_F03_PLAN_ARTIFACT_EVIDENCE_INCOMPLETE` (recorded before the owner authorization below).
 
-Current implementation status: owner-authorized; artifact bytes independently verified; implementation CI and independent attestation verification pending.
+Current implementation status: owner-authorized; artifact bytes independently verified; PR #62 CI passed on commit `b8ebde6e1078ee4a1187a9a5a72e50ef1ae4eb54`; independent cryptographic verification of available attestations remains unavailable.
 
 Recorded: 2026-12-14
 
@@ -192,7 +192,9 @@ Reproducible commands in the CI verify job:
 - Inventory and consistency: python -m pip inspect --local; python -m pip check.
 - Existing verification: python -B -m unittest discover -v -s validation -p 'test_*.py'; python -B validation/validate_schema_fixtures.py; python validation/check_gofmt.py; python -B validation/check_cli_smoke.py <built-cli>; go test ./...; go vet ./...; go test -race ./...; go build ./...; go mod verify; five existing cross-build jobs.
 
-Temporary local outcomes before CI: all nine actual archive hashes matched PyPI's published digests; exact filenames, internal Name/Version and compatible wheel tags passed; all seven synthetic parity failures rejected; synthetic wrong-hash, missing-hash, unlisted-dependency and sdist-only cases were rejected with pip 24.0, with no build marker. The local host was Windows / CPython 3.12.3 and could not install the Linux rpds wheel; actual clean installation, pip inspect/check, 58 Python tests, canaries and all Go/cross-build checks are delegated to the exact-head GitHub Actions run. Append its run URL, bootstrap pip version, installed-artifact receipts and outcomes here after completion.
+Pre-CI local outcomes: all nine actual archive hashes matched PyPI's published digests; exact filenames, internal Name/Version and compatible wheel tags passed; all seven synthetic parity failures rejected; synthetic wrong-hash, missing-hash, unlisted-dependency and sdist-only cases were rejected with pip 24.0, with no build marker. The local host was Windows / CPython 3.12.3 and could not install the Linux rpds wheel; target-platform installation and project gates were therefore verified in GitHub Actions.
+
+CI evidence: [workflow run 49240270408](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49240270408) completed successfully for PR #62 at `b8ebde6e1078ee4a1187a9a5a72e50ef1ae4eb54`. All six jobs passed, including the [verify job](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49240270408/job/151484819676) and all five existing cross-build jobs. The verify job used CPython 3.12.16 and pip 25.0.1. It passed canonical/CI lock parity and synthetic parity failures; downloaded and verified exactly the nine approved wheels; installed them offline from the verified wheelhouse with `--require-hashes --only-binary=:all:`; recorded an install report and per-wheel filename/SHA-256 receipts; confirmed nine validation packages plus the pip bootstrap in `pip inspect`; and passed `pip check`. The logged installed-wheel filenames and hashes match the table above. Synthetic wrong/missing hash, unlisted dependency, and sdist-only pre-backend checks passed. The same run passed 58 Python tests, schema/format fixtures and negative canaries, gofmt over 119 tracked Go files, `go test ./...`, `go vet ./...`, `go test -race ./...`, `go build ./...`, `go mod verify`, CLI smoke checks, and all five cross-build jobs.
 
 ### Acceptance boundary
 
