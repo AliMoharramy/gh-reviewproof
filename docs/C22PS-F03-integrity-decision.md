@@ -1,6 +1,8 @@
 # C22PS-F03 — Validation dependency artifact-integrity decision
 
-Status: `C22PS_F03_PLAN_ARTIFACT_EVIDENCE_INCOMPLETE`
+Historical planning status: `C22PS_F03_PLAN_ARTIFACT_EVIDENCE_INCOMPLETE` (recorded before the owner authorization below).
+
+Current implementation status: owner-authorized; artifact bytes independently verified; implementation CI and independent attestation verification pending.
 
 Recorded: 2026-12-14
 
@@ -76,7 +78,9 @@ No wheel or source archive bytes were downloaded or hashed in this planning task
 
 The expected pip behavior follows the [pip secure installs documentation](https://pip.pypa.io/en/stable/topics/secure-installs/). Current hash-mode behavior must still be verified using the exact pip supplied by the approved CI runtime before implementation is accepted.
 
-## Recommendation
+## Original recommendation (superseded by owner authorization below)
+
+This was the planning-time recommendation. The approved implementation replaces its shared-manifest and direct-index installation approach with a CI-specific lock and verified offline wheelhouse, as recorded in the appended amendment.
 
 Choose option B for the existing validation job only. Preserve all nine package versions and the existing Linux x86-64, CPython 3.12.16 scope. Add one SHA-256 entry for the approved compatible wheel for each manifest package, after independently recomputing each selected archive's digest. Keep source distributions disallowed. Do not select `jsonschema[format]` or `jsonschema[format-nongpl]`; preserve the current explicit format-check pins and verify the installed graph remains the accepted nine packages.
 
@@ -86,7 +90,9 @@ Proposed installation invocation after owner approval:
 
 With this policy, an unlisted dependency, absent hash, wrong archive digest, unavailable compatible wheel, or attempt to use an sdist must fail closed. An environment change that needs another wheel hash or package is a policy update for owner review, not an automatic fallback. The lock controls distribution bytes after approval; it does not authenticate the repository branch, CI workflow, Python bootstrap, PyPI account, or publisher's source code.
 
-## Proposed later implementation scope
+## Original proposed later implementation scope (superseded)
+
+This proposal is retained as a planning-time record only. Its shared-manifest edit, direct installation command, and proposal for no new CI manifest are superseded by the owner authorization below.
 
 Implementation is not authorized by this decision package. Issue #55 requires owner approval for package-lock or workflow changes and a separate authorized implementation task.
 
@@ -98,7 +104,7 @@ If approved, keep the implementation bounded to:
 
 No runtime package, new workflow, new manifest, schema, test gate, or platform contract expansion is proposed.
 
-## Proposed verification for that later task
+## Original proposed verification (planning-time record)
 
 1. Start a clean Linux x86-64 runner and a new virtual environment under CPython 3.12.16. Record Python and bootstrap pip versions; do not treat pip as one of the nine validation packages.
 2. Before installing, obtain each exact compatible wheel, record its official URL and PyPI-published SHA-256, independently compute SHA-256 over the downloaded bytes, and compare the results. Separately verify PyPI attestations where present and record the absence of provenance for the other releases. Do not infer the installed artifact from metadata alone.
@@ -108,7 +114,7 @@ No runtime package, new workflow, new manifest, schema, test gate, or platform c
 
 Expected positive result: clean hash-enforced installation, exact versions and dependency graph, `pip check` success, existing tests and schema canaries pass, and all existing CI jobs pass. Expected negative result: each synthetic integrity violation fails installation without executing an sdist build.
 
-## Maintenance, owner decisions, and limitations
+## Maintenance, owner decisions, and limitations at planning time
 
 Each dependency update must be a reviewed change: inspect the new exact-version PyPI metadata and compatible wheel tags; confirm the dependency graph and markers; independently hash the chosen bytes; inspect provenance and publisher changes; update all direct/transitive pins and hashes together; run the clean installation and full existing CI; retain the verification record. Advisory review remains a separate issue and is not inferred from hash verification.
 
@@ -123,3 +129,71 @@ Remaining limitations: no independently recomputed artifact hash; no identity fo
 - [C22PS-F01 runtime remediation](C22PS-F01-remediation.md) and [C22-PS-R2 advisory verification](C22-PS-R2-advisory-verification.md)
 - [Pip secure installs](https://pip.pypa.io/en/stable/topics/secure-installs/) and [PyPI provenance](https://docs.pypi.org/using-pypi/package-security/provenance/)
 - Exact-version PyPI release links are recorded in the artifact table above.
+## Owner-authorized CI-specific implementation amendment — 2026-12-14
+
+Authorization: [Product Owner comment #7690324080](https://github.com/AliMoharramy/gh-reviewproof/issues/55#issuecomment-7690324080). This amendment supersedes the earlier shared-manifest implementation proposal and the direct-from-index install command above. The planning material remains as history; the approved implementation is CI-specific.
+
+### Entry baseline and scope
+
+PR #61 is merged at 4424abc209761064d822e8118dbf8cbe70c81eca. Its merged tree f1e09c8dfeca9efa57d2eeddd6cb7e1bcb7321cc matches reviewed head 8ee54a1588fbacc218e89cf560921a721171c84f. Exact-SHA post-merge run [49230697453](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49230697453) passed all six jobs. Current main matched the approved starting SHA before implementation; issue #55 remained open and there was no competing open PR or implementation branch.
+
+Authorized tracked paths only:
+- validation/requirements-ci-linux-x86_64-py312.txt — new Linux x86-64 / CPython 3.12 CI hash lock.
+- .github/workflows/ci.yml — the existing verify job's Python environment, install, parity, integrity, receipt and subsequent Python validation invocations only.
+- this decision document — approved policy, artifact receipts, test outcomes and limitations.
+
+The canonical validation/requirements-ci.txt remains unchanged byte-for-byte (base blob a1b65319d5a255c6d095bab436796aa2cc922dc8; historical raw-byte SHA-256 126bea7e4244a7147953f1b2a72b221108237c21e43bb90516a7a3003d938428). All nine versions remain exact. No local contributor platform expansion, runtime dependency, Go/toolchain/action pin, schema, gate, permanent test/tool file, OSV rerun, or production-code change is included.
+
+### Actual wheel byte verification
+
+The nine selected wheels were obtained from the explicit official PyPI index into temporary scratch storage with pip 24.0 on Windows / CPython 3.12.3, targeting CPython 3.12 and manylinux_2_17 x86-64. The command used was:
+
+python -m pip --isolated download --no-deps --only-binary=:all: --no-cache-dir --index-url https://pypi.org/simple --platform manylinux_2_17_x86_64 --implementation cp --python-version 3.12 --abi cp312 --dest "$artifactScratch" -r "$manifest"
+
+No wheel was installed, imported, or executed during artifact review. The exact nine-file set was inspected with Python standard-library zipfile: internal METADATA name/version and WHEEL tags matched the expected release filenames and target. PowerShell Get-FileHash and Python hashlib independently recomputed archive SHA-256; each result matched the exact file's PyPI JSON digests.sha256 value. The URLs below are the file URLs returned by the PyPI release JSON; no file was yanked and no nonempty release comment was present.
+
+| Pin | Selected wheel and internal tag set | Official PyPI file | Published and recomputed SHA-256 |
+| --- | --- | --- | --- |
+| attrs==26.1.0 | attrs-26.1.0-py3-none-any.whl; py3-none-any | [wheel](https://files.pythonhosted.org/packages/64/b4/17d4b0b2a2dc85a6df63d1157e028ed19f90d4cd97c36717afef2bc2f395/attrs-26.1.0-py3-none-any.whl) | c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 |
+| jsonschema==4.26.0 | jsonschema-4.26.0-py3-none-any.whl; py3-none-any | [wheel](https://files.pythonhosted.org/packages/69/90/f63fb5873511e014207a475e2bb4e8b2e570d655b00ac19a9a0ca0a385ee/jsonschema-4.26.0-py3-none-any.whl) | d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce |
+| jsonschema-specifications==2025.9.1 | jsonschema_specifications-2025.9.1-py3-none-any.whl; py3-none-any | [wheel](https://files.pythonhosted.org/packages/41/45/1a4ed80516f02155c51f51e8cedb3c1902296743db0bbc66608a0db2814f/jsonschema_specifications-2025.9.1-py3-none-any.whl) | 98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe |
+| referencing==0.37.0 | referencing-0.37.0-py3-none-any.whl; py3-none-any | [wheel](https://files.pythonhosted.org/packages/2c/58/ca301544e1fa93ed4f80d724bf5b194f6e4b945841c5bfd555878eea9fcb/referencing-0.37.0-py3-none-any.whl) | 381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231 |
+| rpds-py==2026.6.3 | rpds_py-2026.6.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl; cp312-cp312-manylinux_2_17_x86_64 and cp312-cp312-manylinux2014_x86_64 | [wheel](https://files.pythonhosted.org/packages/04/8f/d2f3f532616be4d06c316ef119683e832bd3d41e112bf3a88f4151c95b17/rpds_py-2026.6.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl) | ecabd69db66de867690f9797f2f8fa27ba501bbc24540cbdbdc649cd15888ba6 |
+| rfc3339-validator==0.1.4 | rfc3339_validator-0.1.4-py2.py3-none-any.whl; py2-none-any and py3-none-any | [wheel](https://files.pythonhosted.org/packages/7b/44/4e421b96b67b2daff264473f7465db72fbdf36a07e05494f50300cc7b0c6/rfc3339_validator-0.1.4-py2.py3-none-any.whl) | 24f6ec1eda14ef823da9e36ec7113124b39c04d50a4d3d3a3c2859577e7791fa |
+| rfc3987==1.3.8 | rfc3987-1.3.8-py2.py3-none-any.whl; py2-none-any and py3-none-any | [wheel](https://files.pythonhosted.org/packages/65/d4/f7407c3d15d5ac779c3dd34fbbc6ea2090f77bd7dd12f207ccf881551208/rfc3987-1.3.8-py2.py3-none-any.whl) | 10702b1e51e5658843460b189b185c0366d2cf4cff716f13111b0ea9fd2dce53 |
+| six==1.17.0 | six-1.17.0-py2.py3-none-any.whl; py2-none-any and py3-none-any | [wheel](https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl) | 4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 |
+| typing-extensions==4.15.0 | typing_extensions-4.15.0-py3-none-any.whl; py3-none-any | [wheel](https://files.pythonhosted.org/packages/18/67/36e9267722cc04a6b9f15c7f3441c2363321a3ea07da7ae0c0707beb2a9c/typing_extensions-4.15.0-py3-none-any.whl) | f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548 |
+
+### Provenance and residual risk
+
+The PyPI Integrity API returned one publish/v1 attestation for each of the six wheels whose release pages show provenance. Each statement named the exact wheel and had a subject SHA-256 equal to both the published digest and the independently recomputed bytes. Publisher repositories/workflows matched the project's PyPI source URLs:
+- attrs: python-attrs/attrs, pypi-package.yml.
+- jsonschema: python-jsonschema/jsonschema, ci.yml.
+- jsonschema-specifications: python-jsonschema/jsonschema-specifications, ci.yml.
+- referencing: python-jsonschema/referencing, ci.yml.
+- rpds-py: crate-py/rpds, CI.yml.
+- typing-extensions: python/typing_extensions, publish.yml.
+
+The three exact legacy wheels rfc3339_validator-0.1.4-py2.py3-none-any.whl, rfc3987-1.3.8-py2.py3-none-any.whl and six-1.17.0-py2.py3-none-any.whl had no PyPI provenance. The Product Owner's conditional exception applies only to these filenames; their archive bytes match the published digests and no yanked/comment warning was observed.
+
+Cryptographic signature and transparency-log verification for the six available attestations was unavailable with the permitted installed tooling. This environment had no pypi-attestations or Sigstore verifier. Existing gh 2.106.1 verifies GitHub attestation bundles and does not directly consume PyPI's PEP 740 Integrity API object format. No verifier dependency was installed and no credentials were used. This is unavailable verification, not a failed attestation; do not treat publisher claims or matching subjects as a verified signature. Final acceptance must account for this limitation. PyPI describes provenance as origin evidence, not proof of safe source or build output; [Integrity API](https://docs.pypi.org/api/integrity/), [attestation consumption guidance](https://docs.pypi.org/attestations/consuming-attestations/) and [PyPI security model](https://docs.pypi.org/attestations/security-model/) explain the format and limits.
+
+### Approved CI behavior and reproducible checks
+
+The existing verify job now uses a fresh temporary CPython 3.12.16 venv, records its Python and bootstrap pip versions, and runs all later Python validation with that interpreter. The bootstrap pip is recorded separately and is not one of the nine lock entries.
+
+Before package use, the inline parity check normalizes names and fails on missing, extra, duplicate, or version-drifted pins and malformed/missing hashes. Synthetic parity mutations exercise each rejection. The workflow downloads only hash-locked binary wheels from https://pypi.org/simple with a bounded timeout/retry and no cache. It verifies the exact nine-file wheelhouse, total-size bound, archive digests, METADATA identity and WHEEL tags before install.
+
+The install is offline from the single verified local wheelhouse, using --no-index, --require-hashes and --only-binary=:all:. Pip's install report records each local wheel URL and SHA-256; pip inspect confirms exact installed versions and emits the resolved dependency metadata; pip check must pass. Synthetic, local-only checks reject wrong and missing hashes, an unlisted dependency, and an sdist-only candidate. The sdist fixture's backend writes a marker if invoked; the check requires failure before that marker appears. No package index, authentication, build backend, or downloaded package is involved in those synthetic checks.
+
+Reproducible commands in the CI verify job:
+- Download: python -m pip --disable-pip-version-check download --require-hashes --only-binary=:all: --no-cache-dir --timeout 20 --retries 1 --index-url https://pypi.org/simple --platform manylinux_2_17_x86_64 --implementation cp --python-version 3.12 --abi cp312 --dest "$VALIDATION_WHEELHOUSE" -r validation/requirements-ci-linux-x86_64-py312.txt
+- Install from the verified wheelhouse: python -m pip --disable-pip-version-check install --report "$VALIDATION_INSTALL_REPORT" --require-hashes --only-binary=:all: --no-cache-dir --no-index --find-links "$VALIDATION_WHEELHOUSE" -r validation/requirements-ci-linux-x86_64-py312.txt
+- Inventory and consistency: python -m pip inspect --local; python -m pip check.
+- Existing verification: python -B -m unittest discover -v -s validation -p 'test_*.py'; python -B validation/validate_schema_fixtures.py; python validation/check_gofmt.py; python -B validation/check_cli_smoke.py <built-cli>; go test ./...; go vet ./...; go test -race ./...; go build ./...; go mod verify; five existing cross-build jobs.
+
+Temporary local outcomes before CI: all nine actual archive hashes matched PyPI's published digests; exact filenames, internal Name/Version and compatible wheel tags passed; all seven synthetic parity failures rejected; synthetic wrong-hash, missing-hash, unlisted-dependency and sdist-only cases were rejected with pip 24.0, with no build marker. The local host was Windows / CPython 3.12.3 and could not install the Linux rpds wheel; actual clean installation, pip inspect/check, 58 Python tests, canaries and all Go/cross-build checks are delegated to the exact-head GitHub Actions run. Append its run URL, bootstrap pip version, installed-artifact receipts and outcomes here after completion.
+
+### Acceptance boundary
+
+This authorization is for the bounded CI-specific implementation and a draft PR only. It is not final artifact-integrity or release acceptance. Issue #55 remains open; no merge, release, OSV rerun, or formal C22/C21 closure is authorized. The exact three-wheel provenance exception does not extend to other artifacts. Available attestations remain cryptographically unverified under current permitted tooling; issue #34 advisory coverage remains separate.
