@@ -25,8 +25,465 @@ jobs:
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
           python-version: '3.12.16'
+      - name: Create isolated Python validation environment
+        run: |
+          set -euo pipefail
+          venv_dir="$RUNNER_TEMP/reviewproof-validation-venv"
+          wheelhouse="$RUNNER_TEMP/reviewproof-ci-wheelhouse"
+          python3 -m venv "$venv_dir"
+          mkdir -p "$wheelhouse"
+          echo "VALIDATION_PYTHON=$venv_dir/bin/python" >> "$GITHUB_ENV"
+          echo "VALIDATION_WHEELHOUSE=$wheelhouse" >> "$GITHUB_ENV"
+          echo "VALIDATION_INSTALL_REPORT=$RUNNER_TEMP/reviewproof-pip-install-report.json" >> "$GITHUB_ENV"
+          echo "VALIDATION_INSPECT_REPORT=$RUNNER_TEMP/reviewproof-pip-inspect.json" >> "$GITHUB_ENV"
+          "$venv_dir/bin/python" --version
+          "$venv_dir/bin/python" -m pip --version
+      - name: Verify Python dependency lock parity
+        run: |
+          set -euo pipefail
+          "$VALIDATION_PYTHON" - <<'PY'
+          import pathlib
+          import re
+
+          EXPECTED = {
+              "attrs": "26.1.0",
+              "jsonschema": "4.26.0",
+              "jsonschema-specifications": "2025.9.1",
+              "referencing": "0.37.0",
+              "rpds-py": "2026.6.3",
+              "rfc3339-validator": "0.1.4",
+              "rfc3987": "1.3.8",
+              "six": "1.17.0",
+              "typing-extensions": "4.15.0",
+          }
+          PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.!+_-]*)")
+          SHA256 = re.compile(r"[0-9a-f]{64}")
+
+          def normalize(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def parse(text, locked):
+              result = {}
+              for number, raw in enumerate(text.splitlines(), 1):
+                  line = raw.strip()
+                  if not line or line.startswith("#"):
+                      continue
+                  if "#" in line:
+                      raise ValueError("inline comments are not allowed at line " + str(number))
+                  parts = line.split()
+                  if locked:
+                      if len(parts) != 2 or not parts[1].startswith("--hash=sha256:"):
+                          raise ValueError("expected one SHA-256 hash at line " + str(number))
+                      digest = parts[1][len("--hash=sha256:"):]
+                      if not SHA256.fullmatch(digest):
+                          raise ValueError("invalid SHA-256 at line " + str(number))
+                      pin = parts[0]
+                  else:
+                      if len(parts) != 1:
+                          raise ValueError("canonical manifest must contain exact pins only at line " + str(number))
+                      pin = parts[0]
+                      digest = None
+                  match = PIN.fullmatch(pin)
+                  if not match:
+                      raise ValueError("invalid exact pin at line " + str(number))
+                  name, version = match.groups()
+                  key = normalize(name)
+                  if key in result:
+                      raise ValueError("duplicate normalized package name at line " + str(number))
+                  result[key] = (version, digest)
+              return result
+
+          def validate(canonical_text, lock_text):
+              canonical = parse(canonical_text, False)
+              locked = parse(lock_text, True)
+              canonical_versions = {name: item[0] for name, item in canonical.items()}
+              locked_versions = {name: item[0] for name, item in locked.items()}
+              if canonical_versions != locked_versions:
+                  raise ValueError("canonical manifest and CI lock pins differ")
+              if canonical_versions != EXPECTED:
+                  raise ValueError("the approved nine versions changed")
+              if len(locked) != 9:
+                  raise ValueError("expected exactly nine hash-locked packages")
+              return locked
+
+          canonical_path = pathlib.Path("validation/requirements-ci.txt")
+          lock_path = pathlib.Path("validation/requirements-ci-linux-x86_64-py312.txt")
+          canonical_text = canonical_path.read_text(encoding="utf-8")
+          lock_text = lock_path.read_text(encoding="utf-8")
+          validate(canonical_text, lock_text)
+
+          attrs_line = next(line for line in lock_text.splitlines() if line.startswith("attrs=="))
+          attrs_hash = attrs_line.split()[1]
+          cases = [
+              ("missing pin", canonical_text, "\n".join(line for line in lock_text.splitlines() if not line.startswith("attrs=="))),
+              ("extra pin", canonical_text, lock_text + "reviewproof-extra==1.0 --hash=sha256:" + ("a" * 64) + "\n"),
+              ("duplicate normalized pin", canonical_text, lock_text + "ATTRS==26.1.0 " + attrs_hash + "\n"),
+              ("drifted version", canonical_text, lock_text.replace("attrs==26.1.0", "attrs==26.1.1", 1)),
+              ("missing hash", canonical_text, lock_text.replace(attrs_line, "attrs==26.1.0", 1)),
+              ("invalid hash", canonical_text, lock_text.replace(attrs_hash, "--hash=sha256:" + ("0" * 63), 1)),
+              ("canonical duplicate", canonical_text + "\nATTRS==26.1.0\n", lock_text),
+          ]
+          for label, candidate_canonical, candidate_lock in cases:
+              try:
+                  validate(candidate_canonical, candidate_lock)
+              except ValueError:
+                  print("Synthetic manifest parity rejection passed: " + label)
+              else:
+                  raise SystemExit("Synthetic manifest parity check accepted: " + label)
+          print("Canonical manifest and CI lock parity passed: nine approved exact pins and SHA-256 hashes.")
+
+          PY
+      - name: Download hash-locked Linux validation wheels
+        run: |
+          set -euo pipefail
+          while IFS= read -r name; do
+            case "$name" in PIP_*) unset "$name" ;; esac
+          done < <(compgen -e)
+          export PIP_CONFIG_FILE=/dev/null
+          "$VALIDATION_PYTHON" -m pip --disable-pip-version-check download \
+            --require-hashes --only-binary=:all: --no-cache-dir \
+            --timeout 20 --retries 1 --index-url https://pypi.org/simple \
+            --platform manylinux_2_17_x86_64 --implementation cp \
+            --python-version 3.12 --abi cp312 \
+            --dest "$VALIDATION_WHEELHOUSE" \
+            -r validation/requirements-ci-linux-x86_64-py312.txt
+      - name: Verify downloaded wheel identities
+        run: |
+          set -euo pipefail
+          "$VALIDATION_PYTHON" - <<'PY'
+          import email
+          import hashlib
+          import pathlib
+          import re
+          import zipfile
+
+          EXPECTED_WHEELS = {
+              "attrs-26.1.0-py3-none-any.whl": ("attrs", "26.1.0", {"py3-none-any"}),
+              "jsonschema-4.26.0-py3-none-any.whl": ("jsonschema", "4.26.0", {"py3-none-any"}),
+              "jsonschema_specifications-2025.9.1-py3-none-any.whl": ("jsonschema-specifications", "2025.9.1", {"py3-none-any"}),
+              "referencing-0.37.0-py3-none-any.whl": ("referencing", "0.37.0", {"py3-none-any"}),
+              "rpds_py-2026.6.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl": (
+                  "rpds-py", "2026.6.3",
+                  {"cp312-cp312-manylinux_2_17_x86_64", "cp312-cp312-manylinux2014_x86_64"},
+              ),
+              "rfc3339_validator-0.1.4-py2.py3-none-any.whl": ("rfc3339-validator", "0.1.4", {"py2-none-any", "py3-none-any"}),
+              "rfc3987-1.3.8-py2.py3-none-any.whl": ("rfc3987", "1.3.8", {"py2-none-any", "py3-none-any"}),
+              "six-1.17.0-py2.py3-none-any.whl": ("six", "1.17.0", {"py2-none-any", "py3-none-any"}),
+              "typing_extensions-4.15.0-py3-none-any.whl": ("typing-extensions", "4.15.0", {"py3-none-any"}),
+          }
+
+          def normalize(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          lock_hashes = {}
+          for raw in pathlib.Path("validation/requirements-ci-linux-x86_64-py312.txt").read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              pin, option = line.split()
+              match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.!+_-]*)", pin)
+              if not match or not option.startswith("--hash=sha256:"):
+                  raise SystemExit("malformed hash lock entry")
+              name, version = match.groups()
+              lock_hashes[normalize(name)] = (version, option[len("--hash=sha256:"):])
+
+          wheelhouse = pathlib.Path(__import__("os").environ["VALIDATION_WHEELHOUSE"])
+          entries = list(wheelhouse.iterdir())
+          expected_names = set(EXPECTED_WHEELS)
+          actual_names = {item.name for item in entries if item.is_file()}
+          if len(entries) != 9 or actual_names != expected_names:
+              raise SystemExit("wheelhouse is not the exact nine approved wheels")
+          if sum(item.stat().st_size for item in entries) > 20 * 1024 * 1024:
+              raise SystemExit("wheelhouse exceeded the 20 MiB bound")
+
+          for filename, (expected_name, expected_version, expected_tags) in EXPECTED_WHEELS.items():
+              path = wheelhouse / filename
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              version, locked_digest = lock_hashes.get(normalize(expected_name), (None, None))
+              if version != expected_version or digest != locked_digest:
+                  raise SystemExit("wheel digest or lock version mismatch for " + filename)
+              with zipfile.ZipFile(path) as archive:
+                  metadata_paths = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+                  wheel_paths = [name for name in archive.namelist() if name.endswith(".dist-info/WHEEL")]
+                  if len(metadata_paths) != 1 or len(wheel_paths) != 1:
+                      raise SystemExit("wheel metadata layout mismatch for " + filename)
+                  metadata = email.message_from_bytes(archive.read(metadata_paths[0]))
+                  wheel_metadata = archive.read(wheel_paths[0]).decode("utf-8")
+              tags = {line.partition(":")[2].strip() for line in wheel_metadata.splitlines() if line.startswith("Tag:")}
+              if normalize(metadata.get("Name", "")) != normalize(expected_name) or metadata.get("Version") != expected_version:
+                  raise SystemExit("wheel internal name/version mismatch for " + filename)
+              if tags != expected_tags:
+                  raise SystemExit("wheel internal tags mismatch for " + filename)
+              print("Wheel receipt: " + filename + " tags=" + ",".join(sorted(tags)) + " sha256=" + digest)
+          print("Exact wheelhouse identity and compatibility checks passed; archives were inspected but not executed.")
+
+          PY
+      - name: Run synthetic offline integrity checks
+        run: |
+          set -euo pipefail
+          "$VALIDATION_PYTHON" - <<'PY'
+          import base64
+          import csv
+          import hashlib
+          import io
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          import zipfile
+
+          def make_wheel(directory, name, version, requires=()):
+              dist = name.replace("-", "_").replace(".", "_") + "-" + version + ".dist-info"
+              metadata = "Metadata-Version: 2.1\nName: " + name + "\nVersion: " + version + "\n"
+              metadata += "".join("Requires-Dist: " + requirement + "\n" for requirement in requires)
+              wheel_metadata = (
+                  "Wheel-Version: 1.0\nGenerator: c22psf03-inline-negative-check\n"
+                  "Root-Is-Purelib: true\nTag: py3-none-any\n"
+              )
+              entries = {
+                  dist + "/METADATA": metadata.encode(),
+                  dist + "/WHEEL": wheel_metadata.encode(),
+              }
+              record = io.StringIO(newline="")
+              writer = csv.writer(record, lineterminator="\n")
+              for path, data in entries.items():
+                  encoded = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+                  writer.writerow((path, "sha256=" + encoded, str(len(data))))
+              writer.writerow((dist + "/RECORD", "", ""))
+              entries[dist + "/RECORD"] = record.getvalue().encode()
+              filename = name.replace("-", "_") + "-" + version + "-py3-none-any.whl"
+              result = pathlib.Path(directory) / filename
+              with zipfile.ZipFile(result, "w", zipfile.ZIP_DEFLATED) as archive:
+                  for path, data in entries.items():
+                      archive.writestr(path, data)
+              return result
+
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          def run_pip(wheelhouse, requirement, root, marker=None):
+              root.mkdir(parents=True, exist_ok=True)
+              req = root / "requirements.txt"
+              req.write_text(requirement, encoding="utf-8")
+              destination = root / "downloaded"
+              destination.mkdir()
+              env = dict(os.environ)
+              for key in list(env):
+                  if key.upper().startswith("PIP_"):
+                      env.pop(key)
+              env["PIP_CONFIG_FILE"] = os.devnull
+              if marker:
+                  env["C22PS_F03_MARKER"] = str(marker)
+              command = [
+                  sys.executable, "-m", "pip", "--disable-pip-version-check", "download",
+                  "--require-hashes", "--only-binary=:all:", "--no-cache-dir", "--no-index",
+                  "--find-links", str(wheelhouse), "--dest", str(destination), "-r", str(req),
+              ]
+              return subprocess.run(command, env=env, capture_output=True, text=True, timeout=30)
+
+          def expect_failure(label, result, marker=None, required_text=None):
+              output = (result.stdout + "\n" + result.stderr).lower()
+              if result.returncode == 0:
+                  raise SystemExit(label + " unexpectedly succeeded")
+              if required_text and required_text.lower() not in output:
+                  raise SystemExit(label + " failed for an unexpected reason")
+              if marker and marker.exists():
+                  raise SystemExit(label + " executed the synthetic build backend")
+              print("Synthetic integrity rejection passed: " + label)
+
+          with tempfile.TemporaryDirectory(prefix="c22psf03-negative-") as directory:
+              root = pathlib.Path(directory)
+              wheelhouse = root / "wheels"
+              wheelhouse.mkdir()
+
+              wrong_wheel = make_wheel(wheelhouse, "synthetic-dep", "1.0")
+              wrong = run_pip(
+                  wheelhouse,
+                  "synthetic-dep==1.0 --hash=sha256:" + ("0" * 64) + "\n",
+                  root / "wrong-hash",
+              )
+              expect_failure("wrong hash", wrong, required_text="hash")
+
+              missing = run_pip(wheelhouse, "synthetic-dep==1.0\n", root / "missing-hash")
+              expect_failure("missing hash", missing, required_text="hash")
+
+              root_wheel = make_wheel(wheelhouse, "synthetic-root", "1.0", ["synthetic-dependency==1.0"])
+              make_wheel(wheelhouse, "synthetic-dependency", "1.0")
+              unlisted = run_pip(
+                  wheelhouse,
+                  "synthetic-root==1.0 --hash=sha256:" + digest(root_wheel) + "\n",
+                  root / "unlisted-dependency",
+              )
+              expect_failure("unlisted dependency", unlisted, required_text="synthetic-dependency")
+
+              source_dir = root / "sdist-source"
+              source_dir.mkdir()
+              backend = (
+                  "import os\nfrom pathlib import Path\n"
+                  "def mark(): Path(os.environ['C22PS_F03_MARKER']).write_text('executed')\n"
+                  "def get_requires_for_build_wheel(config_settings=None): mark(); return []\n"
+                  "def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None): mark(); raise RuntimeError('backend ran')\n"
+                  "def build_wheel(wheel_directory, config_settings=None, metadata_directory=None): mark(); raise RuntimeError('backend ran')\n"
+              )
+              (source_dir / "pyproject.toml").write_text(
+                  '[build-system]\nrequires = []\nbuild-backend = "marker_backend"\nbackend-path = ["."]\n',
+                  encoding="utf-8",
+              )
+              (source_dir / "marker_backend.py").write_text(backend, encoding="utf-8")
+              (source_dir / "PKG-INFO").write_text(
+                  "Metadata-Version: 2.1\nName: synthetic-sdist-only\nVersion: 1.0\n",
+                  encoding="utf-8",
+              )
+              sdist = wheelhouse / "synthetic-sdist-only-1.0.tar.gz"
+              with tarfile.open(sdist, "w:gz") as archive:
+                  for name in ("pyproject.toml", "marker_backend.py", "PKG-INFO"):
+                      archive.add(source_dir / name, arcname="synthetic-sdist-only-1.0/" + name)
+              marker = root / "backend-executed"
+              sdist_only = run_pip(
+                  wheelhouse,
+                  "synthetic-sdist-only==1.0 --hash=sha256:" + digest(sdist) + "\n",
+                  root / "sdist-only",
+                  marker=marker,
+              )
+              expect_failure(
+                  "sdist-only candidate before build backend",
+                  sdist_only,
+                  marker=marker,
+                  required_text="no matching distribution",
+              )
+
+          PY
+      - name: Install verified wheels offline
+        run: |
+          set -euo pipefail
+          while IFS= read -r name; do
+            case "$name" in PIP_*) unset "$name" ;; esac
+          done < <(compgen -e)
+          export PIP_CONFIG_FILE=/dev/null
+          "$VALIDATION_PYTHON" -m pip --disable-pip-version-check install \
+            --report "$VALIDATION_INSTALL_REPORT" --require-hashes \
+            --only-binary=:all: --no-cache-dir --no-index \
+            --find-links "$VALIDATION_WHEELHOUSE" \
+            -r validation/requirements-ci-linux-x86_64-py312.txt
+      - name: Verify installed artifact identity and dependency graph
+        run: |
+          set -euo pipefail
+          "$VALIDATION_PYTHON" -m pip inspect --local > "$VALIDATION_INSPECT_REPORT"
+          "$VALIDATION_PYTHON" -m pip check
+          "$VALIDATION_PYTHON" - "$VALIDATION_INSTALL_REPORT" "$VALIDATION_INSPECT_REPORT" "$VALIDATION_WHEELHOUSE" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          from urllib.parse import unquote, urlsplit
+
+          expected = {
+              "attrs": ("26.1.0", "attrs-26.1.0-py3-none-any.whl"),
+              "jsonschema": ("4.26.0", "jsonschema-4.26.0-py3-none-any.whl"),
+              "jsonschema-specifications": ("2025.9.1", "jsonschema_specifications-2025.9.1-py3-none-any.whl"),
+              "referencing": ("0.37.0", "referencing-0.37.0-py3-none-any.whl"),
+              "rpds-py": ("2026.6.3", "rpds_py-2026.6.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"),
+              "rfc3339-validator": ("0.1.4", "rfc3339_validator-0.1.4-py2.py3-none-any.whl"),
+              "rfc3987": ("1.3.8", "rfc3987-1.3.8-py2.py3-none-any.whl"),
+              "six": ("1.17.0", "six-1.17.0-py2.py3-none-any.whl"),
+              "typing-extensions": ("4.15.0", "typing_extensions-4.15.0-py3-none-any.whl"),
+          }
+
+          def normalize(name):
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          lock_hashes = {}
+          for raw in pathlib.Path("validation/requirements-ci-linux-x86_64-py312.txt").read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              pin, option = line.split()
+              match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9.!+_-]*)", pin)
+              if not match or not option.startswith("--hash=sha256:"):
+                  raise SystemExit("malformed CI lock in installation receipt check")
+              lock_hashes[normalize(match.group(1))] = (
+                  match.group(2), option[len("--hash=sha256:"):]
+              )
+          if set(lock_hashes) != set(expected):
+              raise SystemExit("installed-artifact check did not find exactly nine lock entries")
+          install_report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          inspect_report = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+          wheelhouse = pathlib.Path(sys.argv[3]).resolve()
+          receipts = {}
+          for item in install_report.get("install", []):
+              metadata = item.get("metadata") or {}
+              name = normalize(metadata.get("name", ""))
+              if name in receipts or name not in expected:
+                  raise SystemExit("unexpected or duplicate installed artifact in pip report")
+              version, expected_file = expected[name]
+              info = item.get("download_info") or {}
+              parsed = urlsplit(info.get("url", ""))
+              if parsed.scheme != "file":
+                  raise SystemExit("pip install report did not use a local wheelhouse file")
+              artifact_path = pathlib.Path(unquote(parsed.path))
+              if artifact_path.resolve().parent != wheelhouse or artifact_path.name != expected_file:
+                  raise SystemExit("pip install report artifact path did not match the approved wheel")
+              archive_info = info.get("archive_info") or {}
+              hashes = archive_info.get("hashes") or {}
+              digest = hashes.get("sha256")
+              if not digest:
+                  raw_hash = archive_info.get("hash", "")
+                  if raw_hash.startswith("sha256="):
+                      digest = raw_hash.split("=", 1)[1]
+              if lock_hashes[name] != (version, digest):
+                  raise SystemExit("pip install report SHA-256 mismatch for " + name)
+              receipts[name] = (version, expected_file, digest, metadata.get("version"))
+          if set(receipts) != set(expected):
+              raise SystemExit("pip install report did not contain exactly the nine approved wheels")
+          for name, (version, filename) in expected.items():
+              installed_version, installed_file, digest, report_version = receipts[name]
+              if installed_version != version or report_version != version or installed_file != filename:
+                  raise SystemExit("pip install report version or filename mismatch for " + name)
+              if not digest or len(digest) != 64:
+                  raise SystemExit("pip install report omitted the archive SHA-256 for " + name)
+
+          installed = {}
+          for item in inspect_report.get("installed", []):
+              metadata = item.get("metadata") or {}
+              name = normalize(metadata.get("name", ""))
+              if name in installed:
+                  raise SystemExit("pip inspect reported a duplicate installed distribution")
+              installed[name] = (metadata, item.get("direct_url"))
+          if not set(expected).issubset(installed):
+              raise SystemExit("pip inspect omitted an approved package")
+          if set(installed) - set(expected) - {"pip"}:
+              raise SystemExit("pip inspect found an unlisted installed package")
+          for name, (version, filename) in expected.items():
+              metadata, direct_url = installed[name]
+              if metadata.get("version") != version:
+                  raise SystemExit("pip inspect version mismatch for " + name)
+              if direct_url:
+                  direct = urlsplit(direct_url.get("url", ""))
+                  direct_path = pathlib.Path(unquote(direct.path))
+                  if direct.scheme != "file" or direct_path.name != filename or direct_path.resolve().parent != wheelhouse:
+                      raise SystemExit("pip inspect direct URL mismatch for " + name)
+                  direct_info = direct_url.get("archive_info") or {}
+                  direct_hashes = direct_info.get("hashes") or {}
+                  direct_digest = direct_hashes.get("sha256")
+                  if not direct_digest:
+                      raw_hash = direct_info.get("hash", "")
+                      if raw_hash.startswith("sha256="):
+                          direct_digest = raw_hash.split("=", 1)[1]
+                  if direct_digest and direct_digest != receipts[name][2]:
+                      raise SystemExit("pip inspect direct URL hash mismatch for " + name)
+              requirements = metadata.get("requires_dist") or []
+              print("Installed graph: " + name + "==" + version + " requires=" + json.dumps(requirements, sort_keys=True))
+              print("Installed artifact receipt: " + filename + " sha256=" + receipts[name][2])
+          if inspect_report.get("pip_version") is None:
+              raise SystemExit("pip inspect omitted the bootstrap pip version")
+          print("pip inspect bootstrap version: " + str(inspect_report["pip_version"]))
+          print("pip inspect contains exactly nine validation packages plus the pip bootstrap; pip check passed.")
+          PY
       - name: Verify formatting
-        run: python3 validation/check_gofmt.py
+        run: |
+          "$VALIDATION_PYTHON" validation/check_gofmt.py
       - name: Test
         run: go test ./...
       - name: Vet
@@ -37,20 +494,19 @@ jobs:
         run: go build ./...
       - name: Verify modules
         run: go mod verify
-      - name: Install pinned schema validation tooling
-        run: python3 -m pip install --disable-pip-version-check -r validation/requirements-ci.txt
       - name: Test offline validation tooling
-        run: python3 -B -m unittest discover -v -s validation -p 'test_*.py'
+        run: |
+          "$VALIDATION_PYTHON" -B -m unittest discover -v -s validation -p 'test_*.py'
       - name: Validate report fixtures and schema formats
-        run: python3 -B validation/validate_schema_fixtures.py
+        run: |
+          "$VALIDATION_PYTHON" -B validation/validate_schema_fixtures.py
       - name: Build and smoke test CLI executable
         run: |
           set -euo pipefail
           build_dir="$(mktemp -d)"
           trap 'rm -rf "$build_dir"' EXIT
           go build -trimpath -o "$build_dir/gh-reviewproof" .
-          python3 -B validation/check_cli_smoke.py "$build_dir/gh-reviewproof"
-
+          "$VALIDATION_PYTHON" -B validation/check_cli_smoke.py "$build_dir/gh-reviewproof"
   cross-build:
     name: Cross-build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest
