@@ -65,3 +65,36 @@ The Linux verify job's task-owned temporary root cleanup passed after the direct
 3. **linux/arm64 and both Darwin targets:** provide already-authorized native hardware/runners, or obtain a separate owner decision for native hosted runners/workflow changes. No runner or workflow changes are authorized here.
 
 This is preparatory compatibility evidence only. Cross-compilation is not native execution; one current Linux native smoke lacks a retained executable identity, current Windows native verification is blocked by the unavailable pinned compiler, and four targets have no current native run. C21, formal C22, native authentication, extension dispatch, advisory clearance, publisher provenance, and release acceptance remain separate and unresolved.
+
+## C22-PN-R1 — Five-Target Hosted Native Offline Verification
+
+Recorded: 2026-12-14
+Status: `C22_PN_R1_PARTIAL_EVIDENCE_READY`
+Authorized task branch: `audit/32-native-hosted-matrix`
+Owner authorization: [issue #32 comment 7703720446](https://github.com/AliMoharramy/gh-reviewproof/issues/32#issuecomment-7703720446)
+
+### Baseline and diagnostic attempt
+
+The approved source baseline remained main commit `09f341a10fc2c83fb333890008ffdb20e3253a99`, tree `f0d473fef79e04ac3f7d2e657d3f75ebd2bcfac3`. Temporary diagnostic workflow commit `0a9c617ddbee977f1f0c79287ff95a1e7200d0c9` added only `.github/workflows/native-smoke-diagnostic.yml` to the task branch. Static validation of its workflow structure and embedded Python passed before publication.
+
+GitHub recorded [workflow run 49335202506](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49335202506) against that workflow commit. The run metadata reports event `push`, attempt 1, completed with conclusion `failure`; the run has zero jobs, and the commit has zero check runs. No pull request existed when this run appeared. The workflow source was configured for `pull_request` opened only, so the recorded push event was unexpected. Available run metadata does not identify a runner or failed step.
+
+The attempt ended before any matrix job was created. No matrix step checked out the approved product source, built an executable, verified an artifact header, ran the smoke checker, or performed runner cleanup. There are no R1 platform receipts, artifact sizes or hashes, VCS build records, native smoke outcomes, or task-root cleanup results. Static validation is workflow-file evidence only; it is not hosted execution evidence.
+
+No rerun, reopen, dispatch, retry, or recovery attempt was made. This record captures the single attempt and stops within the owner's no-recovery boundary. The temporary diagnostic workflow was removed from the proposed final branch tree by ordinary cleanup; its commit and run remain in history for audit.
+
+### Per-target R1 disposition
+
+| Runner | Target | R1 outcome |
+| --- | --- | --- |
+| `ubuntu-24.04` | `linux/amd64` | `NOT RUN — no matrix job was created` |
+| `ubuntu-24.04-arm` | `linux/arm64` | `NOT RUN — no matrix job was created` |
+| `windows-2025` | `windows/amd64` | `NOT RUN — no matrix job was created` |
+| `macos-15-intel` | `darwin/amd64` | `NOT RUN — no matrix job was created` |
+| `macos-15` | `darwin/arm64` | `NOT RUN — no matrix job was created` |
+
+These outcomes do not mean a platform was unavailable or that a native build or smoke failed. No target runner was allocated. The earlier C22-PN evidence above remains unchanged and historical; it does not become R1 evidence.
+
+### Scope and remaining limits
+
+The proposed PR records this outcome as documentation only. Its final branch diff contains this evidence note; the temporary workflow is absent. Existing CI configuration and product, validation, test, schema, lock, and gate files remain unchanged. Issue #32 remains open. This partial record does not establish native verification for any target and does not imply formal C22, security, or release acceptance.
