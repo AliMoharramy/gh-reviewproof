@@ -1,0 +1,74 @@
+# Candidate packaging verification
+
+C23-PKG · [Issue #44](https://github.com/AliMoharramy/gh-reviewproof/issues/44) · Candidate source `42a67ac4900c47e8dac0d18a9140b84db6ec0f69`
+
+The owner authorized early local packaging preparation while formal C22 remains open. The build used a clean detached checkout of the verified main commit, Go 1.26.12 on Windows/amd64, CPython 3.12.3, and no credentials. Go 1.26 was a supported release line and 1.26.12 was its latest listed patch when checked. Recheck support and advisories for any later candidate. [Go release history](https://go.dev/doc/devel/release) · [Approved builder selection](C22PS-F02-remediation.md)
+
+## Candidate assets
+
+GitHub CLI uses platform and architecture suffixes for binary extension assets. These names follow that convention and the repository's [technical design](TDD.md). The module metadata in each binary reports `v0.0.0-20261226123938-42a67ac4900c`, the exact source revision and `vcs.modified=false`. The Windows executable reports `0.1.0-alpha (development)`. [GitHub CLI asset naming](https://docs.github.com/en/github-cli/github-cli/creating-github-cli-extensions#creating-a-precompiled-extension-manually)
+
+| Target | Asset | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| darwin/amd64 | `gh-reviewproof-darwin-amd64` | 13432576 | `0b2491bde854b0d17c9a3cacf1fcd947b965537e6da97efdb83c2d7fb75abdb3` |
+| darwin/arm64 | `gh-reviewproof-darwin-arm64` | 12536642 | `ca049a0adae197821a8b908582aaab7d035fda028c0aa407f93e221288d20b29` |
+| linux/amd64 | `gh-reviewproof-linux-amd64` | 13202624 | `ff264da9284b47c1de378d0edac330541ed6617f94631b069925d9a1d60137bf` |
+| linux/arm64 | `gh-reviewproof-linux-arm64` | 12246597 | `79716331ee3444fd8f73f68ecbd9cff70e46eca7d002663bbfc31c0bf0091f37` |
+| windows/amd64 | `gh-reviewproof-windows-amd64.exe` | 13317120 | `36abaeb354cc1967f84a3b502cfb92c0338d33037fa3b7629208f1a72a553bcf` |
+
+All five names and ELF, Mach-O, or PE headers passed the [existing artifact verifier](../validation/verify_cross_build_artifact.py). The `go version -m` checks confirmed the module path, Go 1.26.12, target, CGO setting, and clean VCS identity for each file. The initial local check assumed module version `(devel)` and stopped after building and checking the headers. Reverification of the same files matched the actual pseudo-version to the Git commit timestamp and SHA. PowerShell produced `SHA256SUMS`; a separate Python SHA-256 pass verified all five files, exact inventory, order, and sizes. The Windows executable passed all six [offline smoke cases](../validation/check_cli_smoke.py), including help and version. Linux and macOS binaries were cross-built and inspected on this host. Their native runs remain pending.
+
+The binaries, `SHA256SUMS` and `build-metadata.json` are retained locally outside the checkout for review. A second clean checkout on the same host reproduced all five SHA-256 digests using the recipe below. Cross-host byte-for-byte reproducibility remains unverified.
+
+## Reproduce the local build
+
+From a clean checkout of the candidate revision fetched without tags, use the approved Go 1.26.12 executable and Python 3.12. The output must be outside the checkout so the build is stamped with a clean source revision.
+
+```powershell
+$revision = '42a67ac4900c47e8dac0d18a9140b84db6ec0f69'
+if ((git rev-parse HEAD) -ne $revision -or (git status --porcelain)) {
+    throw 'Check out the verified revision in a clean worktree.'
+}
+if ((go version) -ne 'go version go1.26.12 windows/amd64') {
+    throw 'Use the verified Go 1.26.12 Windows/amd64 toolchain.'
+}
+$out = Join-Path ([IO.Path]::GetTempPath()) ('reviewproof-candidate-' + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $out | Out-Null
+$env:GOENV = 'off'
+$env:GOFLAGS = ''
+$env:GOWORK = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOMODCACHE = $out + '-module-cache'
+$env:CGO_ENABLED = '0'
+foreach ($name in 'GOEXPERIMENT', 'GOAMD64', 'GOARM64') {
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+}
+$sums = foreach ($target in 'darwin/amd64', 'darwin/arm64', 'linux/amd64', 'linux/arm64', 'windows/amd64') {
+    $env:GOOS, $env:GOARCH = $target.Split('/')
+    $asset = 'gh-reviewproof-' + $target.Replace('/', '-')
+    if ($env:GOOS -eq 'windows') { $asset += '.exe' }
+    $path = Join-Path $out $asset
+    go build -p 2 -trimpath -buildvcs=true -o $path .
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for $target" }
+    python -B validation/verify_cross_build_artifact.py --path $path --goos $env:GOOS --goarch $env:GOARCH | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Header verification failed for $target" }
+    go version -m $path | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Build metadata unavailable for $target" }
+    $digest = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$digest  $asset"
+}
+[IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), ($sums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+```
+
+For each asset, compare the emitted build settings with the target and source revision and require `CGO_ENABLED=0` and `vcs.modified=false`. Independently read the five files and recompute SHA-256, comparing exact names and digests against the manifest. Run `python -B validation/check_cli_smoke.py <native-binary>` on a matching native environment.
+
+## Proposed separation of build and publication
+
+- Use a separate, manually dispatched workflow limited to a reviewed commit on the protected main branch. Give the candidate job only `contents: read`, set checkout `persist-credentials: false`, and pin checkout and setup-go to the immutable SHAs already reviewed in [CI](../.github/workflows/ci.yml). The current pins are `actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803` and `actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16`.
+- Check out the full reviewed SHA and run the same five-target build and verification. Retain the five binaries, checksum manifest and build receipts as run artifacts only after verifying their exact inventory. If hosted artifact upload is added, verify and pin the upload action to its full commit SHA before enabling it. Give the build job no repository-write privileges or secrets.
+- Use a distinct owner-approved publication job with `contents: write` only when publication is authorized under protected release controls. Verify the approved source SHA and recompute checksums on the exact downloaded build artifacts before upload. Keep untrusted PR events away from that job and from release credentials. SBOM and signed provenance are options for separate review.
+- Verify native direct execution on each available target. After separate authorization, test install and dispatch with the supported patched minimum and current GitHub CLI from clean environments against an approved candidate. Record the selected asset, checksum and source revision, exact gh version, platform, dispatch and smoke results, and any untested target. Authenticated inspect remains a separately authorized check under [AT-09](ACCEPTANCE-TESTS.md#at-09--distribution-and-maintainability).
+
+This proposal adds no active workflow. No tag, release, upload, or extension install was performed. Formal C22, C23, and release decisions remain subject to their existing prerequisites. [Status and release gates](STATUS.md)
