@@ -365,6 +365,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
 
@@ -378,8 +379,19 @@ func main() {
 		return
 	}
 	if mode == "recover-later" {
-		time.Sleep(4000 * time.Millisecond)
-		return
+		directory := os.Getenv("C22P_F01_LATE_RECOVERY_DIRECTORY")
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			_, firstRecovery := os.Stat(filepath.Join(directory, ".first-recovery.lock"))
+			_, secondRecovery := os.Stat(filepath.Join(directory, ".evidence.lock"))
+			if firstRecovery == nil && secondRecovery == nil {
+				// Give recovery time to verify the PID and start waiting on the child.
+				time.Sleep(4 * time.Second)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		os.Exit(6)
 	}
 	if mode == "hold-boundary" {
 		time.Sleep(400 * time.Millisecond)
@@ -562,6 +574,7 @@ func main() {
 	[void][System.IO.Directory]::CreateDirectory($lateProcessDirectory)
 	$lateProcessStartInfo = [System.Diagnostics.ProcessStartInfo]::new($lifecycleBinary)
 	$lateProcessStartInfo.Arguments = 'recover-later'
+	$lateProcessStartInfo.EnvironmentVariables['C22P_F01_LATE_RECOVERY_DIRECTORY'] = $lateProcessDirectory
 	$lateProcessStartInfo.UseShellExecute = $false
 	$lateProcessStartInfo.CreateNoWindow = $true
 	$lateProcess = [System.Diagnostics.Process]::new()
@@ -587,12 +600,16 @@ func main() {
 				'_process_' + $lateStillRunningManifest.process_status +
 				'_exit_' + $lateStillRunningManifest.process_exit_code)
 		}
+		# Let the fixture distinguish the second recovery lock from the first.
+		[System.IO.File]::Move((Join-Path $lateProcessDirectory '.evidence.lock'),
+			(Join-Path $lateProcessDirectory '.first-recovery.lock'))
 		$lateProcessCompletedCode = Invoke-Collector -Arguments ([string[]]@()) -Directory $lateProcessDirectory -Recover -RecoveryWait 6000
 		if (-not $lateProcess.WaitForExit(1000)) { throw 'offline_lifecycle_late_process_did_not_exit_during_recovery' }
 		$lateProcess.Refresh()
 		$lateProcessExitCode = [int]$lateProcess.ExitCode
 		$lateProcessCompletedManifest = Get-Content -LiteralPath (Join-Path $lateProcessDirectory 'manifest.json') -Raw | ConvertFrom-Json
-		if ($lateProcessCompletedCode -ne 1 -or $lateProcessCompletedManifest.collector_lifecycle_failed -ne $true -or
+		if ($lateProcessCompletedCode -ne 1 -or $lateProcessExitCode -ne 0 -or
+			$lateProcessCompletedManifest.collector_lifecycle_failed -ne $true -or
 			$lateProcessCompletedManifest.process_status -ne 'completed' -or
 			$lateProcessCompletedManifest.process_exit_code -ne $lateProcessExitCode -or
 			$lateProcessCompletedManifest.collection_status -ne 'interrupted' -or
