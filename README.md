@@ -9,7 +9,7 @@
 
 ReviewProof is an open-source, read-only CLI written in Go for developers, maintainers, and AI coding agents. It correlates original pull request review anchors with changes between immutable Git commits and reports the structural facts, provenance, coverage, and uncertainty behind each observation.
 
-> **Development preview.** The integrated CLI and its offline regression suite are implemented. Authenticated live validation has not yet passed; an offline-reproduced report-mapping defect has been corrected and is awaiting a live rerun. No installable release or verified extension installation is available. See [current project status](docs/STATUS.md).
+> **Development preview.** The integrated CLI and offline regression suite are available from source. The project status tracks accepted validation evidence and open benchmark, installation, and release gates. [Current project status](docs/STATUS.md)
 
 ## Why ReviewProof?
 
@@ -29,15 +29,11 @@ ReviewProof is evidence infrastructure, not an AI reviewer, semantic verifier, o
 
 These capabilities describe the implemented and offline-tested scope, not a claim of full live acceptance or empirical accuracy.
 
-## Quick start — build from source
+## Quick start
 
-Requirements:
+### Build and check the development CLI
 
-- Git and Go 1.26 (module baseline: 1.26.0).
-- A trusted, supported GitHub CLI (`gh`) with `gh auth token --no-refresh`. The upstream feature floor is v2.103.0; use a current patched version. v2.106.1 was used in the initial Windows live attempt. The full compatibility matrix is pending.
-- Existing GitHub.com authentication for inspection. ReviewProof does not initiate login or refresh credentials.
-
-Clone the public repository:
+Install Git and Go 1.26 or newer. The module declares Go 1.26.0, and CI uses Go 1.26.12. The help and version checks run offline once you have the source.
 
 ```bash
 git clone https://github.com/AliMoharramy/gh-reviewproof.git
@@ -47,59 +43,58 @@ go build -o gh-reviewproof .
 ./gh-reviewproof --version
 ```
 
-On Windows PowerShell, use:
+On Windows PowerShell, run these commands from the cloned repository.
 
 ```powershell
 go build -o gh-reviewproof.exe .
 .\gh-reviewproof.exe --help
 .\gh-reviewproof.exe --version
-gh --version
-gh auth token --help
 ```
 
-Help and version are offline. Before inspecting, ensure the last help command lists `--no-refresh`. Do not print or paste tokens. These are source-build instructions; installation as a GitHub CLI extension is planned but has not passed the distribution gate.
+These commands build the development executable from source. Verification of installation from a published GitHub CLI extension release is pending. [Current project status](docs/STATUS.md)
 
-## Usage
+### Inspect a pull request
+
+Inspection uses the network and requires existing GitHub.com authentication in a trusted, patched GitHub CLI (`gh`) on your PATH. Check support for `--no-refresh` with `gh auth token --help`. The flag first appeared in v2.103.0. ReviewProof uses the existing credential without initiating login or refresh. [Authentication design](docs/ADR.md#adr-020--non-refreshing-credential-acquisition)
 
 ```text
 gh-reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved]
 ```
 
-Replace the example target below with an actual public PR. Use `.\gh-reviewproof.exe` on Windows.
+Replace the placeholder with a public GitHub.com pull request URL or quoted `owner/repo#123`. Put flags after the target. In Windows PowerShell, use `.\gh-reviewproof.exe` in place of `./gh-reviewproof`.
 
 ```bash
 ./gh-reviewproof inspect 'owner/repo#123'
-./gh-reviewproof inspect 'https://github.com/owner/repo/pull/123' --format json
+./gh-reviewproof inspect 'https://github.com/owner/repo/pull/123' --format json --unresolved
 ./gh-reviewproof inspect 'owner/repo#123' --format markdown
-./gh-reviewproof inspect 'owner/repo#123' --format json --unresolved
 ```
 
-The default format is terminal. The optional filter retains unresolved and unknown-resolution records, omits only records known to be resolved, and preserves relevant global limitations. JSON is intended for automation and agent workflows; Markdown is suitable for human review.
+Terminal is the default. Use JSON for structured consumers and Markdown for readable reports. The `--unresolved` filter omits records known to be resolved, retains unresolved and unknown-resolution records, and preserves relevant report-wide limitations.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Complete validated report |
 | 3 | Valid partial report with explicit limitations |
-| 1 | Fatal failure; no valid report is published |
+| 1 | Fatal error. A write failure can leave incomplete bytes on stdout. |
 | 2 | Invalid command or usage |
 
-A writer failure may leave partial stdout bytes with exit 1. Consumers must check the exit code and validate the report, not interpret the presence of bytes as success. Diagnostics are sent to stderr. Neither exit 0 nor exit 3 authorizes merging.
+Reports go to stdout and diagnostics go to stderr. For automation, accept reports only from exits 0 and 3, then validate the JSON and its invariants. [JSON Schema 0.1.0](schemas/report-v0.1.0.json) · [Technical design](docs/TDD.md)
 
-## Interpreting evidence
+### Interpret the report
 
-| Classification | Meaning |
+| Classification | Evidence |
 | --- | --- |
-| `range_overlap_observed` | Verified changed old-line intervals overlap the original anchor |
-| `adjacent_insertion_observed` | Verified insertion is adjacent to or within the anchor boundary |
-| `change_elsewhere_in_file` | Verified endpoint changes occur elsewhere in the file |
-| `file_unchanged` | Verified endpoint file bytes are identical |
-| `file_renamed` | Verified file-level rename; range mapping remains unknown |
-| `file_removed` | Verified file-level removal; range evidence remains unknown |
-| `unknown` | Required evidence is unsupported, missing, conflicted, or otherwise insufficient |
+| `range_overlap_observed` | Verified changed old-line intervals overlap the original anchor. |
+| `adjacent_insertion_observed` | A verified insertion is adjacent to or within the anchor boundaries. |
+| `change_elsewhere_in_file` | The verified endpoint change is elsewhere in the file. |
+| `file_unchanged` | The endpoint file bytes are identical. |
+| `file_renamed` | File-level rename evidence is verified. Range mapping remains unknown. |
+| `file_removed` | File-level removal evidence is verified. Range evidence remains unknown. |
+| `unknown` | Required evidence is unsupported, missing, conflicting, or otherwise insufficient. Check the coverage reasons. |
 
-A verified endpoint comparison is not a reconstruction of every intermediate edit. Platform state is mutable and not atomically captured. A matched head recheck does not guarantee atomic thread state. Unknown and false are distinct. All records retain `semantic_verification: "unknown"` and `requires_human_review: true`.
+In the synthetic partial report, the thread is marked resolved and the PR head matches on recheck. The original anchor commit is missing, so the structural classification is `unknown` and `direct_overlap` is `null`. That null records insufficient evidence to determine overlap. You can read the sample offline. [Synthetic JSON report](internal/report/testdata/c18/partial.json) · [Matching Markdown snapshot](internal/report/testdata/c19/partial-markdown.txt)
 
-For machine consumers, use the [JSON Schema 0.1.0](schemas/report-v0.1.0.json) and the additional [technical invariants](docs/TDD.md). Treat unsupported schema versions conservatively.
+The endpoint net diff compares two immutable revisions. Intermediate edits can disappear from that comparison. Thread state is observed separately and remains non-atomic even with a matched head recheck. Every record has `semantic_verification` set to `"unknown"` and `requires_human_review` set to `true`. Review the original concern and code yourself before deciding whether to resolve a thread or merge the PR.
 
 ## Architecture
 
@@ -130,7 +125,7 @@ See [threat model](docs/THREAT-MODEL.md), [security policy](SECURITY.md), and [a
 
 ## Project status and development
 
-C01–C19 and the first live-report-integrity hotfix are merged. The next milestone is the authenticated walking-skeleton rerun (AT-10a), followed by regression/compatibility, independent validation, and release gates.
+See the status page for current acceptance evidence and remaining validation gates. [Current project status](docs/STATUS.md)
 
 ```bash
 go test ./...
