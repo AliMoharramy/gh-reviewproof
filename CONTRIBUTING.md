@@ -28,27 +28,34 @@ Run these checks from the repository root with Git, Go 1.26 (CI uses 1.26.12), a
 ```sh
 git clone -c core.autocrlf=false https://github.com/AliMoharramy/gh-reviewproof.git
 cd gh-reviewproof
+git status --porcelain
 git ls-files --eol
 ```
 
+On a fresh clone, `git status --porcelain` should print nothing. In the EOL listing, check the working tree column for `w/lf` on text files. If you see `w/crlf` or `w/mixed`, use a fresh LF clone before comparing byte-exact snapshots. Leave existing work and global Git settings intact.
+
 ### Portable Go, formatting, and schema checks
 
-Run the Go commands above on either platform. Create an isolated Python environment beside the checkout for the formatting and schema checks. The pinned requirements can be installed once before running validation offline.
+Run the Go commands above on either platform. For `go test -race ./...`, check `go env GOOS GOARCH CGO_ENABLED CC` first. The race detector needs a supported target, cgo enabled (`1`) and a compatible C compiler. A release build environment with `CGO_ENABLED=0` cannot run this check. Use a cgo-enabled development shell or report the race check as skipped with the reason. Run the other checks independently.
 
-On Windows (PowerShell):
+Create a fresh virtual environment beside the checkout. Cloning and installing the [pinned packages](validation/requirements-ci.txt) may require network access. Once setup is complete, the checks run offline. Use the same environment for the focused and full Python checks below.
+
+On Windows, use PowerShell with the Python launcher (`py -3.12`).
 
 ```powershell
 py -3.12 -m venv ../reviewproof-venv
 ..\reviewproof-venv\Scripts\python.exe -m pip install -r validation/requirements-ci.txt
+..\reviewproof-venv\Scripts\python.exe -m pip check
 ..\reviewproof-venv\Scripts\python.exe -B validation/check_gofmt.py
 ..\reviewproof-venv\Scripts\python.exe -B validation/validate_schema_fixtures.py
 ```
 
-On Linux:
+On Linux, use `python3.12` with the `venv` module.
 
 ```sh
 python3.12 -m venv ../reviewproof-venv
 ../reviewproof-venv/bin/python -m pip install -r validation/requirements-ci.txt
+../reviewproof-venv/bin/python -m pip check
 ../reviewproof-venv/bin/python -B validation/check_gofmt.py
 ../reviewproof-venv/bin/python -B validation/validate_schema_fixtures.py
 ```
@@ -57,7 +64,7 @@ For a focused Go check, run `go test ./internal/cli`. The [CI workflow](.github/
 
 ### Native Windows collector
 
-From Windows PowerShell, run the [synthetic collector regression suite](validation/README.md#windows-collector-lifecycle):
+Run one [synthetic collector regression suite](validation/README.md#windows-collector-lifecycle) at a time per checkout. The script uses and removes `.tmp-go-build-r3` under the repository root. If that path already exists, use a fresh checkout. Run this command from Windows PowerShell after the Go checks finish.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File internal/cli/test-evidence-collection-offline.ps1 -SourceRoot (Get-Location).Path
@@ -73,7 +80,7 @@ Run Python test discovery on a Linux filesystem with POSIX permissions, symlinks
 
 For a focused [Linux evidence-runner check](validation/README.md#offline-tests), run `../reviewproof-venv/bin/python -B -m unittest -v validation.test_collect_inspection_evidence`.
 
-In your PR, report the commands, platform, tool versions, and actual results. Mark platform-limited or unavailable checks as skipped and give a reason, such as `Linux validation suite skipped: Windows-only environment`.
+In your PR, report the commands, platform, tool versions and actual results. Mark unavailable checks as skipped and give a reason, for example `Linux validation suite skipped (Windows-only environment)`. A focused pass covers only the selected tests. Report a check that ran and failed as failed, including the error.
 
 ## Pull requests
 
