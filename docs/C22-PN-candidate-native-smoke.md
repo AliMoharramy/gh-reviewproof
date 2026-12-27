@@ -33,12 +33,42 @@ The existing Ubuntu 24.04 WSL2 distribution failed to start. WSL reported `Wsl/S
 
 The existing GitHub Actions verify job on the exact candidate source used Go 1.26.12 on Linux/amd64, built its own executable, and passed all six offline cases. The run did not retain the executable's SHA-256 or size. Its success cannot be attributed to the bytes of the retained package. [Exact-source Linux verify job](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/51948995275/job/160616415977)
 
+### Linux/amd64 candidate execution on 2026-12-27
+
+Evidence base `11531a5bac62286729705b0394bdbf2c3ce124d1`. The original Ubuntu disk remained unavailable. The existing `docker-desktop` WSL2 distribution ran the retained ELF directly on Linux `6.18.33.2-microsoft-standard-WSL2`, x86_64 on an AMD64 Windows host. WSL2 provides virtualization here with no CPU architecture emulation. No Docker engine, container image, new distribution or settings change was required.
+
+The [header verifier](../validation/verify_cross_build_artifact.py) passed for all five retained assets and their SHA-256 values matched the packaging record. The Windows/amd64 smoke rerun also passed all six cases. For Linux/amd64, `go version -m` confirmed Go 1.26.12, `CGO_ENABLED=0`, `-trimpath=true`, `vcs.modified=false` and the full candidate revision above. The Windows and Linux SHA-256 checks agreed with the Linux digest above before execution. The digest remained unchanged afterward.
+
+To reproduce, use the Windows path to the retained asset for `$asset` and its absolute WSL mount path for `$linuxAsset`. Repeat the last command with each argument list in the table, setting `$caseArgs` to an empty array for the no-argument case.
+
+```powershell
+Get-FileHash -Algorithm SHA256 $asset
+go version -m $asset
+python -I -B validation/verify_cross_build_artifact.py --path $asset --goos linux --goarch amd64
+wsl -d docker-desktop --exec /bin/uname -srmo
+wsl -d docker-desktop --exec sha256sum $linuxAsset
+wsl -d docker-desktop -u nobody --cd /tmp --exec /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 $linuxAsset @caseArgs
+```
+
+The Windows Python harness called the existing smoke helper's `main()` with an in-memory adapter for `subprocess.run`. It replaced the executable path with the WSL invocation above, passed the original arguments unchanged and supplied minimal Windows launcher variables. The Linux process ran as UID 65534 with only PATH and LANG. The helper retained its five-second timeout, closed stdin, separate byte captures and exact exit and stream comparisons. No tracked helper changed.
+
+| Arguments | Expected exit | Observed exit | Verified stdout | Verified stderr |
+| --- | ---: | ---: | --- | --- |
+| `--help` | 0 | 0 | Help, 251 bytes | Empty |
+| `--version` | 0 | 0 | Version, 41 bytes | Empty |
+| No arguments | 2 | 2 | Empty | Missing command, 35 bytes |
+| `not-a-command` | 2 | 2 | Empty | Unknown command, 33 bytes |
+| `inspect` | 2 | 2 | Empty | Usage, 98 bytes |
+| `inspect not-a-target` | 2 | 2 | Empty | Usage, 98 bytes |
+
+### Coverage summary
+
 | Target | Disposition for the retained candidate |
 | --- | --- |
 | Windows/amd64 | Six native smoke cases passed with verified executable identity. |
-| Linux/amd64 | Candidate native smoke not run. Existing CI passed on a separate executable from the same source. |
+| Linux/amd64 | Six cases passed on the retained candidate under x86_64 WSL2. |
 | Linux/arm64 | Cross-build header evidence. No native run recorded here. |
 | macOS/amd64 | Cross-build header evidence. No native run recorded here. |
 | macOS/arm64 | Cross-build header evidence. No native run recorded here. |
 
-On an authorized Linux/amd64 host, verify the retained asset's SHA-256 before running the same six tests. Record the OS, architecture, whether the CPU is emulated, and the expected and observed exit and stream outcomes. Issue #32 remains open for missing coverage. This evidence covers direct offline execution and does not complete extension dispatch, authenticated behavior, or published-install verification.
+Repeat the digest and smoke checks on Linux/arm64 and both macOS architectures when matching hosts are available. Issue #32 remains open for missing coverage. This evidence covers direct offline execution and does not complete extension dispatch, authenticated behavior, or published-install verification.
