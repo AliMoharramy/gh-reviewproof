@@ -11,7 +11,7 @@ Status snapshot: 2026-12-12. This page supersedes historical status statements i
 | Tool and schema | Tool `0.1.0-alpha (development)`, report schema `0.1.0` |
 | AT-10a and C20 evidence | The Product Owner's C22-P brief identifies the later AT-10a and C20 evidence as accepted. This status records that decision. C22-P did not rerun or independently review the underlying private acceptance material. |
 | C20-P | Merged and accepted as offline preparation. The tracked record describes the offline validation performed at that stage. [PR #26](https://github.com/AliMoharramy/gh-reviewproof/pull/26), [C20-P verification evidence](../validation/C20-P-evidence.md). |
-| C21 | Incomplete and explicitly deferred for the C22-P exception. C21-P tooling is merged. The last owner-supplied status is `C21_A3_REGISTRATION_BLOCKED`. Preserve the C21-A, C21-A2, and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
+| C21 | On 2026-12-29 the owner [approved Option C](C21-PLAN-methodology-decision.md) and deferred acquisition, labeling and execution. Staffing remains unconfirmed. Registration remains blocked (`C21_A3_REGISTRATION_BLOCKED`). Preserve the C21-A, C21-A2 and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
 | C22-P | `C22_P_CONFIRMED_SECURITY_FINDINGS`. See the [offline audit](C22-P-security-distribution-audit.md). |
 | Formal C22, C23, and release | Open. Native compatibility, published-release installation, checksums, security review, maintainer contacts, and owner release approval are outstanding. |
 | Developer Program | Registration remains unresolved. The support contact, private reporting route, and applicable terms review still need confirmation. |
