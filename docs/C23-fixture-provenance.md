@@ -1,10 +1,12 @@
 # Fixture provenance inventory
 
-C23-FP · [Issue #36](https://github.com/AliMoharramy/gh-reviewproof/issues/36) · Reviewed source `0c32e7903c7a4b5b0cffa39325a8d0132857f54a`
+C23-FP · [Issue #36](https://github.com/AliMoharramy/gh-reviewproof/issues/36) · Reviewed source `3f4b874b76bf7049aa2da333b79ecf261f4404b0`
 
 The review covers tracked fixture files, snapshot inputs, and fixtures constructed by the validation suite. It uses repository history, generator and consumer source, and the project's recorded provenance. The repository [MIT license](../LICENSE) covers original project material under the [owner's baseline decision](BASELINE-STATUS.md). The release review still needs to disposition any uncertain origin under [AT-09d](ACCEPTANCE-TESTS.md) and the [C22-P distribution audit](C22-P-security-distribution-audit.md).
 
 ## Tracked files and snapshots
+
+The five groups contain 22 fixture and helper files plus the F02 README. The introduction commits below establish when the paths first appeared. Later commits changed 13 of the files.
 
 | Path | Origin and evidence | Disposition |
 | --- | --- | --- |
@@ -13,6 +15,20 @@ The review covers tracked fixture files, snapshot inputs, and fixtures construct
 | [`internal/report/testdata/c19/`](../internal/report/testdata/c19/) · 8 terminal and Markdown goldens | `TestHumanRendererGoldenSnapshots` renders five reports loaded from C18 and three scenarios assembled by the test. The [renderer test](../internal/report/human_golden_test.go) contains the inputs and regeneration switch. The [introduction commit](https://github.com/AliMoharramy/gh-reviewproof/commit/6bdba54590d851faa7a024923dc838badae6e294) and [C20-P inventory](../validation/C20-P-evidence.md) record the snapshots. | Synthetic renderer output. The unsafe-metadata sample is a deliberate sanitization test. |
 | [`internal/cli/testdata/f02/`](../internal/cli/testdata/f02/) · 3 JSON snapshots and a README | The [fixture README](../internal/cli/testdata/f02/README.md) records that all identifiers are invented and gives the regeneration command. `TestF02SyntheticJSONReports` uses the [synthetic CLI runtime](../internal/cli/inspect_structure_acceptance_test.go). The group entered in [the F02 change](https://github.com/AliMoharramy/gh-reviewproof/commit/273bb4ae9f32229c1f7c1cc35446623cecca17c6). | Synthetic, with explicit origin and regeneration instructions. |
 | [`internal/github/testdata/gh-helper/main.go`](../internal/github/testdata/gh-helper/main.go) · 1 helper source file | Project test executable introduced with [C05](https://github.com/AliMoharramy/gh-reviewproof/commit/91bad5866465c9607557d7ed20d7746a9c5f13b1). The [auth tests](../internal/github/auth_test.go) compile it locally. Its credential and output canaries are literal synthetic values. | Synthetic test helper source. |
+
+### Revisions that changed fixture content
+
+| Group | Changes since introduction |
+| --- | --- |
+| C18 | [C18-R](https://github.com/AliMoharramy/gh-reviewproof/commit/4fa7877c8545f8609b7d8741466c74a6187d6296) changed `changed-head.json`, `partial.json`, `unresolved-filter.json` and `unverified-head.json`. The original `complete.json` and `empty-selected.json` are unchanged. |
+| C19 | [C19-R](https://github.com/AliMoharramy/gh-reviewproof/commit/e02a48784c8edc4f9672d93d2f81af6ee0f7d6bd) changed all eight snapshots. Five render C18 inputs with matching case names. The renderer test builds the inputs for `mixed-classifications-markdown.txt`, `dense-evidence-terminal.txt` and `unsafe-metadata-markdown.txt` directly. |
+| GitHub CLI helper | [C05 revision](https://github.com/AliMoharramy/gh-reviewproof/commit/0f1e901a5686bd2f0ed9fc20fa111384216f7583) changed `gh-helper/main.go`. The authentication test package builds this helper in `TestMain`. |
+
+The contract and F02 files match their introduction commits. To check the history from a full clone, run `git log --name-status 3f4b874b76bf7049aa2da333b79ecf261f4404b0 -- testdata internal/cli/testdata internal/github/testdata internal/report/testdata`.
+
+### Evidence for the four baseline contracts
+
+The [baseline design](https://github.com/AliMoharramy/gh-reviewproof/blob/d1b9884477cef22ed4ec35809e27f62de9e976df/docs/TDD.md#L124) describes the report examples as synthetic. Comparing the parsed JSON explains the two negative cases in `TestContractFixtures`. Relative to `complete.json`, `invalid-missing-recheck.json` omits only `rechecked_head_sha`, and `invalid-semantic.json` changes only `records[0].semantic_verification`. The test accepts both `complete.json` and `partial.json` and rejects both negative cases. These comparisons establish the test cases' purpose. Authorship and the original generation method remain unconfirmed.
 
 ## Fixtures constructed by validation code
 
