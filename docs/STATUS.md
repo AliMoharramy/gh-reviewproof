@@ -14,7 +14,11 @@ Status snapshot: 2026-12-12. This page supersedes historical status statements i
 | C21 | Incomplete and explicitly deferred for the C22-P exception. C21-P tooling is merged. The last owner-supplied status is `C21_A3_REGISTRATION_BLOCKED`. Preserve the C21-A, C21-A2, and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
 | C22-P | `C22_P_CONFIRMED_SECURITY_FINDINGS`. See the [offline audit](C22-P-security-distribution-audit.md). |
 | Formal C22, C23, and release | Open. Native compatibility, published-release installation, checksums, security review, maintainer contacts, and owner release approval are outstanding. |
-| Developer Program | Registration remains unresolved. The support contact, private reporting route, and applicable terms review still need confirmation. |
+| Developer Program | Registration remains open. A maintainer-approved support email and terms review are still required. |
+
+## Support and private reporting update (2026-12-29)
+
+[GitHub Issues](https://github.com/AliMoharramy/gh-reviewproof/issues) is available for non-sensitive support. For [#37](https://github.com/AliMoharramy/gh-reviewproof/issues/37), the read-only check `gh api repos/AliMoharramy/gh-reviewproof/private-vulnerability-reporting --jq .enabled` returned `true`. A signed-out request to the [private reporting form](https://github.com/AliMoharramy/gh-reviewproof/security/advisories/new) redirected to GitHub sign-in with the form as its return destination. No report was submitted, so delivery and response remain untested. See the [security policy](../SECURITY.md).
 
 ## Validation history
 
@@ -24,7 +28,7 @@ The earlier AT-10a walking-skeleton attempt failed during report preparation. Th
 
 1. Preserve and finish the C21 evidence and review process under separate owner authorization.
 2. Review and disposition the C22-P findings. Execute formal C22 with separately authorized native and credential verification for the supported patched minimum and current GitHub CLI versions.
-3. Exercise actual candidate packaging, source revision and checksums, and clean published-release installation when authorized. Verify the supported Go builder and current advisories, upstream fixture provenance, and owner-approved support and vulnerability reporting contacts.
+3. Exercise actual candidate packaging, source revision and checksums, and clean published-release installation when authorized. Verify the supported Go builder and current advisories, upstream fixture provenance and the owner-approved support email. Recheck private reporting before release.
 4. Obtain owner approval before release. Developer Program registration remains a separate decision.
 
 See the [historical baseline decisions](BASELINE-STATUS.md), [product requirements](PRD.md), [technical design](TDD.md), [acceptance tests](ACCEPTANCE-TESTS.md), and [quality gates](QUALITY-GATES.md).
