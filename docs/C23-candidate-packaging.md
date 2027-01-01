@@ -16,7 +16,7 @@ GitHub CLI uses platform and architecture suffixes for binary extension assets. 
 | linux/arm64 | `gh-reviewproof-linux-arm64` | 12246597 | `79716331ee3444fd8f73f68ecbd9cff70e46eca7d002663bbfc31c0bf0091f37` |
 | windows/amd64 | `gh-reviewproof-windows-amd64.exe` | 13317120 | `36abaeb354cc1967f84a3b502cfb92c0338d33037fa3b7629208f1a72a553bcf` |
 
-All five names and ELF, Mach-O, or PE headers passed the [existing artifact verifier](../validation/verify_cross_build_artifact.py). The `go version -m` checks confirmed the module path, Go 1.26.12, target, CGO setting, and clean VCS identity for each file. The initial local check assumed module version `(devel)` and stopped after building and checking the headers. Reverification of the same files matched the actual pseudo-version to the Git commit timestamp and SHA. PowerShell produced `SHA256SUMS`; a separate Python SHA-256 pass verified all five files, exact inventory, order, and sizes. The Windows executable passed all six [offline smoke cases](../validation/check_cli_smoke.py), including help and version. Linux and macOS binaries were cross-built and inspected on this host. Their native runs remain pending.
+All five names and ELF, Mach-O, or PE headers passed the [existing artifact verifier](../validation/verify_cross_build_artifact.py). The `go version -m` checks confirmed the module path, Go 1.26.12, target, CGO setting, and clean VCS identity for each file. The initial local check assumed module version `(devel)` and stopped after building and checking the headers. Reverification of the same files matched the actual pseudo-version to the Git commit timestamp and SHA. PowerShell produced `SHA256SUMS`; a separate Python SHA-256 pass verified all five files, exact inventory, order, and sizes. The Windows executable passed all six [offline smoke cases](../validation/check_cli_smoke.py), including help and version. The [subsequent native smoke checks](C22-PN-candidate-native-smoke.md) passed for the retained Linux/amd64 and Windows/amd64 binaries. Linux/arm64 and both macOS targets still lack native execution evidence.
 
 The binaries, `SHA256SUMS` and `build-metadata.json` are retained locally outside the checkout for review. A second clean checkout on the same host reproduced all five SHA-256 digests using the recipe below. Cross-host byte-for-byte reproducibility remains unverified.
 
@@ -62,7 +62,54 @@ $sums = foreach ($target in 'darwin/amd64', 'darwin/arm64', 'linux/amd64', 'linu
 [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), ($sums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
 ```
 
-For each asset, compare the emitted build settings with the target and source revision and require `CGO_ENABLED=0` and `vcs.modified=false`. Independently read the five files and recompute SHA-256, comparing exact names and digests against the manifest. Run `python -B validation/check_cli_smoke.py <native-binary>` on a matching native environment.
+For each asset, compare the emitted build settings with the target and source revision and require `CGO_ENABLED=0` and `vcs.modified=false`.
+
+## Verify the retained candidate offline
+
+Use this check only for the candidate at `42a67ac4900c47e8dac0d18a9140b84db6ec0f69`. In PowerShell, set `$out` to the directory containing the five binaries and `SHA256SUMS`, or keep the value from the build above. Run Python 3.12 from a trusted checkout outside that directory.
+
+The check compares the exact manifest bytes against the SHA-256 derived from the table above before using any filenames. Each line contains a lowercase digest, two spaces, the asset name and an LF terminator, in table order. The retained package also includes the original `build-metadata.json`. The build recipe prints metadata instead, so the check accepts either layout and verifies the receipt byte for byte when present.
+
+```powershell
+@'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+
+def checked_file(name):
+    path = root / name
+    if path.is_symlink() or not path.is_file():
+        raise SystemExit(f"Missing or non-regular file: {name}")
+    return path
+
+def check(name, expected):
+    with checked_file(name).open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise SystemExit(f"SHA-256 mismatch: {name}")
+
+manifest = "SHA256SUMS"
+receipt = "build-metadata.json"
+data = checked_file(manifest).read_bytes()
+if hashlib.sha256(data).hexdigest() != "cd9dd2aa9d0fbff4a1cf50124abc911534cab928d03cd6b3ffeb6ce1df19c6ef":
+    raise SystemExit("SHA-256 mismatch: SHA256SUMS")
+lines = data.decode("ascii").splitlines()
+assets = {name: digest for digest, name in (line.split("  ") for line in lines)}
+expected = set(assets) | {manifest}
+actual = {p.name for p in root.iterdir()}
+if actual == expected | {receipt}:
+    check(receipt, "bd01f1b1231b66058b41f613ed8549451b94cbe132b6bd4fcdb7cf40faa457bb")
+elif actual != expected:
+    raise SystemExit("Unexpected candidate inventory")
+for name, digest in assets.items():
+    check(name, digest)
+print("Verified all five candidate binaries and SHA256SUMS")
+'@ | python -I -B - $out
+if ($LASTEXITCODE -ne 0) { throw 'Candidate verification failed' }
+```
+
+This checks local file identity against the reviewed record. It does not authenticate a publisher or run the binaries. For a different revision, review its own source, toolchain, headers and manifest before using its artifacts. Run `python -B validation/check_cli_smoke.py <native-binary>` only on a matching native environment.
 
 ## Proposed separation of build and publication
 
