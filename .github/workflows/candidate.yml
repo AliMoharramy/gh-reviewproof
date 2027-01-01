@@ -135,6 +135,7 @@ jobs:
             select(.tag_name == "v2.108.0" and .draft == false and .prerelease == false)
             | [.assets[] | select(.name == $name)] | select(length == 1) | .[0].digest
             | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' metadata.json)"
+          test "$digest" = 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
           test "$(awk -v file="$archive" '$2 == file { print $1 }' checksums.txt)" = "$digest"
           printf '%s  %s\n' "$digest" "$archive" | sha256sum --strict -c -
           sha256sum "$archive"
@@ -173,6 +174,21 @@ jobs:
           sha256sum --strict -c SHA256SUMS
           sha256sum SHA256SUMS
           cat SHA256SUMS
+      - name: Confirm upload action release identity and advisory coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          api=https://api.github.com
+          public_get() {
+            curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 "$1"
+          }
+          public_get "$api/repos/actions/upload-artifact/commits/v7.0.2" |
+            jq -e '.sha == "cf430e030ddbb5b0abf93d22962f4752f3646cd9"'
+          for kind in reviewed unreviewed; do
+            public_get "$api/advisories?ecosystem=actions&affects=actions%2Fupload-artifact%407.0.2&type=$kind&per_page=100" |
+              jq -e 'type == "array" and length == 0'
+            echo "No $kind advisory returned for actions/upload-artifact 7.0.2"
+          done
       - name: Retain manual main builds for review only
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
