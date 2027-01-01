@@ -1,6 +1,6 @@
 # Current implementation and validation status
 
-Status snapshot: 2026-12-12. This page supersedes historical status statements in the baseline and specification documents. The normative requirements and release gates still apply.
+Status snapshot updated on 2027-01-02. This page supersedes historical status statements in the baseline and specification documents. The normative requirements and release gates still apply.
 
 | Item | Status |
 | --- | --- |
@@ -12,8 +12,8 @@ Status snapshot: 2026-12-12. This page supersedes historical status statements i
 | AT-10a and C20 evidence | The Product Owner's C22-P brief identifies the later AT-10a and C20 evidence as accepted. This status records that decision. C22-P did not rerun or independently review the underlying private acceptance material. |
 | C20-P | Merged and accepted as offline preparation. The tracked record describes the offline validation performed at that stage. [PR #26](https://github.com/AliMoharramy/gh-reviewproof/pull/26), [C20-P verification evidence](../validation/C20-P-evidence.md). |
 | C21 | On 2026-12-29 the owner [approved Option C](C21-PLAN-methodology-decision.md) and deferred acquisition, labeling and execution. Staffing remains unconfirmed. Registration remains blocked (`C21_A3_REGISTRATION_BLOCKED`). Preserve the C21-A, C21-A2 and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
-| C22-P | `C22_P_CONFIRMED_SECURITY_FINDINGS`. See the [offline audit](C22-P-security-distribution-audit.md). |
-| Formal C22, C23, and release | Open. Native compatibility, published-release installation, checksums, security review, maintainer contacts, and owner release approval are outstanding. |
+| C22 preparation | [Historical findings](C22-P-security-distribution-audit.md), [validation dependency integrity](C22PS-F03-integrity-decision.md) and [advisory follow-up](C22-PS-R2-advisory-verification.md). Independent disposition remains open. |
+| Formal C22, C23, and release | Open. Authenticated compatibility, release-specific installation, final asset approval, independent review and maintainer decisions remain outstanding. |
 | Developer Program | Registration remains open. A maintainer-approved support email and terms review are still required. |
 
 ## Support and private reporting update (2026-12-29)
@@ -23,6 +23,12 @@ Status snapshot: 2026-12-12. This page supersedes historical status statements i
 ## Validation history
 
 The earlier AT-10a walking-skeleton attempt failed during report preparation. The later owner acceptance record supersedes that historical project status. The offline report-mapping regressions establish the behavior of synthetic cases at the tested revisions. The accepted live evidence and offline CI cover different checks. C21 independent controlled and held-out correctness and runtime acceptance remains incomplete.
+
+## Release evidence on 2027-01-02
+
+[Native smoke](C22-PN-native-offline-verification.md) passed 30 offline cases across five targets at `f10fb0b`. [Windows dispatch](C22-PV-extension-dispatch-verification.md) used a different development build. Neither establishes installation from a published release. The [earlier package](C23-candidate-packaging.md) has its own manifest. The [latest reviewed main CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53131555497) passed at `28c3af5`.
+
+The [Alpha decision proposal](Alpha-release-decision.md) outlines the existing and staged routes. Current gates remain in force.
 
 ## Remaining gates
 
