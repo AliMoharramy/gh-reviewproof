@@ -13,7 +13,8 @@ Status snapshot updated on 2027-01-02. This page supersedes historical status st
 | C20-P | Merged and accepted as offline preparation. The tracked record describes the offline validation performed at that stage. [PR #26](https://github.com/AliMoharramy/gh-reviewproof/pull/26), [C20-P verification evidence](../validation/C20-P-evidence.md). |
 | C21 | On 2026-12-29 the owner [approved Option C](C21-PLAN-methodology-decision.md) and deferred acquisition, labeling and execution. Staffing remains unconfirmed. Registration remains blocked (`C21_A3_REGISTRATION_BLOCKED`). Preserve the C21-A, C21-A2 and C21-A3 evidence. [C21-P verification evidence](../validation/C21-P-evidence.md). |
 | C22 preparation | [Historical findings](C22-P-security-distribution-audit.md), [validation dependency integrity](C22PS-F03-integrity-decision.md) and [advisory follow-up](C22-PS-R2-advisory-verification.md). Independent disposition remains open. |
-| Formal C22, C23, and release | Open. Authenticated compatibility, release-specific installation, final asset approval, independent review and maintainer decisions remain outstanding. |
+| Experimental Alpha | [PR #87](https://github.com/AliMoharramy/gh-reviewproof/pull/87) adopted the owner decision. See the [tag](https://github.com/AliMoharramy/gh-reviewproof/releases/tag/v0.1.0-alpha) and its linked validation run for publication and clean installation status. |
+| Full C22 and C23 | Independent security review, wider credential and installation coverage, licensing and contact follow-up remain open before Beta. |
 | Developer Program | Registration remains open. A maintainer-approved support email and terms review are still required. |
 
 ## Support and private reporting update (2026-12-29)
@@ -26,7 +27,7 @@ The earlier AT-10a walking-skeleton attempt failed during report preparation. Th
 
 ## Release evidence on 2027-01-02
 
-[Native smoke](C22-PN-native-offline-verification.md) passed 30 offline cases across five targets at `f10fb0b`. [Windows dispatch](C22-PV-extension-dispatch-verification.md) used a different development build. Neither establishes installation from a published release. The [earlier package](C23-candidate-packaging.md) has its own manifest. The [latest reviewed main CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53131555497) passed at `28c3af5`.
+[Native smoke](C22-PN-native-offline-verification.md) passed 30 offline cases across five targets at `f10fb0b`. [Windows dispatch](C22-PV-extension-dispatch-verification.md) used a different development build. Neither establishes installation from a published release. The [earlier package](C23-candidate-packaging.md) has its own manifest. The [earlier main CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53131555497) passed at `28c3af5`.
 
 The owner accepted [ADR-022](Alpha-release-decision.md) for v0.1.0-alpha. The original gates below remain open for Beta. Release identity and availability are recorded on the [Releases page](https://github.com/AliMoharramy/gh-reviewproof/releases).
 

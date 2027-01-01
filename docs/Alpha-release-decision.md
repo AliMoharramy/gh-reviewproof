@@ -27,3 +27,11 @@ Option C still pauses actual C21 data collection, labeling and execution. This d
 ## Reproduction
 
 Run `go test -count=1 -v ./internal/cli -run '^TestAlphaStructuralMatrix$'` and `go test -count=1 ./...` on the clean reviewed source. Check the [candidate jobs](https://github.com/AliMoharramy/gh-reviewproof/actions/workflows/candidate.yml) and [CI](https://github.com/AliMoharramy/gh-reviewproof/actions/workflows/ci.yml) for actual results. An approval to run a check is not evidence that it passed.
+
+## One-time promotion and installation
+
+[PR #87 CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53200481776) passed. The [candidate run](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53200481752) passed after retrying HTTP 403 on public client metadata. This covered 50 synthetic cases, five matching native builds and six offline smoke cases per target. The publishing revision repeats these checks and uses the built-in read-only token for public API metadata. It adds no Go module, validation dependency or third-party action.
+
+The owner delegated publication. The release workflow permits one transition from main at 5be5fd6. Only the promotion job has contents write access. It checks the current branch tip, sole parent, exact push CI, absence of an existing tag, same-run artifact ID, six filenames and byte-for-byte manifest before creating a prerelease. It never checks out source or runs the candidate. A separate read-only Linux job downloads all published files, compares them with the native-verified manifest, registers the tagged executable in an isolated profile, and checks version, help and public inspection. Use its result for actual installation status. No remote automatic upgrade or stable release is claimed.
+
+GitHub CLI 2.108.0 checks for a stable release before processing the requested pin. Follow the [local installation procedure](../README.md#install-the-experimental-prerelease) while only a prerelease exists. The checksum file detects corruption. It is not a separate signature.
