@@ -1,0 +1,200 @@
+name: Verify release candidate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/candidate.yml']
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed 40-character main commit SHA
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+      GOPROXY: 'off'
+      GOSUMDB: 'off'
+      GOWORK: 'off'
+      GOENV: 'off'
+      GOFLAGS: ''
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
+        with:
+          python-version: '3.12.16'
+      - name: Build and verify five executables from a single clean checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test -z "$(git status --porcelain)"
+          test "$(go version)" = 'go version go1.26.12 linux/amd64'
+          out="$(mktemp -d "$RUNNER_TEMP/candidate.XXXXXXXX")"
+          echo "out=$out" >> "$GITHUB_ENV"
+          echo "Source $SOURCE"
+          for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64; do
+            os="${target%-*}"
+            arch="${target#*-}"
+            name="gh-reviewproof-$target"
+            if [[ "$os" == windows ]]; then name+=.exe; fi
+            bin="$out/$name"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=true -o "$bin" .
+            python -I -B validation/verify_cross_build_artifact.py --path "$bin" --goos "$os" --goarch "$arch"
+            info="$(go version -m "$bin")"
+            grep -Fqx $'\tpath\tgithub.com/AliMoharramy/gh-reviewproof' <<<"$info"
+            for setting in "GOOS=$os" "GOARCH=$arch" "CGO_ENABLED=0" "vcs.revision=$SOURCE" 'vcs.modified=false' '-trimpath=true'; do
+              grep -Fqx $'\tbuild\t'"$setting" <<<"$info" || { echo "Missing $setting"; exit 1; }
+            done
+            (cd "$out" && sha256sum "$name" >> SHA256SUMS)
+          done
+          test -z "$(git status --porcelain)"
+          python -I -B validation/check_cli_smoke.py "$out/gh-reviewproof-linux-amd64"
+      - name: Check manifest independently and exercise rejection paths
+        shell: python -I -B {0}
+        run: |
+          import hashlib, os, tempfile
+          from pathlib import Path
+          names = ["gh-reviewproof-" + n for n in
+                   ("darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64.exe")]
+          def verify(root):
+              if set(root.iterdir()) != {root / n for n in names + ["SHA256SUMS"]}:
+                  raise ValueError("unexpected inventory")
+              if any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in root.iterdir()):
+                  raise ValueError("invalid file")
+              lines = []
+              for name in names:
+                  with (root / name).open("rb") as f:
+                      digest = hashlib.file_digest(f, "sha256").hexdigest()
+                  lines.append(f"{digest}  {name}\n")
+              if (root / "SHA256SUMS").read_bytes() != "".join(lines).encode("ascii"):
+                  raise ValueError("manifest mismatch")
+          root = Path(os.environ["out"])
+          verify(root)
+          with tempfile.TemporaryDirectory() as tmp:
+              copy = Path(tmp)
+              for item in root.iterdir():
+                  (copy / item.name).symlink_to(item)
+              def reject():
+                  try:
+                      verify(copy)
+                  except ValueError:
+                      return
+                  raise SystemExit("invalid package accepted")
+              reject()
+              for item in root.iterdir():
+                  dest = copy / item.name
+                  dest.unlink()
+                  dest.write_bytes(item.read_bytes())
+              verify(copy)
+              (copy / names[0]).write_bytes(b"changed")
+              reject()
+              (copy / names[0]).unlink()
+              reject()
+              (copy / names[0]).write_bytes((root / names[0]).read_bytes())
+              (copy / "unexpected").touch()
+              reject()
+              (copy / "unexpected").unlink()
+              (copy / "SHA256SUMS").write_bytes(b"invalid\n")
+              reject()
+          print("Five negative checks passed")
+      - name: Verify the selected GitHub CLI archive against release metadata and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir="$(mktemp -d "$RUNNER_TEMP/dispatch.XXXXXXXX")"
+          cd "$tools_dir"
+          release=https://github.com/cli/cli/releases/download/v2.108.0
+          archive=gh_2.108.0_linux_amd64.tar.gz
+          fetch() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 60 --max-filesize 67108864 --retry 2 -o "$2" "$1"
+          }
+          fetch https://api.github.com/repos/cli/cli/releases/tags/v2.108.0 metadata.json
+          fetch "$release/gh_2.108.0_checksums.txt" checksums.txt
+          fetch "$release/$archive" "$archive"
+          digest="$(jq -er --arg name "$archive" '
+            select(.tag_name == "v2.108.0" and .draft == false and .prerelease == false)
+            | [.assets[] | select(.name == $name)] | select(length == 1) | .[0].digest
+            | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' metadata.json)"
+          test "$digest" = 09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+          test "$(awk -v file="$archive" '$2 == file { print $1 }' checksums.txt)" = "$digest"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --strict -c -
+          sha256sum "$archive"
+          tar -xOzf "$archive" gh_2.108.0_linux_amd64/bin/gh > gh
+          chmod 700 gh
+          sha256sum gh
+          echo "gh_path=$tools_dir/gh" >> "$GITHUB_ENV"
+      - name: Verify local extension dispatch without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          profile="$(mktemp -d)"
+          trap 'rm -rf "$profile"' EXIT
+          mkdir "$profile/gh-reviewproof"
+          cp "$out/gh-reviewproof-linux-amd64" "$profile/gh-reviewproof/gh-reviewproof"
+          cd "$profile/gh-reviewproof"
+          isolated() {
+            env -i HOME="$profile" PATH="/usr/bin:/bin" GH_CONFIG_DIR="$profile/config" XDG_DATA_HOME="$profile/data" \
+              GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_TELEMETRY=0 \
+              timeout 15 "$gh_path" "$@" </dev/null
+          }
+          isolated --version | tee "$profile/gh-version"
+          grep -q '^gh version 2\.108\.0 ' "$profile/gh-version"
+          isolated auth token --help | grep -F -- '--no-refresh'
+          isolated extension install . >"$profile/install" 2>"$profile/err"
+          test ! -s "$profile/err"
+          test ! -s "$profile/install"
+          for flag in --help --version; do
+            ./gh-reviewproof "$flag" >"$profile/expected"
+            isolated reviewproof "$flag" >"$profile/actual" 2>"$profile/err"
+            test ! -s "$profile/err"
+            cmp "$profile/expected" "$profile/actual"
+          done
+          cmp gh-reviewproof "$out/gh-reviewproof-linux-amd64"
+          cd "$out"
+          sha256sum --strict -c SHA256SUMS
+          sha256sum SHA256SUMS
+          cat SHA256SUMS
+      - name: Confirm upload action release identity and advisory coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          api=https://api.github.com
+          public_get() {
+            curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 "$1"
+          }
+          public_get "$api/repos/actions/upload-artifact/commits/v7.0.2" |
+            jq -e '.sha == "cf430e030ddbb5b0abf93d22962f4752f3646cd9"'
+          for kind in reviewed unreviewed; do
+            public_get "$api/advisories?ecosystem=actions&affects=actions%2Fupload-artifact%407.0.2&type=$kind&per_page=100" |
+              jq -e 'type == "array" and length == 0'
+            echo "No $kind advisory returned for actions/upload-artifact 7.0.2"
+          done
+      - name: Retain manual main builds for review only
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ env.out }}/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
