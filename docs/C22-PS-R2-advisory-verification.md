@@ -1,3 +1,25 @@
+# C22-PS OSV follow-up on 2027-01-01
+
+For [#34](https://github.com/AliMoharramy/gh-reviewproof/issues/34), [job 164525120836](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130320922/job/164525120836) completed nine exact-version OSV queries with nine requests. All nine returned complete, empty results. This resolves the earlier unavailable OSV coverage for these exact pins as of this run. The earlier attempts below retain their original dispositions.
+
+| PyPI project | Version | OSV receipt |
+| --- | --- | --- |
+| attrs | 26.1.0 | EMPTY_COMPLETE |
+| jsonschema | 4.26.0 | EMPTY_COMPLETE |
+| jsonschema-specifications | 2025.9.1 | EMPTY_COMPLETE |
+| referencing | 0.37.0 | EMPTY_COMPLETE |
+| rfc3339-validator | 0.1.4 | EMPTY_COMPLETE |
+| rfc3987 | 1.3.8 | EMPTY_COMPLETE |
+| rpds-py | 2026.6.3 | EMPTY_COMPLETE |
+| six | 1.17.0 | EMPTY_COMPLETE |
+| typing-extensions | 4.15.0 | EMPTY_COMPLETE |
+
+The temporary workflow at `0da5ee394c6265d675925c6f9399dc6d73a811f7` read [the requirements](../validation/requirements-ci.txt) from main `f10fb0bc734f951e8256e5a0c51b70e1dc55ea61` (manifest SHA-256 `126bea7e4244a7147953f1b2a72b221108237c21e43bb90516a7a3003d938428`). It used CPython 3.12.16 and the [historical corrected parser](https://github.com/AliMoharramy/gh-reviewproof/blob/c4b224f9b7d8d0dc05c6ec6cafffdf0aa320cc5f/validation/check_dependency_advisories.py), verified against SHA-256 `054e1843c2bdf18cd62490b6a2ea48a3e3666a870f697221a2c5a9620b39c146`. Synthetic response-shape, withdrawn-field and fail-closed checks passed before the queries.
+
+The workflow called `read_and_validate_manifest` and `query_osv` directly for the nine declared pins. It did not install the packages or inspect an installed environment. Each `EMPTY_COMPLETE` receipt required complete coverage, zero records and a no-known-match disposition. The queries sent only public package coordinates to OSV. No GitHub Advisory Database or PyPI refresh was performed. These results do not cover the Go or gh toolchains, Actions, publisher provenance, future disclosures or final release clearance.
+
+---
+
 # C22-PS-R2-R1 — OSV parser recovery attempt
 
 - **Status:** `C22_PS_R2_R1_EXECUTION_BLOCKED`
