@@ -18,6 +18,15 @@ The temporary workflow at `0da5ee394c6265d675925c6f9399dc6d73a811f7` read [the r
 
 The workflow called `read_and_validate_manifest` and `query_osv` directly for the nine declared pins. It did not install the packages or inspect an installed environment. Each `EMPTY_COMPLETE` receipt required complete coverage, zero records and a no-known-match disposition. The queries sent only public package coordinates to OSV. No GitHub Advisory Database or PyPI refresh was performed. These results do not cover the Go or gh toolchains, Actions, publisher provenance, future disclosures or final release clearance.
 
+## Toolchain refresh for the same source, 2027-01-01
+
+Use **GitHub CLI 2.108.0** as both the proposed patched minimum and current test candidate at this snapshot. This supersedes the older 2.106.x test proposal. It does not change the CLI contract or certify a supported version. Recheck the latest release before [#42](https://github.com/AliMoharramy/gh-reviewproof/issues/42) and split the matrix if the versions then differ.
+
+- The [2.108.0 release](https://github.com/cli/cli/releases/tag/v2.108.0) includes the December 16 fixes. [GHSA-jxhj-jfw3-9f2v](https://github.com/cli/cli/security/advisories/GHSA-jxhj-jfw3-9f2v) covers codespace copy through 2.107.0. [GHSA-pm92-hqc9-6v6p](https://github.com/cli/cli/security/advisories/GHSA-pm92-hqc9-6v6p) covers script extension upgrade through 2.105.0. Both identify 2.108.0 as patched. Neither operation is part of the [token adapter](../internal/github/auth.go). The older 2.106.1 dispatch result remains historical.
+- The [token manual](https://cli.github.com/manual/gh_auth_token) documents the no-refresh flag used by the adapter. Verify this capability on the actual binary before any credentialed acceptance. No login, token retrieval or live inspection was performed here.
+- The [Go release history](https://go.dev/doc/devel/release) lists 1.26.12 as the latest 1.26 patch at review. Keep the reviewed builder for this source. The [main CI run](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130033169) passed all six jobs. No external runtime modules are declared in [go.mod](../go.mod).
+- The [CI file](../.github/workflows/ci.yml) and both Python requirements files are unchanged from `1b32e1a9bfcc21d5919602ffbf6a7e2b3bda6d63`. All six action references use full commit IDs. Both checkouts disable credential persistence. CI uses read-only contents access with ordinary pull requests and pushes to main. These configuration checks do not establish current advisory coverage for the Actions themselves. Keep that review open.
+
 ---
 
 # C22-PS-R2-R1 — OSV parser recovery attempt
