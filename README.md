@@ -92,7 +92,21 @@ Reports go to stdout and diagnostics go to stderr. For automation, accept report
 | `file_removed` | File-level removal evidence is verified. Range evidence remains unknown. |
 | `unknown` | Required evidence is unsupported, missing, conflicting, or otherwise insufficient. Check the coverage reasons. |
 
-In the synthetic partial report, the thread is marked resolved and the PR head matches on recheck. The original anchor commit is missing, so the structural classification is `unknown` and `direct_overlap` is `null`. That null records insufficient evidence to determine overlap. You can read the sample offline. [Synthetic JSON report](internal/report/testdata/c18/partial.json) · [Matching Markdown snapshot](internal/report/testdata/c19/partial-markdown.txt)
+#### Why is the report empty?
+
+Check `coverage.report_status` and `coverage.unresolved_filter` before interpreting `records`. The first two synthetic reports below both have `records: []`. The second observed one record and filtered it out.
+
+| Offline example | Status | Observed | Selected | Omitted |
+| --- | --- | ---: | ---: | ---: |
+| [No records observed](internal/report/testdata/c18/complete.json) | Complete | 0 | 0 | 0 |
+| [All records filtered out](internal/report/testdata/c18/empty-selected.json) | Complete | 1 | 0 | 1 |
+| [Unresolved and unknown states](internal/report/testdata/c18/unresolved-filter.json) | Partial | 3 | 2 | 1 |
+
+The counts come from `coverage.observed_record_count`, `coverage.selected_record_count` and `coverage.omitted_record_count`. In the third example, `--unresolved` kept both a thread with `platform_state.resolved: false` and one with `null`. The latter thread’s resolution is unknown.
+
+#### Why is a report partial?
+
+Check both `coverage.reasons` and each record’s `coverage.reasons`. In the [synthetic partial report](internal/report/testdata/c18/partial.json), the report-wide list is empty, but `records[0].coverage.reasons` includes `missing_original_commit`. Even though the thread is resolved and the PR head matched on recheck, ReviewProof cannot establish overlap. It reports `evidence.classification` as `unknown` and `evidence.direct_overlap` as `null`. [Compare the Markdown output](internal/report/testdata/c19/partial-markdown.txt).
 
 The endpoint net diff compares two immutable revisions. Intermediate edits can disappear from that comparison. Thread state is observed separately and remains non-atomic even with a matched head recheck. Every record has `semantic_verification` set to `"unknown"` and `requires_human_review` set to `true`. Review the original concern and code yourself before deciding whether to resolve a thread or merge the PR.
 
