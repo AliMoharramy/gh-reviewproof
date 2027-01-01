@@ -1,12 +1,22 @@
 # C22PS-F03 — Validation dependency artifact-integrity decision
 
-Historical planning status: `C22PS_F03_PLAN_ARTIFACT_EVIDENCE_INCOMPLETE` (recorded before the owner authorization below).
-
-Current implementation status: owner-authorized; artifact bytes independently verified; PR #62 CI passed on commit `b8ebde6e1078ee4a1187a9a5a72e50ef1ae4eb54`; independent cryptographic verification of available attestations remains unavailable.
-
-Recorded: 2026-12-14
-
 Task: [issue #55](https://github.com/AliMoharramy/gh-reviewproof/issues/55) · Milestone C22
+
+## Owner acknowledgement for the existing CI setup (2026-12-29)
+
+The Product Owner acknowledged the following limitation for the current Linux x86-64, CPython 3.12.16 validation job only. CI checks the SHA-256 digests of all nine pinned wheels. The six available publisher attestations remain **cryptographically unverified**. The matching hashes establish that CI used the pinned files. They do not authenticate the publishers.
+
+The existing conditional exception still covers only the exact wheels for `rfc3339-validator==0.1.4`, `rfc3987==1.3.8` and `six==1.17.0` identified below. This acknowledgement grants no new exception for other files, versions or platforms. The [advisory review](https://github.com/AliMoharramy/gh-reviewproof/issues/34) and its [remaining coverage gaps](C22-PS-R2-advisory-verification.md) stay open. Formal C22 acceptance and release approval remain separate decisions.
+
+### Evidence checked for this decision
+
+[PR #62](https://github.com/AliMoharramy/gh-reviewproof/pull/62) merged at `1b32e1a9bfcc21d5919602ffbf6a7e2b3bda6d63`. Its Git tree matches reviewed head `2f1445dd9f50e0b13f73d19348fc2d6633f2310b`. [Post-merge CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/49264127319) passed.
+
+At `3f4b874b76bf7049aa2da333b79ecf261f4404b0`, the [workflow](../.github/workflows/ci.yml), [requirements](../validation/requirements-ci.txt) and [Linux wheel lock](../validation/requirements-ci-linux-x86_64-py312.txt) were unchanged from that merge. All nine download receipts and all nine installation receipts in the [main verification job](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/52143540731/job/161237808043) matched the filenames, byte counts and SHA-256 values in the receipt table below. The nine package versions and hashes matched the requirements and lock. The job also passed `pip check`, the synthetic integrity checks and schema validation.
+
+## Original planning record (2026-12-14)
+
+Historical planning status: `C22PS_F03_PLAN_ARTIFACT_EVIDENCE_INCOMPLETE` (recorded before the owner authorization below).
 
 Reviewed base: `34eba5edcccdfd910c6e6de8440373715fed87ad` (current `main` at entry; PR #60 merge commit)
 
@@ -261,4 +271,4 @@ The final install receipt set matched all nine local wheel filenames, sizes, and
 
 Run 49256197090 passed all six jobs. The verify job passed 58 Python tests, schema and format canaries, gofmt across 119 tracked Go files, `go test ./...`, `go vet ./...`, `go test -race ./...`, `go build ./...`, `go mod verify`, all six native Linux offline CLI smoke cases, and task-root cleanup. All five existing cross-build jobs passed. The workflow triggers, repository permissions, action pins, toolchain versions, checkout credential controls, regression gates, and cross-build definitions are unchanged.
 
-**R1 status: `C22PS_F03_R1_READY_FOR_INDEPENDENT_REVIEW`.** Issue #55 and draft PR #62 remain open. The six available PyPI provenance statements remain cryptographically unverified with the permitted tooling; the owner-approved exception remains limited to the same three exact legacy wheels. No advisory rerun, verifier/dependency addition, merge, release, or formal C21/C22 closure was performed.
+**Historical R1 status: `C22PS_F03_R1_READY_FOR_INDEPENDENT_REVIEW`.** Issue #55 and draft PR #62 were open at the time of this review. The six available PyPI provenance statements remain cryptographically unverified with the permitted tooling; the owner-approved exception remains limited to the same three exact legacy wheels. No advisory rerun, verifier/dependency addition, merge, release, or formal C21/C22 closure was performed.
