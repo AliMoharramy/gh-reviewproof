@@ -165,6 +165,8 @@ Offline tests use synthetic observations and fixtures; do not introduce real cre
 
 ## Support and license
 
-Use [GitHub Issues](https://github.com/AliMoharramy/gh-reviewproof/issues) for non-sensitive bugs, questions, and feature requests. A dedicated support email is pending maintainer confirmation. Do not post credentials or sensitive evidence. See [SECURITY.md](SECURITY.md) for security reporting guidance.
+Use [GitHub Issues](https://github.com/AliMoharramy/gh-reviewproof/issues) for non-sensitive bugs, questions and feature requests. Do not post credentials or sensitive evidence. A dedicated support email is pending maintainer confirmation.
+
+[Report vulnerabilities privately](https://github.com/AliMoharramy/gh-reviewproof/security/advisories/new). See the [security policy](SECURITY.md) for what to include and how to request help if you cannot access the form.
 
 Released under the [MIT License](LICENSE) for original project material. ReviewProof is an independent project and is not affiliated with or endorsed by GitHub.

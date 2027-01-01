@@ -6,11 +6,11 @@ ReviewProof is in alpha development. There is no generally available or security
 
 ## Reporting a vulnerability
 
-Please do not report exploitable vulnerabilities, credentials, private repository information, or sensitive reproduction data in public issues or pull requests.
+Sign in to GitHub and [report a vulnerability privately](https://github.com/AliMoharramy/gh-reviewproof/security/advisories/new). Include the affected revision, impact, a minimal reproduction with synthetic data, and any suggested mitigation. Omit credentials, private repository information and sensitive logs.
 
-Use GitHub's [private vulnerability reporting page](https://github.com/AliMoharramy/gh-reviewproof/security/advisories/new) if the repository provides that feature. Availability has not yet been confirmed. A dedicated security contact and support email are pending maintainer confirmation; if private reporting is unavailable, do not disclose the vulnerability publicly while requesting a private contact route from the maintainer.
+If you cannot access the form, use [GitHub Issues](https://github.com/AliMoharramy/gh-reviewproof/issues) only to request a private contact method. Keep the vulnerability and reproduction details out of public issues and pull requests.
 
-A useful private report includes the affected revision, impact, a minimal safe reproduction, and suggested mitigation. Never include a real credential. No response-time or coordinated-disclosure commitment is implied until a maintainer policy is confirmed.
+ReviewProof has no published response deadline or coordinated disclosure schedule.
 
 ## Security model
 
