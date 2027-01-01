@@ -24,7 +24,7 @@ USAGE_DIAGNOSTIC = (
 
 def main() -> int:
     alpha = len(sys.argv) == 3 and sys.argv[1] == "--alpha"
-    if not alpha and len(sys.argv) != 2:
+    if not alpha and (len(sys.argv) != 2 or sys.argv[1] == "--alpha"):
         print("usage: check_cli_smoke.py [--alpha] PATH_TO_BUILT_EXECUTABLE", file=sys.stderr)
         return 2
     executable = Path(sys.argv[-1]).resolve(strict=True)
