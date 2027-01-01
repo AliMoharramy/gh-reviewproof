@@ -20,6 +20,7 @@ permissions:
 jobs:
   package:
     outputs:
+      bundle: ${{ steps.bundle.outputs.artifact-id }}
       manifest: ${{ steps.manifest.outputs.checksums }}
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'AliMoharramy/gh-reviewproof') ||
@@ -126,6 +127,8 @@ jobs:
           print("Five negative checks passed")
       - name: Verify the selected GitHub CLI archive against release metadata and checksums
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           tools_dir="$(mktemp -d "$RUNNER_TEMP/dispatch.XXXXXXXX")"
@@ -136,7 +139,7 @@ jobs:
             curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
               --max-time 60 --max-filesize 67108864 --retry 2 -o "$2" "$1"
           }
-          fetch https://api.github.com/repos/cli/cli/releases/tags/v2.108.0 metadata.json
+          gh api repos/cli/cli/releases/tags/v2.108.0 > metadata.json
           fetch "$release/gh_2.108.0_checksums.txt" checksums.txt
           fetch "$release/$archive" "$archive"
           digest="$(jq -er --arg name "$archive" '
@@ -186,11 +189,13 @@ jobs:
           echo "checksums=$(base64 -w0 SHA256SUMS)" >> "$GITHUB_OUTPUT"
       - name: Confirm upload action release identity and advisory coverage
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           api=https://api.github.com
           public_get() {
-            curl --fail --silent --show-error --proto '=https' --max-time 20 --retry 2 "$1"
+            timeout 60 gh api "$1"
           }
           public_get "$api/repos/actions/upload-artifact/commits/v7.0.2" |
             jq -e '.sha == "cf430e030ddbb5b0abf93d22962f4752f3646cd9"'
@@ -235,8 +240,11 @@ jobs:
           "$home/reportcheck" < "$home/report"
           jq -e '.repository == "AliMoharramy/gh-reviewproof" and .pull_request == 86 and .tool_version == "0.1.0-alpha" and .head_sha == .rechecked_head_sha and .head_sha == "227343a871c1a31e0717d8bfe21d0f8b88b94ca5" and (.records | type == "array") and (.coverage.report_status == "complete")' "$home/report" >/dev/null
           echo "Authenticated public PR 86 passed identity, head recheck and strict decoding"
-      - name: Retain manual main builds for review only
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha
+      - name: Retain reviewed package for a manual build or the authorized Alpha
+        id: bundle
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '5be5fd6b0664eab8ddcc8a1d77c0b5bf0840f853') ||
+          github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: candidate-${{ github.sha }}-${{ github.run_attempt }}
@@ -333,3 +341,126 @@ jobs:
               require(hashlib.sha256(binary.read_bytes()).hexdigest() == digest, "unchanged")
           require(not Path(folder).exists() and not run("git","status","--porcelain"), "cleanup")
           print("NATIVE_VERIFIED", target, arch, digest)
+
+  publish:
+    needs: [package, native]
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'AliMoharramy/gh-reviewproof' &&
+      github.event.before == '5be5fd6b0664eab8ddcc8a1d77c0b5bf0840f853'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    concurrency: release-v0.1.0-alpha
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PROMPT_DISABLED: '1'
+      BUNDLE: ${{ needs.package.outputs.bundle }}
+      MANIFEST: ${{ needs.package.outputs.manifest }}
+      TAG: v0.1.0-alpha
+    steps:
+      - name: Require CI for this exact push and verify candidate files without executing them
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          for wait in {1..50}; do
+            state="$(gh api "$repo/actions/workflows/ci.yml/runs?event=push&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].conclusion // "pending"')"
+            case "$state" in
+              success) break ;;
+              pending) sleep 10 ;;
+              *) echo "CI concluded $state"; exit 1 ;;
+            esac
+          done
+          test "$state" = success
+          [[ "$BUNDLE" =~ ^[0-9]+$ ]]
+          test "$(gh api "$repo/actions/artifacts/$BUNDLE" --jq .workflow_run.id)" = "$GITHUB_RUN_ID"
+          gh api "$repo/actions/artifacts/$BUNDLE/zip" > bundle.zip
+          unzip -q bundle.zip -d incoming
+          cd incoming
+          printf '%s' "$MANIFEST" | base64 -d | cmp - SHA256SUMS
+          printf 'gh-reviewproof-%s\n' darwin-amd64 darwin-arm64 linux-amd64 linux-arm64 windows-amd64.exe > ../expected
+          awk 'NF==2 && length($1)==64 && $1~/^[0-9a-f]+$/ {print $2}' SHA256SUMS | cmp - ../expected
+          test "$(wc -l < SHA256SUMS)" -eq 5
+          { echo SHA256SUMS; cat ../expected; } | LC_ALL=C sort > ../files
+          find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort | cmp - ../files
+          test "$(find . -type f | wc -l)" -eq 6
+          sha256sum --strict -c SHA256SUMS
+      - name: Create one experimental prerelease from the verified artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "$repo/commits/$GITHUB_SHA" --jq '.parents[].sha')" = '5be5fd6b0664eab8ddcc8a1d77c0b5bf0840f853'
+          test "$(gh api "$repo/git/matching-refs/tags/$TAG" --jq length)" = 0
+          cat > notes.md <<'NOTES'
+          **Experimental developer preview for public GitHub.com pull requests.** Inspect original inline review locations against later commits. Changes near a comment do not prove a fix. Review results manually and never use this as a merge gate. Independent human benchmarking and security review are pending.
+
+          Use GitHub CLI 2.108.0 with an existing github.com login. Follow the [installation instructions](https://github.com/AliMoharramy/gh-reviewproof/blob/v0.1.0-alpha/README.md#install-the-experimental-prerelease). The remote extension installer needs a stable release to recognize binaries.
+
+          ```sh
+          # After following the checksum and local installation steps in the README
+          gh reviewproof --version
+          gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json
+          ```
+
+          Linux and macOS support amd64 and arm64. Windows supports amd64. Verify downloaded assets against SHA256SUMS. For non-sensitive support use Issues. Report security issues privately through the Security tab.
+          NOTES
+          printf '\n[Validation run](%s/%s/actions/runs/%s) · [Scope and limitations](%s/%s/blob/%s/docs/Alpha-release-decision.md)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "ReviewProof $TAG · Experimental developer preview" --notes-file notes.md incoming/SHA256SUMS incoming/gh-reviewproof-*
+
+  verify-published:
+    needs: [package, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Fetch and verify the same client in a clean environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=gh_2.108.0_linux_amd64.tar.gz
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 60 --max-filesize 67108864 \
+            "https://github.com/cli/cli/releases/download/v2.108.0/$archive" -o "$archive"
+          echo "09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e  $archive" | sha256sum --strict -c -
+          tar -xOzf "$archive" gh_2.108.0_linux_amd64/bin/gh > gh
+          chmod 700 gh
+      - name: Verify published assets, pinned installation and authenticated dispatch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.package.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          umask 077
+          home="$(mktemp -d)"
+          trap 'rm -rf "$home"' EXIT
+          export HOME="$home" PATH="$PWD:/usr/bin:/bin" GH_CONFIG_DIR="$home/config" XDG_DATA_HOME="$home/data"
+          export GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_TELEMETRY=0
+          cd "$home"
+          tag=v0.1.0-alpha
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" | jq -e --arg sha "$GITHUB_SHA" \
+            '.prerelease and (.draft|not) and .target_commitish==$sha and (.assets | length==6)'
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir assets
+          printf '%s' "$MANIFEST" | base64 -d | cmp - assets/SHA256SUMS
+          (cd assets && sha256sum --strict -c SHA256SUMS)
+          mkdir gh-reviewproof
+          cd gh-reviewproof
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p gh-reviewproof-linux-amd64 -p SHA256SUMS
+          cmp SHA256SUMS ../assets/SHA256SUMS
+          cmp gh-reviewproof-linux-amd64 ../assets/gh-reviewproof-linux-amd64
+          mv gh-reviewproof-linux-amd64 gh-reviewproof
+          chmod 755 gh-reviewproof
+          gh extension install . </dev/null
+          gh reviewproof --version | grep -Fx 'gh-reviewproof 0.1.0-alpha'
+          gh reviewproof --help >/dev/null
+          timeout 75 gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json </dev/null > report 2> errors
+          test ! -s errors
+          jq -e '.tool_version=="0.1.0-alpha" and .pull_request==86 and .head_sha==.rechecked_head_sha and .head_sha=="227343a871c1a31e0717d8bfe21d0f8b88b94ca5" and .coverage.report_status=="complete"' report
+          echo "Published binaries, extension install and public PR check passed"

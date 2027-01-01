@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/AliMoharramy/gh-reviewproof/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AliMoharramy/gh-reviewproof/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Status: alpha development](https://img.shields.io/badge/status-alpha%20development-orange.svg)](docs/STATUS.md)
+[![Status: experimental alpha](https://img.shields.io/badge/status-experimental%20alpha-orange.svg)](docs/STATUS.md)
 [![Report schema: 0.1.0](https://img.shields.io/badge/schema-0.1.0-blue.svg)](schemas/report-v0.1.0.json)
 
 ReviewProof is an open-source, read-only CLI written in Go for developers, maintainers, and AI coding agents. It correlates original pull request review anchors with changes between immutable Git commits and reports the structural facts, provenance, coverage, and uncertainty behind each observation.
@@ -31,18 +31,53 @@ These capabilities describe the implemented and offline-tested scope, not a clai
 
 ## Quick start
 
-### Install the pinned experimental prerelease
+### Install the experimental prerelease
 
-Check [v0.1.0-alpha](https://github.com/AliMoharramy/gh-reviewproof/releases/tag/v0.1.0-alpha) for availability and SHA256SUMS. Use GitHub CLI 2.108.0 with an existing github.com login. If the prerelease is unavailable, use the development build below.
+Use GitHub CLI 2.108.0 with an existing github.com login. With only a prerelease, even `gh extension install ... --pin` first looks for a stable release to recognize binary extensions ([installer](https://github.com/cli/cli/blob/v2.108.0/pkg/cmd/extension/manager.go), [lookup](https://github.com/cli/cli/blob/v2.108.0/pkg/cmd/extension/http.go)). Download the [tagged assets](https://github.com/AliMoharramy/gh-reviewproof/releases/tag/v0.1.0-alpha) and register the checked binary locally.
+
+**Linux and macOS** — run this in a fresh directory or profile with no previous ReviewProof installation. Keep the installation directory because GitHub CLI links to it.
 
 ```sh
-gh extension install AliMoharramy/gh-reviewproof --pin v0.1.0-alpha
-gh reviewproof --version
-gh reviewproof --help
-gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json
+(
+  set -eu
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=linux-amd64 ;;
+    Linux-aarch64|Linux-arm64) target=linux-arm64 ;;
+    Darwin-x86_64) target=darwin-amd64 ;;
+    Darwin-arm64) target=darwin-arm64 ;;
+    *) exit 1 ;;
+  esac
+  asset="gh-reviewproof-$target"
+  mkdir -p "$HOME/.local/share/reviewproof/v0.1.0-alpha"
+  cd "$HOME/.local/share/reviewproof/v0.1.0-alpha"
+  mkdir gh-reviewproof
+  cd gh-reviewproof
+  gh release download v0.1.0-alpha -R AliMoharramy/gh-reviewproof -p "$asset" -p SHA256SUMS
+  awk -v file="$asset" '$2==file {print $1 "  " file}' SHA256SUMS > selected.sha256
+  test "$(wc -l < selected.sha256)" -eq 1
+  if command -v sha256sum >/dev/null; then sha256sum -c selected.sha256; else shasum -a 256 -c selected.sha256; fi
+  mv "$asset" gh-reviewproof
+  chmod 755 gh-reviewproof
+  gh extension install .
+  gh reviewproof --version
+  gh reviewproof --help
+  gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json
+)
 ```
 
-The expected prerelease version is `gh-reviewproof 0.1.0-alpha`. An empty result can be correct for a PR without inline review comments. Remove the extension with `gh extension remove reviewproof`. Never pass a token as a command argument.
+**Windows x64** — in a fresh PowerShell directory, verify the executable before running directly.
+
+```powershell
+$asset = 'gh-reviewproof-windows-amd64.exe'
+gh release download v0.1.0-alpha -R AliMoharramy/gh-reviewproof -p $asset -p SHA256SUMS
+if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+$expected = @(Get-Content SHA256SUMS | Where-Object { $_ -match '^[a-f0-9]{64}  gh-reviewproof-windows-amd64\.exe$' })
+if ($expected.Count -ne 1 -or (Get-FileHash $asset -Algorithm SHA256).Hash -ne $expected[0].Substring(0,64)) { throw 'Checksum mismatch' }
+.\gh-reviewproof-windows-amd64.exe --version
+.\gh-reviewproof-windows-amd64.exe inspect 'AliMoharramy/gh-reviewproof#86' --format json
+```
+
+The expected prerelease version is `gh-reviewproof 0.1.0-alpha`. An empty result can be correct for a PR without inline review comments. Remove the local extension with `gh extension remove reviewproof`. Never pass a token as a command argument.
 
 ### Build and check the development CLI
 
