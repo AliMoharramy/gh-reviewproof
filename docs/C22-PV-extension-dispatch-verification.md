@@ -1,5 +1,39 @@
 # C22-PV — Offline GitHub CLI Extension Installation and Dispatch Verification
 
+## Windows dispatch recheck on 2026-12-27
+
+Both GitHub CLI commands passed in a fresh local profile. This resolves the offline dispatch evidence gap for [issue #31](https://github.com/AliMoharramy/gh-reviewproof/issues/31) on the configuration below. The earlier attempts are preserved under R1.
+
+The source was a clean, detached local clone at `11531a5bac62286729705b0394bdbf2c3ce124d1` ([push CI](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/52002120141)). The host ran Windows 10.0.26300 on AMD64, GitHub CLI 2.106.1, Git 2.44.0.windows.1 and Go 1.26.12. The child PATH selected Git for Windows `usr/bin/sh.exe` (GNU bash 5.2.26(1)-release). The run took place outside the sandbox. These conditions differ from R1, so the cause of the earlier failure remains unknown.
+
+From the clean clone named `gh-reviewproof`, the harness ran the following commands with closed stdin and captured stdout and stderr separately.
+
+```powershell
+git rev-parse HEAD
+git status --porcelain
+go build -trimpath -buildvcs=true -o gh-reviewproof.exe .
+go version -m gh-reviewproof.exe
+gh extension install .
+gh reviewproof --help
+gh reviewproof --version
+```
+
+The harness built the child environment from an allowlist with temporary home, Windows profile, AppData, XDG, GitHub CLI and Go cache directories. It set `GOENV=off`, `GOWORK=off`, `GOTOOLCHAIN=local`, `GOPROXY=off` and `CGO_ENABLED=0`. It supplied no credentials and disabled prompts, update notices and telemetry. The GitHub CLI commands had a 15-second timeout each.
+
+The build metadata confirmed the full revision above, `vcs.modified=false`, Go 1.26.12, windows/amd64 and CGO disabled. The 13,317,120-byte executable had SHA-256 `a3a2c46385e2fcb6feb78a5d54fc0429c868761c0f1e277444d4d080aad921b8` before installation and after dispatch. Registration created a file at `$XDG_DATA_HOME/gh/extensions/gh-reviewproof`.
+
+| Command | Expected and observed exit | Observed stdout | Observed stderr |
+| --- | --- | --- | --- |
+| `gh extension install .` | 0 | Empty | Empty |
+| `gh reviewproof --help` | 0 | 251 bytes, exact `HELP` match | Empty |
+| `gh reviewproof --version` | 0 | 41 bytes, exact `VERSION` match | Empty |
+
+Both dispatch checks compared raw bytes with the [offline smoke expectations](../validation/check_cli_smoke.py), including the final LF. The ordinary GitHub CLI profile and extension paths, sizes and modification times matched before and after the run. The temporary clone, executable, caches and profile were removed.
+
+This result covers local registration and offline dispatch only. The [packaged candidate](C23-candidate-packaging.md) uses a different revision. Published installation, authenticated operation and formal C22 acceptance remain open.
+
+## R1 historical evidence
+
 Recorded: 2026-12-13
 Task: C22-PV / [issue #31](https://github.com/AliMoharramy/gh-reviewproof/issues/31)
 Status: `C22_PV_R1_PARTIAL_EVIDENCE_READY` (dispatch recovery remains blocked)
