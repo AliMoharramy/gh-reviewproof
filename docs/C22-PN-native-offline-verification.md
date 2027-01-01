@@ -98,3 +98,30 @@ These outcomes do not mean a platform was unavailable or that a native build or 
 ### Scope and remaining limits
 
 The proposed PR records this outcome as documentation only. Its final branch diff contains this evidence note; the temporary workflow is absent. Existing CI configuration and product, validation, test, schema, lock, and gate files remain unchanged. Issue #32 remains open. This partial record does not establish native verification for any target and does not imply formal C22, security, or release acceptance.
+
+## R2 and R3 native execution on 2027-01-01
+
+All five hosted targets passed the same six offline cases for [#32](https://github.com/AliMoharramy/gh-reviewproof/issues/32). Each job checked out clean main `f10fb0bc734f951e8256e5a0c51b70e1dc55ea61`, tree `76e2eda6a84664bcc05c480c512f2a8f1c04ce98`, independently of the workflow revision. The following receipts cover new native builds, not the retained [candidate assets](C22-PN-candidate-native-smoke.md).
+
+| Host and job | Executable | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| [Linux 7.0.0-1018-aws x86_64](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130125713/job/164524508722) | `gh-reviewproof-linux-amd64` | 13202624 | `d63c82014a4ca20fdad63b0e205f63358c99bf04f1e9b2a50376cb1d420fa63a` |
+| [Linux 7.0.0-1020-azure aarch64](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130125713/job/164524508885) | `gh-reviewproof-linux-arm64` | 12246597 | `35acf42d061e6069ba57ee5b092e07f415f3905d95f4e7978229e742651eabce` |
+| [Windows 2025Server AMD64](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130249005/job/164524891104) | `gh-reviewproof-windows-amd64.exe` | 13317120 | `3832cc5b427eb17afeba9de8dafccefaa2475e46072f3485bcdaf5ebc6bfe078` |
+| [Darwin 24.6.0 x86_64](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130249005/job/164524891320) | `gh-reviewproof-darwin-amd64` | 13432576 | `ad2bdcc03ac11aacb57ded9b3584861890226e3f9b608f5aadc4a0f60ecd9f88` |
+| [Darwin 24.6.0 arm64](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130249005/job/164524891418) | `gh-reviewproof-darwin-arm64` | 12536642 | `71c8a1593c32b7a978dfc3544c5c7bb7df6864c5dc7e8f13f76e42ceb09d036e` |
+
+[R2](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130125713) used workflow commit `74771a2ad2915aef31e8c63c3ebe11b7209dd8ce`. Both Linux jobs passed with Python 3.12.16. The overall run failed during Python setup on Windows and both macOS runners because that patch was unavailable. No CLI cases ran on those three hosts in R2. [R3](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130249005) used `d47872ce3796e33c3f5fbb469c911f4464513148` and selected Python 3.14 for the standard-library smoke harness only. All three jobs reported 3.14.11 and passed. The normal CI pins were unchanged.
+
+The runner architecture, Python host and Go host/target agreed in each job. No cross-target override or emulator was selected. Each job ran `CGO_ENABLED=0` with local Go 1.26.12, module downloads disabled and `go build -trimpath -buildvcs=true -o <binary> .`. The job checked `go version -m` for the expected compiler, target, CGO setting, source revision and clean VCS state, then ran [header verification](../validation/verify_cross_build_artifact.py) and `python -B validation/check_cli_smoke.py <binary>`. Each digest matched again after execution. Temporary directory removal and clean Git status passed.
+
+| Arguments | Expected and observed exit on all five targets | stdout | stderr |
+| --- | ---: | --- | --- |
+| `--help` | 0 | HELP, 251 bytes | Empty |
+| `--version` | 0 | VERSION, 41 bytes | Empty |
+| No arguments | 2 | Empty | Missing command diagnostic |
+| `not-a-command` | 2 | Empty | Unknown command diagnostic |
+| `inspect` | 2 | Empty | USAGE_DIAGNOSTIC |
+| `inspect not-a-target` | 2 | Empty | USAGE_DIAGNOSTIC |
+
+The [smoke checker](../validation/check_cli_smoke.py) compares both streams byte for byte with a five-second timeout per case and no inherited credentials. These 30 passes cover direct execution only. Extension installation, authenticated inspection, benchmark acceptance and release approval remain separate.
