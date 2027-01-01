@@ -1,5 +1,7 @@
 # ReviewProof — Technical Design Document
 
+> **Release amendment (2027-01-02).** [ADR-022](Alpha-release-decision.md) governs v0.1.0-alpha only. Synthetic structural checks, multi-model review, security controls, authenticated public inspection and native checks apply now. The independent human benchmark, full timing series and independent human security sign-off below remain mandatory before Beta. The original empirical gates are unfulfilled.
+
 **Version:** 1.1 (M0.1 amendment; bounded bootstrap approved) | **Date:** 2026-11-26 | **Release:** v0.1.0-alpha
 
 **Status:** approved baseline and subsequent owner-ratified M0.4 replacement [PRD](PRD.md); original PRD remains missing. C01–C19 and AT10A-F01 are merged, with no released CLI and no accepted live walking-skeleton or independent accuracy benchmark yet. See [current status](STATUS.md) for implementation and verification evidence. Historical context: prior Python spike (29 tests), live connector study (11 roots, six file/version pairs, two local replays). Implementation acceptance does not imply production approval. The technical contracts below remain unchanged.

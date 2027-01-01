@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-ReviewProof is in alpha development. There is no generally available or security-supported release yet. The source on main is the current development line, not a production security guarantee.
+Only the current experimental Alpha is in scope for preview bug triage. No stable version, support deadline or independent human security audit is claimed. Use the private channel below for sensitive reports. Never supply credentials as CLI arguments.
 
 ## Reporting a vulnerability
 
