@@ -239,3 +239,14 @@ func TestVersionOutputWriterFailureReturnsSafeFailure(t *testing.T) {
 		t.Errorf("Run() stderr = %q, want safe writer diagnostic", got)
 	}
 }
+
+func TestVersionChannelRequiresExplicitAlpha(t *testing.T) {
+	for _, channel := range []string{"", "release", "ALPHA", "alpha\n", "alpha "} {
+		if got := versionForChannel(channel); got != "gh-reviewproof 0.1.0-alpha (development)\n" {
+			t.Errorf("unexpected version for %q: %q", channel, got)
+		}
+	}
+	if got := versionForChannel("alpha"); got != "gh-reviewproof 0.1.0-alpha\n" {
+		t.Errorf("unexpected alpha version: %q", got)
+	}
+}

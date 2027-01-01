@@ -57,7 +57,8 @@ jobs:
             name="gh-reviewproof-$target"
             if [[ "$os" == windows ]]; then name+=.exe; fi
             bin="$out/$name"
-            GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=true -o "$bin" .
+            GOOS="$os" GOARCH="$arch" go build -trimpath -buildvcs=true \
+              -ldflags="-X github.com/AliMoharramy/gh-reviewproof/internal/cli.buildChannel=alpha" -o "$bin" .
             python -I -B validation/verify_cross_build_artifact.py --path "$bin" --goos "$os" --goarch "$arch"
             info="$(go version -m "$bin")"
             grep -Fqx $'\tpath\tgithub.com/AliMoharramy/gh-reviewproof' <<<"$info"
@@ -67,7 +68,7 @@ jobs:
             (cd "$out" && sha256sum "$name" >> SHA256SUMS)
           done
           test -z "$(git status --porcelain)"
-          python -I -B validation/check_cli_smoke.py "$out/gh-reviewproof-linux-amd64"
+          python -I -B validation/check_cli_smoke.py --alpha "$out/gh-reviewproof-linux-amd64"
       - name: Check manifest independently and exercise rejection paths
         shell: python -I -B {0}
         run: |
