@@ -1,5 +1,11 @@
 # Architecture decision register — reconstructed proposals
 
+> **Release amendment (2027-01-02).** [ADR-022](Alpha-release-decision.md) governs v0.1.0-alpha only. Synthetic structural checks, multi-model review, security controls, authenticated public inspection and native checks apply now. The independent human benchmark, full timing series and independent human security sign-off below remain mandatory before Beta. The original empirical gates are unfulfilled.
+
+## ADR-022 — Solo experimental Alpha
+
+Accepted by the owner. See the [decision, scope and evidence requirements](Alpha-release-decision.md).
+
 Original ADR files were not supplied. These decisions summarize the supplied TDD and proposed audit amendments; not a claim of original ADR rationale or owner approval.
 
 | ID | Decision | Rationale / revisit trigger |

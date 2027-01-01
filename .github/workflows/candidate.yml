@@ -1,5 +1,8 @@
 name: Verify release candidate
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/candidate.yml']
   pull_request:
     branches: [main]
     paths: ['.github/workflows/candidate.yml']
@@ -12,12 +15,14 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   package:
     outputs:
       manifest: ${{ steps.manifest.outputs.checksums }}
     if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'AliMoharramy/gh-reviewproof') ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha)
     runs-on: ubuntu-24.04
@@ -194,6 +199,42 @@ jobs:
               jq -e 'type == "array" and length == 0'
             echo "No $kind advisory returned for actions/upload-artifact 7.0.2"
           done
+      - name: Verify 50 fixed structural cases and actual report decoding
+        shell: bash
+        run: |
+          set -euo pipefail
+          cases="$(mktemp)"
+          trap 'rm -f "$cases"' EXIT
+          go test -count=1 -json -run '^TestAlphaStructuralMatrix$' ./internal/cli > "$cases"
+          jq -se '[.[] | select(.Action=="pass" and ((.Test // "") | startswith("TestAlphaStructuralMatrix/"))) | .Test] | unique | length == 50' "$cases"
+          echo "50 distinct synthetic cases passed"
+      - name: Check existing read-only authentication against the project smoke PR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          home="$(mktemp -d)"
+          trap 'rm -rf "$home"' EXIT
+          env -u GH_TOKEN go build -trimpath -o "$home/reportcheck" ./validation/reportcheck
+          mkdir "$home/bin" "$home/gh-reviewproof"
+          cp "$gh_path" "$home/bin/gh"
+          cp "$out/gh-reviewproof-linux-amd64" "$home/gh-reviewproof/gh-reviewproof"
+          cd "$home/gh-reviewproof"
+          export HOME="$home" PATH="$home/bin:/usr/bin:/bin" GH_CONFIG_DIR="$home/config" XDG_DATA_HOME="$home/data"
+          export GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_TELEMETRY=0
+          timeout 20 gh extension install . </dev/null >"$home/install" 2>"$home/errors"
+          timeout 75 gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json </dev/null >"$home/report" 2>"$home/errors" || {
+            code=$?
+            echo "Live inspection exited $code"
+            exit "$code"
+          }
+          test ! -s "$home/errors"
+          "$home/reportcheck" < "$home/report"
+          jq -e '.repository == "AliMoharramy/gh-reviewproof" and .pull_request == 86 and .tool_version == "0.1.0-alpha" and .head_sha == .rechecked_head_sha and .head_sha == "227343a871c1a31e0717d8bfe21d0f8b88b94ca5" and (.records | type == "array") and (.coverage.report_status == "complete")' "$home/report" >/dev/null
+          echo "Authenticated public PR 86 passed identity, head recheck and strict decoding"
       - name: Retain manual main builds for review only
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.revision == github.sha
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

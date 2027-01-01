@@ -9,7 +9,7 @@
 
 ReviewProof is an open-source, read-only CLI written in Go for developers, maintainers, and AI coding agents. It correlates original pull request review anchors with changes between immutable Git commits and reports the structural facts, provenance, coverage, and uncertainty behind each observation.
 
-> **Development preview.** The integrated CLI and offline regression suite are available from source. The project status tracks accepted validation evidence and open benchmark, installation, and release gates. [Current project status](docs/STATUS.md)
+> **Experimental developer preview.** Independent human accuracy and security assessment are pending. Review every result manually. Do not automate merge decisions. [Alpha scope](docs/Alpha-release-decision.md). [Current project status](docs/STATUS.md)
 
 ## Why ReviewProof?
 
@@ -31,6 +31,19 @@ These capabilities describe the implemented and offline-tested scope, not a clai
 
 ## Quick start
 
+### Install the pinned experimental prerelease
+
+Check [v0.1.0-alpha](https://github.com/AliMoharramy/gh-reviewproof/releases/tag/v0.1.0-alpha) for availability and SHA256SUMS. Use GitHub CLI 2.108.0 with an existing github.com login. If the prerelease is unavailable, use the development build below.
+
+```sh
+gh extension install AliMoharramy/gh-reviewproof --pin v0.1.0-alpha
+gh reviewproof --version
+gh reviewproof --help
+gh reviewproof inspect 'AliMoharramy/gh-reviewproof#86' --format json
+```
+
+The expected prerelease version is `gh-reviewproof 0.1.0-alpha`. An empty result can be correct for a PR without inline review comments. Remove the extension with `gh extension remove reviewproof`. Never pass a token as a command argument.
+
 ### Build and check the development CLI
 
 Install Git and Go 1.26 or newer. The module declares Go 1.26.0, and CI uses Go 1.26.12. The help and version checks run offline once you have the source.
@@ -51,7 +64,7 @@ go build -o gh-reviewproof.exe .
 .\gh-reviewproof.exe --version
 ```
 
-These commands build the development executable from source. Verification of installation from a published GitHub CLI extension release is pending. [Current project status](docs/STATUS.md)
+These commands build the development executable from source. The development version includes a separate suffix. [Current project status](docs/STATUS.md)
 
 ### Inspect a pull request
 

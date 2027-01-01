@@ -1,5 +1,7 @@
 # C21-PLAN — Independent benchmark methodology and feasibility decision
 
+> **Release amendment (2027-01-02).** [ADR-022](Alpha-release-decision.md) governs v0.1.0-alpha only. Synthetic structural checks, multi-model review, security controls, authenticated public inspection and native checks apply now. The independent human benchmark, full timing series and independent human security sign-off below remain mandatory before Beta. The original empirical gates are unfulfilled.
+
 ## Owner decision (2026-12-29)
 
 The Product Owner approved Option C for [#35](https://github.com/AliMoharramy/gh-reviewproof/issues/35). **Do not acquire new candidates, label cases or run the benchmark.** The [current protocol](C21-P-benchmark-protocol.md) and [acceptance gates](ACCEPTANCE-TESTS.md) remain in force. Preserve the C21-A, C21-A2 and C21-A3 candidate frames, exclusions and receipts. Formal C21 remains incomplete.

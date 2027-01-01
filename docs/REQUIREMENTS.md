@@ -1,5 +1,7 @@
 # ReviewProof — Replacement requirements catalogue
 
+> **Release amendment (2027-01-02).** [ADR-022](Alpha-release-decision.md) governs v0.1.0-alpha only. Synthetic structural checks, multi-model review, security controls, authenticated public inspection and native checks apply now. The independent human benchmark, full timing series and independent human security sign-off below remain mandatory before Beta. The original empirical gates are unfulfilled.
+
 **M0.4 proposal, 2026-11-26.** The 35 identifiers are retained from legacy traceability; meanings below are newly proposed, derived from TDD 1.1, schema 0.1.0, threat model, backlog and task queue. They are not recovered original definitions. Owner approval is required. SHALL statements apply to the alpha unless marked deferred. Task associations are delivery coverage, not proof of satisfaction. See [PRD](PRD.md), [acceptance suites](ACCEPTANCE-TESTS.md), and [traceability](../planning/traceability.csv).
 
 ## Functional requirements
