@@ -25,7 +25,19 @@ Use **GitHub CLI 2.108.0** as both the proposed patched minimum and current test
 - The [2.108.0 release](https://github.com/cli/cli/releases/tag/v2.108.0) includes the December 16 fixes. [GHSA-jxhj-jfw3-9f2v](https://github.com/cli/cli/security/advisories/GHSA-jxhj-jfw3-9f2v) covers codespace copy through 2.107.0. [GHSA-pm92-hqc9-6v6p](https://github.com/cli/cli/security/advisories/GHSA-pm92-hqc9-6v6p) covers script extension upgrade through 2.105.0. Both identify 2.108.0 as patched. Neither operation is part of the [token adapter](../internal/github/auth.go). The older 2.106.1 dispatch result remains historical.
 - The [token manual](https://cli.github.com/manual/gh_auth_token) documents the no-refresh flag used by the adapter. Verify this capability on the actual binary before any credentialed acceptance. No login, token retrieval or live inspection was performed here.
 - The [Go release history](https://go.dev/doc/devel/release) lists 1.26.12 as the latest 1.26 patch at review. Keep the reviewed builder for this source. The [main CI run](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130033169) passed all six jobs. No external runtime modules are declared in [go.mod](../go.mod).
-- The [CI file](../.github/workflows/ci.yml) and both Python requirements files are unchanged from `1b32e1a9bfcc21d5919602ffbf6a7e2b3bda6d63`. All six action references use full commit IDs. Both checkouts disable credential persistence. CI uses read-only contents access with ordinary pull requests and pushes to main. These configuration checks do not establish current advisory coverage for the Actions themselves. Keep that review open.
+- The [CI file](../.github/workflows/ci.yml) and both Python requirements files are unchanged from `1b32e1a9bfcc21d5919602ffbf6a7e2b3bda6d63`. All six action references use full commit IDs. Both checkouts disable credential persistence. CI uses read-only contents access with ordinary pull requests and pushes to main. The configuration review is separate from the following exact-version checks.
+
+### GitHub Actions inventory
+
+[Job 164526728607](https://github.com/AliMoharramy/gh-reviewproof/actions/runs/53130828573/job/164526728607) at workflow revision `f95b5aa4cdde6e2e0af5b6aef864a8ac60b4f622` used public GitHub REST metadata without credentials on 2027-01-01. It resolved each release tag to a commit and compared it against the full workflow pin. It queried [global security advisories](https://docs.github.com/en/rest/security-advisories/global-advisories) with ecosystem `actions`, the exact package and numeric version, and separate reviewed and unreviewed filters. All six responses were complete empty lists.
+
+| Action | Release | Commit matches CI | Reviewed records | Unreviewed records |
+| --- | --- | --- | ---: | ---: |
+| actions/checkout | v6.1.0 | Yes | 0 | 0 |
+| actions/setup-go | v6.5.0 | Yes | 0 | 0 |
+| actions/setup-python | v6.1.0 | Yes | 0 | 0 |
+
+These are point-in-time database results. They do not authenticate release signatures or cover unpublished issues, bundled dependencies or runner image contents. Recheck before release.
 
 ---
 
