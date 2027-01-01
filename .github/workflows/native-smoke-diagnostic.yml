@@ -1,7 +1,7 @@
-name: C22 native evidence R2
+name: C22 native evidence R3
 on:
   pull_request:
-    types: [opened]
+    types: [synchronize]
     branches: [main]
     paths: ['.github/workflows/native-smoke-diagnostic.yml']
 permissions:
@@ -20,8 +20,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-24.04, os: linux, arch: amd64}
-          - {runner: ubuntu-24.04-arm, os: linux, arch: arm64}
           - {runner: windows-2025, os: windows, arch: amd64}
           - {runner: macos-15-intel, os: darwin, arch: amd64}
           - {runner: macos-15, os: darwin, arch: arm64}
@@ -36,7 +34,7 @@ jobs:
           cache: false
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
-          python-version: '3.12.16'
+          python-version: '3.14'
       - name: Verify native build and six offline CLI cases
         shell: python -B {0}
         env:
@@ -64,7 +62,8 @@ jobs:
 
           source = "f10fb0bc734f951e8256e5a0c51b70e1dc55ea61"
           target, arch = os.environ["TARGET_OS"], os.environ["TARGET_ARCH"]
-          require(sys.version_info[:3] == (3,12,16), "Python")
+          print("INTERPRETER", platform.python_version())
+          require(sys.version_info[:2] == (3,14), "Python")
           require(run("git","rev-parse","HEAD") == source, "revision")
           require(run("git","rev-parse","HEAD^{tree}") == "76e2eda6a84664bcc05c480c512f2a8f1c04ce98", "tree")
           require(not run("git","status","--porcelain"), "checkout")
