@@ -116,6 +116,32 @@ jobs:
               (copy / "SHA256SUMS").write_bytes(b"invalid\n")
               reject()
           print("Five negative checks passed")
+      - name: Verify the selected GitHub CLI archive against release metadata and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir="$(mktemp -d "$RUNNER_TEMP/dispatch.XXXXXXXX")"
+          cd "$tools_dir"
+          release=https://github.com/cli/cli/releases/download/v2.108.0
+          archive=gh_2.108.0_linux_amd64.tar.gz
+          fetch() {
+            curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+              --max-time 60 --max-filesize 67108864 --retry 2 -o "$2" "$1"
+          }
+          fetch https://api.github.com/repos/cli/cli/releases/tags/v2.108.0 metadata.json
+          fetch "$release/gh_2.108.0_checksums.txt" checksums.txt
+          fetch "$release/$archive" "$archive"
+          digest="$(jq -er --arg name "$archive" '
+            select(.tag_name == "v2.108.0" and .draft == false and .prerelease == false)
+            | [.assets[] | select(.name == $name)] | select(length == 1) | .[0].digest
+            | select(test("^sha256:[0-9a-f]{64}$")) | ltrimstr("sha256:")' metadata.json)"
+          test "$(awk -v file="$archive" '$2 == file { print $1 }' checksums.txt)" = "$digest"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum --strict -c -
+          sha256sum "$archive"
+          tar -xOzf "$archive" gh_2.108.0_linux_amd64/bin/gh > gh
+          chmod 700 gh
+          sha256sum gh
+          echo "gh_path=$tools_dir/gh" >> "$GITHUB_ENV"
       - name: Verify local extension dispatch without credentials
         shell: bash
         run: |
@@ -130,11 +156,12 @@ jobs:
               GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1 GH_PROMPT_DISABLED=1 GH_TELEMETRY=0 \
               timeout 15 "$gh_path" "$@" </dev/null
           }
-          gh_path="$(command -v gh)"
-          isolated --version
+          isolated --version | tee "$profile/gh-version"
+          grep -q '^gh version 2\.108\.0 ' "$profile/gh-version"
           isolated auth token --help | grep -F -- '--no-refresh'
           isolated extension install . >"$profile/install" 2>"$profile/err"
           test ! -s "$profile/err"
+          test ! -s "$profile/install"
           for flag in --help --version; do
             ./gh-reviewproof "$flag" >"$profile/expected"
             isolated reviewproof "$flag" >"$profile/actual" 2>"$profile/err"
