@@ -1,82 +1,65 @@
 {
   "schema_version": "0.1.0",
   "tool_version": "0.1.0-alpha",
+  "source_url": "https://github.com/example/synthetic/pull/1",
   "repository": "example/synthetic",
   "pull_request": 1,
-  "source_url": "https://github.com/example/synthetic/pull/1",
   "pr_state": "open",
   "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "rechecked_head_sha": null,
   "capture_started_at": "2026-11-26T00:00:00Z",
   "capture_finished_at": "2026-11-26T00:00:00Z",
-  "coverage": {
-    "report_status": "partial",
-    "rest_comments": "complete",
-    "thread_enumeration": "complete",
-    "head_consistency": "unverified",
-    "thread_state_atomic": false,
-    "observed_thread_count": 1,
-    "observed_root_count": 1,
-    "observed_record_count": 1,
-    "selected_record_count": 1,
-    "omitted_record_count": 0,
-    "unresolved_filter": false,
-    "reasons": [
-      "head_recheck_failed"
-    ],
-    "warnings": []
-  },
   "records": [
     {
-      "record_id": "synthetic-1",
-      "thread_id": "synthetic-thread",
+      "record_id": "counter-record",
+      "thread_id": "counter-thread",
       "comment_id": "1",
-      "comment_node_id": "synthetic-node",
+      "comment_node_id": "counter-comment",
       "source_url": "https://github.com/example/synthetic/pull/1#discussion_r1",
       "anchor": {
-        "path": "example.go",
+        "path": "counter/value.go",
+        "subject": "LINE",
         "side": "RIGHT",
         "start_side": "RIGHT",
-        "subject": "LINE",
         "start": 1,
         "end": 1,
         "original_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "comment_commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "platform_state": {
-        "resolved": false,
+        "author_reply_observed": false,
         "outdated": false,
-        "author_reply_observed": false
+        "resolved": false
       },
       "coverage": {
-        "reply_enumeration": "complete",
-        "range_evidence": "unknown",
         "reasons": [
           "head_recheck_failed"
-        ]
+        ],
+        "reply_enumeration": "complete",
+        "range_evidence": "unknown"
       },
       "evidence": {
         "classification": "unknown",
+        "patch_verification": "unavailable",
         "file_changed": null,
+        "adjacent_insertion": null,
         "direct_overlap": null,
-        "nearest_changed_old_line_distance": null,
-        "nearest_changed_old_lines": null,
         "changed_old_ranges": null,
         "insertion_boundaries": null,
-        "adjacent_insertion": null,
-        "patch_verification": "unavailable"
+        "nearest_changed_old_lines": null,
+        "nearest_changed_old_line_distance": null
       },
       "provenance": {
-        "provider": "github_remote",
-        "algorithm_version": "remote-unified-v1",
-        "comparison_type": "endpoint_net_diff",
-        "rest_api_version": "2026-03-10",
-        "relation": "identical",
-        "compare_file_list_coverage": "not_applicable",
+        "observed_at": "2026-11-26T00:00:00Z",
+        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "old_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "head_blob": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "observed_at": "2026-11-26T00:00:00Z",
+        "relation": "identical",
+        "comparison_type": "endpoint_net_diff",
+        "compare_file_list_coverage": "not_applicable",
+        "algorithm_version": "remote-unified-v1",
+        "provider": "github_remote",
+        "rest_api_version": "2026-03-10",
         "sources": [
           "rest_pr",
           "rest_comments",
@@ -86,8 +69,25 @@
           "rest_git_tree"
         ]
       },
-      "semantic_verification": "unknown",
-      "requires_human_review": true
+      "requires_human_review": true,
+      "semantic_verification": "unknown"
     }
-  ]
+  ],
+  "coverage": {
+    "report_status": "partial",
+    "head_consistency": "unverified",
+    "reasons": [
+      "head_recheck_failed"
+    ],
+    "warnings": [],
+    "thread_state_atomic": false,
+    "thread_enumeration": "complete",
+    "rest_comments": "complete",
+    "unresolved_filter": false,
+    "observed_thread_count": 1,
+    "observed_root_count": 1,
+    "observed_record_count": 1,
+    "selected_record_count": 1,
+    "omitted_record_count": 0
+  }
 }

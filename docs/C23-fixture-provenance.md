@@ -4,7 +4,23 @@ C23-FP · [Issue #36](https://github.com/AliMoharramy/gh-reviewproof/issues/36) 
 
 The review covers tracked fixture files, snapshot inputs, and fixtures constructed by the validation suite. It uses repository history, generator and consumer source, and the project's recorded provenance. The repository [MIT license](../LICENSE) covers original project material under the [owner's baseline decision](BASELINE-STATUS.md). The release review still needs to disposition any uncertain origin under [AT-09d](ACCEPTANCE-TESTS.md) and the [C22-P distribution audit](C22-P-security-distribution-audit.md).
 
-## Tracked files and snapshots
+## Generated contract replacements (2027-01-02)
+
+The four files in [testdata/contracts](../testdata/contracts/) now come from the [standard-library generator](../validation/test_contract_examples.py). The original baseline files were inspected for compatibility. Their authorship remains unconfirmed. The generator constructs the documents from invented values and the [schema](../schemas/report-v0.1.0.json) without reading baseline snapshots, repository data, API responses or product output. It uses the example URL, placeholder hashes, timestamp and numeric ID expected by existing mutation tests. The counter path and opaque IDs are fictional.
+
+The complete case describes unchanged bytes at the same commit. The partial case loses the final recheck, so its conclusion and range facts become unknown. Each invalid example starts from a fresh complete case. One omits the required recheck field and the other asserts a forbidden semantic verdict. These are development examples only. They are excluded from independent benchmark evidence.
+
+Run from the root of a clean LF checkout with Python 3.12. The first command rewrites the four files. The second runs during CI discovery and checks exact bytes without writing. The schema and Go checks remain independent of this generator.
+
+```sh
+python -B validation/test_contract_examples.py --write
+python -B -m unittest validation.test_contract_examples
+git diff --exit-code -- testdata/contracts
+python -B validation/validate_schema_fixtures.py
+go test -count=1 ./internal/report
+```
+
+## Historical inventory at the reviewed source
 
 The five groups contain 22 fixture and helper files plus the F02 README. The introduction commits below establish when the paths first appeared. Later commits changed 13 of the files.
 
@@ -41,6 +57,6 @@ The [baseline design](https://github.com/AliMoharramy/gh-reviewproof/blob/d1b988
 
 ## Maintainer review
 
-- Confirm the four baseline contracts' authorship or generation and retain the evidence with their exact revision. If the origin cannot be confirmed, decide whether to retain them pending review or replace them with independently documented synthetic fixtures in a separate task.
+- Review the generated contract replacements above and record the disposition for the release revision. Preserve the baseline inventory as history.
 - Keep historical raw replay fixtures and private live benchmark captures outside this inventory. Their provenance and licensing require separate review before any proposed inclusion or distribution. [Baseline source inventory](BASELINE-STATUS.md) · [Benchmark protocol](C21-P-benchmark-protocol.md)
 - Recheck any new or replaced fixture before candidate packaging. Record its tracked path, source revision or generator, intended use, and any documented permission or attribution. This inventory records evidence for review. Release clearance remains an owner decision.
