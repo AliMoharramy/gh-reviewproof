@@ -263,6 +263,8 @@ jobs:
           require(sys.version_info[:2] == (3,14), "Python")
           require(run("git","rev-parse","HEAD") == source, "revision")
           require(not run("git","status","--porcelain"), "checkout")
+          files = run("git","ls-files","--eol","*.go","go.mod").splitlines()
+          require(files and all("w/lf" in line for line in files), "LF build inputs")
           require(platform.system().lower() == target, "OS")
           require(platform.machine().lower() in {"amd64":["amd64","x86_64"],"arm64":["arm64","aarch64"]}[arch], "machine")
           require(os.environ["RUNNER_ARCH"] == {"amd64":"X64","arm64":"ARM64"}[arch], "runner")
