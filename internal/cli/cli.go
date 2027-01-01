@@ -12,7 +12,18 @@ const ToolVersion = "0.1.0-alpha"
 
 const helpText = "Usage: gh-reviewproof <command>\n\nCommands:\n  inspect   Inspect pull request review evidence\n\nInspect usage:\n  gh-reviewproof inspect TARGET [--format terminal|json|markdown] [--unresolved]\n\nOptions:\n  --help    Show this help\n  --version Show version\n"
 
-const versionText = "gh-reviewproof " + ToolVersion + " (development)\n"
+// The candidate workflow sets buildChannel with the Go linker's -X flag.
+// Unknown values retain the development label. Never print linker input.
+var buildChannel string
+
+var versionText = versionForChannel(buildChannel)
+
+func versionForChannel(channel string) string {
+	if channel == "alpha" {
+		return "gh-reviewproof " + ToolVersion + "\n"
+	}
+	return "gh-reviewproof " + ToolVersion + " (development)\n"
+}
 
 const (
 	maxUnknownCommandBytes           = 64

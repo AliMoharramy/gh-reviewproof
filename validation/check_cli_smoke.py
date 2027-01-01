@@ -23,10 +23,11 @@ USAGE_DIAGNOSTIC = (
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print("usage: check_cli_smoke.py PATH_TO_BUILT_EXECUTABLE", file=sys.stderr)
+    alpha = len(sys.argv) == 3 and sys.argv[1] == "--alpha"
+    if not alpha and (len(sys.argv) != 2 or sys.argv[1] == "--alpha"):
+        print("usage: check_cli_smoke.py [--alpha] PATH_TO_BUILT_EXECUTABLE", file=sys.stderr)
         return 2
-    executable = Path(sys.argv[1]).resolve(strict=True)
+    executable = Path(sys.argv[-1]).resolve(strict=True)
     if not executable.is_file():
         print("CLI smoke failed: executable path is not a regular file", file=sys.stderr)
         return 2
@@ -34,9 +35,10 @@ def main() -> int:
     # This clean environment deliberately contains no GitHub credentials or
     # inherited gh configuration. Every case exits before authentication.
     environment = {"PATH": os.defpath, "LANG": "C.UTF-8"}
+    expected_version = b"gh-reviewproof 0.1.0-alpha\n" if alpha else VERSION
     cases = (
         ("help", ["--help"], 0, HELP, b""),
-        ("version", ["--version"], 0, VERSION, b""),
+        ("version", ["--version"], 0, expected_version, b""),
         ("missing command", [], 2, b"", b"a command is required (use --help)\n"),
         ("unknown command", ["not-a-command"], 2, b"", b'unknown command: "not-a-command"\n'),
         ("invalid inspect arguments", ["inspect"], 2, b"", USAGE_DIAGNOSTIC),
